@@ -137,6 +137,7 @@ where
         .px(MasterListMetrics::ROW_PADDING_X)
         .border_b_1()
         .border_color(theme.table_row_border)
+        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
         .on_click(move |_event, window, cx| on_select(index, window, cx))
         .child(
             div()

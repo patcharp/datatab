@@ -1,33 +1,43 @@
 use datatab_core::{RpcServiceKind, ServiceConfig, ServiceRpcApiContract};
 
 use crate::bootstrap::StorageRuntime;
+use crate::error::StorageError;
 
+/// Loads service configs, treating a failed read as an empty list.
+///
+/// The read-only MCP server uses this: it has no save path, so an empty list
+/// cannot overwrite stored rows. The app's load path uses
+/// [`try_load_service_configs`] instead.
 pub fn load_service_configs(runtime: &StorageRuntime) -> Vec<ServiceConfig> {
+    try_load_service_configs(runtime).unwrap_or_default()
+}
+
+/// Loads every service config, returning the first read error of the list,
+/// arguments or environment instead of defaulting it.
+pub fn try_load_service_configs(
+    runtime: &StorageRuntime,
+) -> Result<Vec<ServiceConfig>, StorageError> {
     let repo = runtime.services();
+    let mut services = Vec::new();
 
-    if let Ok(entries) = repo.all() {
-        entries
-            .into_iter()
-            .map(|dto| {
-                let args = repo.get_args(&dto.socket_id).unwrap_or_default();
-                let env = repo.get_env(&dto.socket_id).unwrap_or_default();
-                let api_contract = service_api_contract_from_dto(&dto);
+    for dto in repo.all()? {
+        let args = repo.get_args(&dto.socket_id)?;
+        let env = repo.get_env(&dto.socket_id)?;
+        let api_contract = service_api_contract_from_dto(&dto);
 
-                ServiceConfig {
-                    socket_id: dto.socket_id,
-                    enabled: dto.enabled,
-                    command: dto.command,
-                    args,
-                    env,
-                    startup_timeout_ms: dto.startup_timeout_ms.map(|value| value as u64),
-                    kind: rpc_service_kind_from_storage(&dto.service_kind),
-                    api_contract,
-                }
-            })
-            .collect()
-    } else {
-        Vec::new()
+        services.push(ServiceConfig {
+            socket_id: dto.socket_id,
+            enabled: dto.enabled,
+            command: dto.command,
+            args,
+            env,
+            startup_timeout_ms: dto.startup_timeout_ms.map(|value| value as u64),
+            kind: rpc_service_kind_from_storage(&dto.service_kind),
+            api_contract,
+        });
     }
+
+    Ok(services)
 }
 
 fn rpc_service_kind_from_storage(kind: &str) -> RpcServiceKind {

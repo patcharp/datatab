@@ -151,7 +151,13 @@ pub fn subscribe_form_input<T: FormNavigation>(
                 cx.notify();
             }
             crate::controls::InputEvent::Blur => {
-                this.exit_edit_mode(window, cx);
+                this.set_edit_state(FormEditState::Navigating);
+                crate::controls::Dropdown::focus_after_input_blur(
+                    this.form_focus_handle(),
+                    window,
+                    cx,
+                );
+                cx.notify();
             }
             _ => {}
         },

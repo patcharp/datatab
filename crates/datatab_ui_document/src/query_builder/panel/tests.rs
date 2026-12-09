@@ -180,6 +180,9 @@ pub(crate) fn make_panel(spec: VisualQuerySpec) -> QueryBuilderPanel {
         incomplete_aggregate_row_count: 0,
         rail: Default::default(),
         rail_mark: Default::default(),
+        focused_inputs: std::collections::HashSet::new(),
+        rail_focused: false,
+        pending_builder_focus: None,
     }
 }
 

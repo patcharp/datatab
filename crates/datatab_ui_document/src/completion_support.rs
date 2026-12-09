@@ -1,5 +1,6 @@
 use datatab_components::fonts::ui_px;
 use datatab_components::tokens::{Borders, FontSizes, Heights};
+use fuzzy_matcher::{FuzzyMatcher, skim::SkimMatcherV2};
 use gpui::{AbsoluteLength, App, Entity, FontWeight, Pixels, Styled as _, px};
 use gpui_component::input::EditorState;
 use lsp_types::{
@@ -8,6 +9,47 @@ use lsp_types::{
 };
 use std::cmp::min;
 use std::collections::HashSet;
+use std::ops::Range;
+use std::rc::Rc;
+
+/// Install on every editor constructor that supplies a completion provider.
+/// A provider added through another constructor will otherwise use prefix highlighting.
+pub(crate) fn install_fuzzy_completion_highlight(state: &mut EditorState) {
+    state
+        .lsp_mut()
+        .set_completion_highlighter(Rc::new(fuzzy_completion_highlight));
+}
+
+pub(crate) fn fuzzy_completion_highlight(query: &str, item: &CompletionItem) -> Vec<Range<usize>> {
+    let pattern = item.filter_text.as_deref().unwrap_or(query);
+    fuzzy_match_ranges(&item.label, pattern)
+}
+
+fn fuzzy_match_ranges(label: &str, query: &str) -> Vec<Range<usize>> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+
+    let matcher = SkimMatcherV2::default().ignore_case();
+    let Some((_, char_indices)) = matcher.fuzzy_indices(label, query) else {
+        return Vec::new();
+    };
+
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    for (char_index, (byte_index, character)) in label.char_indices().enumerate() {
+        if !char_indices.contains(&char_index) {
+            continue;
+        }
+
+        let byte_end = byte_index + character.len_utf8();
+        match ranges.last_mut() {
+            Some(last) if last.end == byte_index => last.end = byte_end,
+            _ => ranges.push(byte_index..byte_end),
+        }
+    }
+
+    ranges
+}
 
 pub(crate) fn byte_offset_to_lsp_position(source: &str, offset: usize) -> LspPosition {
     let before = &source[..offset];
@@ -147,7 +189,7 @@ pub(crate) fn new_single_line_completion_state(
     cx: &mut gpui::Context<'_, EditorState>,
     placeholder: impl Into<gpui::SharedString>,
 ) -> EditorState {
-    EditorState::new(window, cx)
+    let mut state = EditorState::new(window, cx)
         .line_number(false)
         .soft_wrap(false)
         .folding(false)
@@ -155,7 +197,9 @@ pub(crate) fn new_single_line_completion_state(
         .submit_on_enter(true)
         .line_breaks(false)
         .scroll_beyond_last_line(Some(0))
-        .placeholder(placeholder)
+        .placeholder(placeholder);
+    install_fuzzy_completion_highlight(&mut state);
+    state
 }
 
 /// Renders a single-line completion input as a one-row `Editor`.

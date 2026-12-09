@@ -1052,6 +1052,65 @@ fn mongodb_estimate_collection_count_is_estimated_only_without_a_filter() -> Res
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn mongodb_insert_stores_extended_json_number_types_at_any_depth() -> Result<(), DbError> {
+    containers::with_mongodb_url(|uri| {
+        let connection = connect_mongodb(uri)?;
+
+        connection.insert_document(
+            &DocumentInsert::one(
+                "typed_insert_test".to_string(),
+                serde_json::json!({
+                    "small": {"$numberInt": "5"},
+                    "wide": {"$numberLong": "3000000000"},
+                    "amount": {"$numberDecimal": "12.50"},
+                    "nested": {
+                        "items": [
+                            {"$numberInt": "-2147483648"},
+                            {"$numberDecimal": "1.25"}
+                        ]
+                    },
+                    "plain": 7
+                }),
+            )
+            .with_database("testdb".to_string()),
+        )?;
+
+        let count_of_type = |field: &str, bson_type: &str| -> Result<usize, DbError> {
+            let result = connection.execute(&QueryRequest::new(format!(
+                "db.typed_insert_test.find({{\"{field}\": {{\"$type\": \"{bson_type}\"}}}})"
+            )))?;
+            Ok(result.rows.len())
+        };
+
+        assert_eq!(count_of_type("small", "int")?, 1, "Int32 is stored");
+        assert_eq!(count_of_type("wide", "long")?, 1, "Int64 is stored");
+        assert_eq!(
+            count_of_type("amount", "decimal")?,
+            1,
+            "Decimal128 is stored"
+        );
+        assert_eq!(
+            count_of_type("nested.items", "int")?,
+            1,
+            "a nested Int32 is stored"
+        );
+        assert_eq!(
+            count_of_type("nested.items", "decimal")?,
+            1,
+            "a nested Decimal128 is stored"
+        );
+        assert_eq!(
+            count_of_type("plain", "long")?,
+            1,
+            "a plain JSON number stays Int64"
+        );
+
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn mongodb_patch_and_replace_keep_numeric_widths() -> Result<(), DbError> {
     containers::with_mongodb_url(|uri| {
         let connection = connect_mongodb(uri)?;

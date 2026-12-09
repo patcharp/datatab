@@ -1229,6 +1229,8 @@ impl McpAccessManager {
         Self {}
     }
 
+    // The trait's `Result<AccessHandle, DbError>` shape is fixed by `datatab_core`.
+    #[allow(clippy::result_large_err)]
     async fn open_managed(
         &self,
         _provider: &str,

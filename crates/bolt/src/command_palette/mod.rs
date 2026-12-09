@@ -566,9 +566,15 @@ where
             KeymapCommand::Cancel => self.hide(cx),
             KeymapCommand::Execute => self.execute_selected(OpenPlacement::ReuseTab, window, cx),
             KeymapCommand::OpenInNewTab => self.execute_selected(OpenPlacement::NewTab, window, cx),
-            KeymapCommand::ExpandCollapse | KeymapCommand::FocusSearch | KeymapCommand::Save => {
-                return false;
-            }
+            KeymapCommand::SelectFirst
+            | KeymapCommand::SelectLast
+            | KeymapCommand::PageDown
+            | KeymapCommand::PageUp
+            | KeymapCommand::CycleFocusForward
+            | KeymapCommand::CycleFocusBackward
+            | KeymapCommand::ExpandCollapse
+            | KeymapCommand::FocusSearch
+            | KeymapCommand::Save => return false,
         }
 
         true
@@ -642,6 +648,7 @@ where
 
         div()
             .id(("cmd", display_idx))
+            .debug_selector(move || format!("command-palette-row-{display_idx}"))
             .relative()
             .flex()
             .flex_shrink_0()
@@ -1149,6 +1156,73 @@ mod tests {
         ) -> impl gpui::IntoElement {
             div().size_full().child(self.palette.clone())
         }
+    }
+
+    #[gpui::test]
+    fn command_palette_card_scroll_and_row_click_remain_interactive(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let (host, window) = cx.add_window_view(|window, cx| {
+            let palette = cx.new(|cx| CommandPalette::<TestItem, TestHost>::new(window, cx));
+            let subscription = cx.subscribe(
+                &palette,
+                |host: &mut Host, _, event: &(TestKind, bool), _| {
+                    host.selections.push(*event);
+                },
+            );
+            Host {
+                palette,
+                selections: Vec::new(),
+                _subscription: subscription,
+            }
+        });
+        window.update(|window, cx| {
+            host.update(cx, |host, cx| {
+                host.palette.update(cx, |palette, cx| {
+                    palette.open_with_items(vec![TestItem::command("Only"); 10], window, cx);
+                });
+            });
+        });
+        window.run_until_parked();
+
+        let card = window
+            .debug_bounds("command-palette-container")
+            .expect("card is laid out");
+        window.simulate_click(
+            gpui::point(card.center().x, card.top() + gpui::px(10.0)),
+            gpui::Modifiers::none(),
+        );
+        window.run_until_parked();
+        assert!(
+            window.update(|_, cx| host.read(cx).palette.read(cx).is_visible()),
+            "clicking inside keeps the palette open"
+        );
+
+        let list = window
+            .debug_bounds("command-palette-list")
+            .expect("list is laid out");
+        for _ in 0..8 {
+            window.simulate_event(gpui::ScrollWheelEvent {
+                position: list.center(),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(-40.0))),
+                ..Default::default()
+            });
+            window.run_until_parked();
+        }
+        assert!(
+            window.update(|_, cx| host.read(cx).palette.read(cx).scroll_offset) > 0,
+            "wheel scrolls the list"
+        );
+
+        let row = window
+            .debug_bounds("command-palette-row-2")
+            .expect("row is laid out");
+        window.simulate_click(row.center(), gpui::Modifiers::none());
+        window.run_until_parked();
+        window.update(|_, cx| {
+            let host = host.read(cx);
+            assert_eq!(host.selections, vec![(TestKind::Command, false)]);
+            assert!(!host.palette.read(cx).is_visible());
+        });
     }
 
     /// Confirming an item emits the selection the item's `select` yields,

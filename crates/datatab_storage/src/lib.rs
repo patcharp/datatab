@@ -14,7 +14,7 @@ pub use bootstrap::{OwnedConnection, StorageRuntime};
 pub use repositories::app_meta::AppMetaRepository;
 pub use repositories::audit::{
     AppendAuditEvent, AppendAuditEventExtended, AuditAggregateParams, AuditEventDto,
-    AuditGroupColumn, AuditQueryFilter, AuditRepository,
+    AuditGroupColumn, AuditQueryFilter, AuditRepository, OwnedAuditEventExtended,
 };
 pub use repositories::qry_saved_document_queries::{
     DOCUMENT_QUERY_FORMAT_VERSION, DocumentQueryRepo, DocumentQueryScope, SavedDocumentQuery,
@@ -33,4 +33,4 @@ pub use repositories::{
     proxy_profiles::ProxyProfileRepository, services::ServiceRepository,
     settings::SettingsRepository, ssh_tunnel_profiles::SshTunnelProfileRepository,
 };
-pub use service_configs::load_service_configs;
+pub use service_configs::{load_service_configs, try_load_service_configs};

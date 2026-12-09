@@ -1,8 +1,8 @@
 # Vendored `gpui-pre`
 
 This directory is the published `gpui-pre` crate source plus seven patches. It exists so the
-schema visualizer can pan and zoom, and so agents can drive a running DBFlux window, without
-DBFlux depending on a fork of Zed. The third patch makes a dropped window-bound subscription
+schema visualizer can pan and zoom, and so agents can drive a running DataTab window, without
+DataTab depending on a fork of Zed. The third patch makes a dropped window-bound subscription
 delivery visible in the log. The fourth lets the automation bridge fill a text input by its
 element id. The fifth lets a wrapper report a text input it does not render as read-only.
 The sixth adds letter spacing to text styles. The seventh adjusts key dispatch and focus
@@ -12,7 +12,7 @@ visibility for the app keymap.
 
 ### Element transform
 
-`crates/dbflux_ui_document/src/schema_viz/mod.rs` renders the whole diagram in graph
+`crates/datatab_ui_document/src/schema_viz/mod.rs` renders the whole diagram in graph
 coordinates and applies a single parent transform for pan/zoom:
 
 ```rust
@@ -31,9 +31,9 @@ implemented in the branch `feature/53306-gpui-transforms` of `0xErwin1/zed`.
 
 ### Frame observer
 
-UI automation lets an agent read the rendered element tree of a DBFlux window, click, type
+UI automation lets an agent read the rendered element tree of a DataTab window, click, type
 and dispatch actions the way a browser automation tool drives a page. It is gated behind a
-non-default feature in DBFlux, so release builds do not expose it. The in-process bridge
+non-default feature in DataTab, so release builds do not expose it. The in-process bridge
 reads each completed frame through GPUI's AccessKit tree and injects synthetic GPUI events,
 which needs hooks upstream gpui does not have:
 
@@ -122,13 +122,13 @@ gpui-component's `Input` and `Editor` accept `readonly(true)`, which rejects typ
 pasting, but they never mark their accessibility node read-only, and they register the
 `SetValue` listener on every enabled input. A read-only editor therefore looked editable to
 assistive technology and to UI automation, and `Window::set_observed_element_value` replaced
-its text. The node belongs to gpui-component's input frame, which DBFlux cannot configure.
+its text. The node belongs to gpui-component's input frame, which DataTab cannot configure.
 
 The patch adds `Window::with_accessibility_read_only`. A wrapper element calls it around the
 prepaint of its child, and the first accessibility node the child builds is marked read-only,
 as `aria_read_only(true)` would mark it. Its descendants are unaffected, so a search field
 inside a read-only editor stays editable. When calls nest, a node built inside the inner call
-also satisfies the outer one. `dbflux_components::controls::ReadOnlyEditor` is that wrapper; it
+also satisfies the outer one. `bolt::controls::input::ReadOnlyEditor` is that wrapper; it
 delegates layout, prepaint and paint to the editor and adds no layout node.
 
 Every read-only node of a frame, whether marked this way or with `aria_read_only`, is recorded,
@@ -160,7 +160,7 @@ ignores the style.
 ### Keyboard dispatch
 
 The app keymap registers every shortcut as a native GPUI key binding (see
-`crates/dbflux_ui_base/src/keymap/mod.rs`). Three behaviours of upstream dispatch get in the
+`crates/datatab_ui_base/src/keymap/mod.rs`). Three behaviours of upstream dispatch get in the
 way of that, and the patch changes each of them:
 
 - **A focused clickable element answers Enter and Space.** GPUI turns Enter or Space on a
@@ -183,18 +183,18 @@ way of that, and the patch changes each of them:
   focus rings disappear as soon as the mouse moved. `Window::keyboard_focus_visible` is set
   by a key press and cleared only by a pointer press or a touch, and the window repaints when
   it changes. `last_input_was_keyboard` and hover behave as before;
-  `dbflux_components::primitives::is_keyboard_modality` reads the new flag.
+  `bolt::primitives::focus_ring::is_keyboard_modality` reads the new flag.
 
 The vendored crate's own test suite does not build outside Zed's tree (it reads assets from
-the Zed repository), so the behaviour is covered by DBFlux tests instead:
+the Zed repository), so the behaviour is covered by DataTab tests instead:
 `controls::button::tests::a_focused_button_takes_enter_before_ancestor_bindings` and
 `primitives::focus_ring::tests::moving_the_pointer_keeps_keyboard_focus_visible` in
-`dbflux_components`, and the Replace-mode tests in `dbflux_ui_document`'s Vim suite.
+`bolt`, and the Replace-mode tests in `datatab_ui_document`'s Vim suite.
 
 ### Why vendor
 
 Depending on either fork would put `main` back on a personal git source for the whole
-dependency graph — the same shape of coupling that #639 removed when it dropped the patched
+dependency graph — the same shape of coupling that upstream DBFlux issue #639 removed when it dropped the patched
 blade fork. Vendoring instead keeps every consumer on the published crate and confines the
 delta to this directory.
 
@@ -217,15 +217,15 @@ delta to this directory.
   AccessKit `Focus` redirect in `focus_observed_element`, wrapper interaction provenance and
   redaction of text inside redacted elements, and touched `src/view.rs` for the first time.
   Patches 3 to 7 apply on top of it unchanged.
-- Patch 3: `subscription-drop-log.patch`, written for DBFlux against this directory with
+- Patch 3: `subscription-drop-log.patch`, written for the upstream project DBFlux against this directory with
   patches 1 and 2 applied — three files, 168 diff lines. It has no upstream counterpart.
-- Patch 4: `text-input-automation.patch`, written for DBFlux against this directory with
+- Patch 4: `text-input-automation.patch`, written for the upstream project DBFlux against this directory with
   patches 1 to 3 applied — one file, 105 diff lines. It has no upstream counterpart.
-- Patch 5: `read-only-accessibility.patch`, written for DBFlux against this directory with
+- Patch 5: `read-only-accessibility.patch`, written for the upstream project DBFlux against this directory with
   patches 1 to 4 applied — three files, 108 diff lines. It has no upstream counterpart.
-- Patch 6: `letter-spacing.patch`, written for DBFlux against this directory with
+- Patch 6: `letter-spacing.patch`, written for the upstream project DBFlux against this directory with
   patches 1 to 5 applied — five files, 279 diff lines. It has no upstream counterpart.
-- Patch 7: `keyboard-dispatch.patch`, written for DBFlux against this directory with
+- Patch 7: `keyboard-dispatch.patch`, written for the upstream project DBFlux against this directory with
   patches 1 to 6 applied — three files, 171 diff lines. It has no upstream counterpart.
 - `[workspace]` is appended to `Cargo.toml` so Cargo does not expect this crate in the
   parent workspace's member list.
@@ -269,8 +269,7 @@ next refresh starts clean again.
 The vendored delta is not byte-identical to the fork's branch in one deliberate place:
 the `src/text_system/line.rs` hunk imports only `ScaledPixels` and `TransformationMatrix`,
 dropping the `ShapedGlyph` and `ShapedRun` that upstream's current code no longer needs.
-Without that trim the crate builds with an `unused_imports` warning, and a path dependency
-is linted as first-party code, so `cargo clippy --workspace -- -D warnings` would fail.
+Without that trim the crate builds with an `unused_imports` warning.
 
 Patch 2 leaves out three parts of gpui-mcp's GPUI delta:
 
@@ -283,7 +282,7 @@ Patch 2 leaves out three parts of gpui-mcp's GPUI delta:
   click or drag handlers, its active state, and showing a tooltip notify the view that
   painted the element instead of refreshing the window, and hiding a tooltip calls
   `request_frame`. Upstream calls it the one change that alters GPUI's behavior rather than
-  adding to it. The bridge does not depend on it, and DBFlux keeps upstream gpui's redraws,
+  adding to it. The bridge does not depend on it, and DataTab keeps upstream gpui's redraws,
   so it stays out of a patch that only ships with the automation feature in mind.
 
 The ported `view_cache_miss` also compares the view's `transform`, which patch 1 added to
@@ -291,7 +290,7 @@ the view cache key: a view drawn under a new element transform renders again, as
 before the refresh, and reports `ViewRenderCause::LayoutChanged`.
 
 The manifest also carries a `[package.metadata.cargo-machete]` exemption for `tracing`,
-which the published crate does not declare: CI runs `cargo machete` over the whole
+which the published crate does not declare: when run locally, `cargo machete` reads the whole
 directory tree, so it analyses this crate too, and upstream only reaches `tracing` through
 a cfg'd path the heuristic does not follow. Upstream records the same crate in its
 `[package.metadata.cargo-shear]` list for the same reason. `refresh.sh` appends the block,
@@ -299,29 +298,23 @@ so a refresh reproduces it.
 
 ## Refreshing
 
-```sh
-vendor/gpui-pre/refresh.sh 0.3.6   # new upstream version
-```
+From the repository root, set `H` to the resource-limit wrapper you build with (or leave it empty) and run `$H vendor/gpui-pre/refresh.sh <version>`. The script downloads the published crate and applies these seven files in order:
 
-The script downloads the published crate, rebuilds this directory from it and re-applies
-`element-transform.patch`, `frame-observer.patch`, `subscription-drop-log.patch`,
-`text-input-automation.patch`, `read-only-accessibility.patch` and then `letter-spacing.patch`.
-It leaves a
-`<file>.<patch>.rej` file behind for any hunk that no longer applies, for example
-`src/window.rs.frame-observer.rej`; resolve them by reading the rejected hunk and porting
-it (see [Manual merges](#manual-merges)), then delete the `.rej`.
+1. `element-transform.patch`
+2. `frame-observer.patch`
+3. `subscription-drop-log.patch`
+4. `text-input-automation.patch`
+5. `read-only-accessibility.patch`
+6. `letter-spacing.patch`
+7. `keyboard-dispatch.patch`
 
-Afterwards, update the `[patch.crates-io]` version constraint in the root `Cargo.toml`
-(`gpui = { package = "gpui-pre", version = "=0.3.6" }`, `gpui-pre-platform`,
-`gpui-component` as needed) and run:
+Resolve each tagged `.rej` as described in [Manual merges](#manual-merges). Regenerate the patch from the merged tree with plain `git diff` against the preceding patch state, preserving its path layout. Delete the resolved rejects and repeat the refresh.
+
+Keep the root `[patch.crates-io]` path entry and update the matching GPUI dependency pins in `Cargo.toml`. Move each affected registry crate with `$H cargo update -p <crate> --precise <version>`. Check the crate and schema layout:
 
 ```sh
-cargo check -p gpui-pre --manifest-path vendor/gpui-pre/Cargo.toml   # patches still compile
-cargo nextest run -p dbflux_schema_viz                               # layout is unchanged
-cargo check --workspace
+$H cargo check -p gpui-pre --locked
+$H cargo test -p datatab_schema_viz --locked test_compute_layout_height_invariants
 ```
 
-When one of the features lands in a published `gpui-pre`, drop its patch from the list in
-`refresh.sh` and from this file. When both have landed, delete this directory and the
-`[patch.crates-io]` entry with it: neither the schema visualizer nor the automation bridge
-needs a change.
+When a published version provides a patch's feature, remove that patch from the script and this list. When every patch has landed, remove the directory and its path entry.

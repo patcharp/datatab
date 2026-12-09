@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use datatab_core::{ColumnMeta, QueryResult, RowState, Value};
@@ -50,6 +50,13 @@ pub struct CellValue {
     /// Whether `display_text` is a legend the host shows in place of an
     /// empty value rather than the value itself.
     placeholder: bool,
+
+    /// Whether the cell came from an ObjectId, for document writes.
+    object_id_origin: bool,
+
+    /// Whether the cell text came from a Decimal128, for a document copy that
+    /// must keep the decimal type even when its text uses an exponent form.
+    decimal_origin: bool,
 
     /// The `(label, id_suffix)` pair a resolved foreign key draws on one
     /// line; see [`Self::with_fk_label`]. `None` on every other cell.
@@ -106,6 +113,18 @@ impl TableModel {
         self.rows.get(row).and_then(|r| r.cells.get(col))
     }
 
+    /// Whether `row` has an identity that a reload can match under
+    /// `identity_columns`, so [`EditBuffer::snapshot_by_identity`] can key its
+    /// pending edits. Read-only: it neither lifts nor drops an edit.
+    pub fn row_identity_readable(&self, row: usize, identity_columns: &[usize]) -> bool {
+        row_identity(
+            self,
+            row,
+            &RowIdentityScheme::Columns(identity_columns.to_vec()),
+        )
+        .is_some()
+    }
+
     /// Update a row with new values from the database (e.g., after RETURNING).
     ///
     /// Returns a new TableModel with the updated row data.
@@ -121,15 +140,19 @@ impl TableModel {
     }
 
     /// The model with row `row_idx` showing the cells `edits` overrides in
-    /// it, and every other cell unchanged. The cells are copied as they are,
-    /// so values a `Value` cannot hold (binary sizes, placeholders) survive.
+    /// it, and every other cell unchanged. Overrides keep their cell
+    /// representation, including binary sizes and placeholders.
     pub fn with_row_edits(&self, row_idx: usize, edits: &EditBuffer) -> Self {
         let mut new_rows = self.rows.clone();
 
         if let Some(row) = new_rows.get_mut(row_idx) {
             for (col, cell) in row.cells.iter_mut().enumerate() {
                 if edits.is_cell_dirty(row_idx, col) {
-                    *cell = edits.get_cell(row_idx, col, &CellValue::null()).clone();
+                    let mut edited = edits.get_cell(row_idx, col, &CellValue::null()).clone();
+                    if matches!(edited.kind, CellKind::Text(_)) {
+                        edited.object_id_origin |= cell.object_id_origin;
+                    }
+                    *cell = edited;
                 }
             }
         }
@@ -262,7 +285,11 @@ impl From<&Value> for CellValue {
             Value::DateTime(dt) => CellValue::text(&dt.format("%Y-%m-%d %H:%M:%S").to_string()),
             Value::Date(d) => CellValue::text(&d.format("%Y-%m-%d").to_string()),
             Value::Time(t) => CellValue::text(&t.format("%H:%M:%S").to_string()),
-            Value::ObjectId(id) => CellValue::text(id.as_str()),
+            Value::ObjectId(id) => {
+                let mut cell = CellValue::text(id);
+                cell.object_id_origin = true;
+                cell
+            }
             Value::Unsupported(type_name) => CellValue::unsupported(type_name),
 
             Value::Json(_) | Value::Array(_) | Value::Document(_) => {
@@ -300,6 +327,8 @@ impl CellValue {
             kind: CellKind::Null,
             display_text: "NULL".into(),
             placeholder: false,
+            object_id_origin: false,
+            decimal_origin: false,
             fk_spans: None,
         }
     }
@@ -309,6 +338,8 @@ impl CellValue {
             kind: CellKind::Bool(b),
             display_text: if b { "true" } else { "false" }.into(),
             placeholder: false,
+            object_id_origin: false,
+            decimal_origin: false,
             fk_spans: None,
         }
     }
@@ -318,6 +349,8 @@ impl CellValue {
             kind: CellKind::Int(i),
             display_text: i.to_string().into(),
             placeholder: false,
+            object_id_origin: false,
+            decimal_origin: false,
             fk_spans: None,
         }
     }
@@ -332,6 +365,8 @@ impl CellValue {
             kind: CellKind::Float(f),
             display_text: display.into(),
             placeholder: false,
+            object_id_origin: false,
+            decimal_origin: false,
             fk_spans: None,
         }
     }
@@ -354,8 +389,19 @@ impl CellValue {
             kind: CellKind::Text(s.into()),
             display_text,
             placeholder: false,
+            object_id_origin: false,
+            decimal_origin: false,
             fk_spans: None,
         }
+    }
+
+    /// A text cell holding the exact text of a Decimal128 copied from the
+    /// database. A new-row copy sends it back as `$numberDecimal`, so a form
+    /// the decimal editor does not accept (an exponent) still copies.
+    pub fn decimal(decimal: &str) -> Self {
+        let mut cell = Self::text(decimal);
+        cell.decimal_origin = true;
+        cell
     }
 
     pub fn bytes(len: usize) -> Self {
@@ -363,6 +409,8 @@ impl CellValue {
             kind: CellKind::Bytes(len),
             display_text: format!("<{} bytes>", len).into(),
             placeholder: false,
+            object_id_origin: false,
+            decimal_origin: false,
             fk_spans: None,
         }
     }
@@ -374,6 +422,8 @@ impl CellValue {
             kind: CellKind::Unsupported(type_name.into()),
             display_text: label.into(),
             placeholder: false,
+            object_id_origin: false,
+            decimal_origin: false,
             fk_spans: None,
         }
     }
@@ -396,6 +446,8 @@ impl CellValue {
             kind: CellKind::Json(s.into()),
             display_text,
             placeholder: false,
+            object_id_origin: false,
+            decimal_origin: false,
             fk_spans: None,
         }
     }
@@ -406,6 +458,8 @@ impl CellValue {
             kind: CellKind::Missing,
             display_text: "missing".into(),
             placeholder: false,
+            object_id_origin: false,
+            decimal_origin: false,
             fk_spans: None,
         }
     }
@@ -424,6 +478,8 @@ impl CellValue {
             kind: CellKind::Nested { is_array, count },
             display_text: display_text.into(),
             placeholder: false,
+            object_id_origin: false,
+            decimal_origin: false,
             fk_spans: None,
         }
     }
@@ -438,6 +494,8 @@ impl CellValue {
             kind: CellKind::Text("".into()),
             display_text: legend.into(),
             placeholder: true,
+            object_id_origin: false,
+            decimal_origin: false,
             fk_spans: None,
         }
     }
@@ -500,6 +558,8 @@ impl CellValue {
             kind: CellKind::AutoGenerated(expression.into()),
             display_text: expression.into(),
             placeholder: false,
+            object_id_origin: false,
+            decimal_origin: false,
             fk_spans: None,
         }
     }
@@ -618,6 +678,16 @@ impl CellValue {
             CellKind::Json(_) => true,
             _ => false,
         }
+    }
+
+    /// Whether a document write can use the cell's original ObjectId type.
+    pub fn has_object_id_origin(&self) -> bool {
+        self.object_id_origin
+    }
+
+    /// Whether the cell text came from a Decimal128 copied from the database.
+    pub fn has_decimal_origin(&self) -> bool {
+        self.decimal_origin
     }
 
     /// Convert CellValue to Value for database operations.
@@ -748,7 +818,13 @@ fn row_identity(
 #[derive(Debug, Clone, Default)]
 pub struct KeyedPendingEdits {
     identity: RowIdentityScheme,
-    column_count: usize,
+    /// The columns the edits were staged on, in their model's order. Cells
+    /// keep their old column index, which this list turns into a column
+    /// identity when the reloaded model is laid out.
+    columns: Vec<ColumnSpec>,
+    /// Whether a reloaded model matches cells by column id. Only a document
+    /// grid does; every other grid keeps the index matching it always had.
+    columns_by_name: bool,
     rows: Vec<KeyedRowEdits>,
     /// Edited rows whose identity could not be read.
     unkeyed_rows: usize,
@@ -764,7 +840,10 @@ struct KeyedRowEdits {
 
 #[derive(Debug, Clone)]
 struct KeyedInsert {
-    data: Vec<CellValue>,
+    cells: Vec<(usize, CellValue)>,
+    /// Length of the insert's data vector, so a grid that keeps index
+    /// matching restores the same vector shape.
+    len: usize,
     anchor: KeyedAnchor,
 }
 
@@ -775,6 +854,35 @@ enum KeyedAnchor {
     BeforeFirst,
     After(Vec<IdentityValue>),
     End,
+}
+
+impl KeyedPendingEdits {
+    /// The columns these edits stage a value on, so a host can keep a column
+    /// the reloaded page no longer holds from losing its unsent value. A
+    /// pending insert's missing or null cells name no typed value and are
+    /// left out.
+    pub fn referenced_columns(&self) -> Vec<ColumnSpec> {
+        let mut seen = HashSet::new();
+        let mut columns = Vec::new();
+
+        let cells = self.rows.iter().flat_map(|row| row.cells.iter()).chain(
+            self.inserts
+                .iter()
+                .flat_map(|insert| insert.cells.iter())
+                .filter(|(_, cell)| !cell.is_missing() && !cell.is_null()),
+        );
+
+        for &(col, _) in cells {
+            let Some(column) = self.columns.get(col) else {
+                continue;
+            };
+            if seen.insert(column.id.clone()) {
+                columns.push(column.clone());
+            }
+        }
+
+        columns
+    }
 }
 
 /// Represents what a visual row index maps to.
@@ -960,7 +1068,27 @@ impl EditBuffer {
         model: &TableModel,
         identity_columns: &[usize],
     ) -> KeyedPendingEdits {
-        self.snapshot_with(model, RowIdentityScheme::Columns(identity_columns.to_vec()))
+        self.snapshot_with(
+            model,
+            RowIdentityScheme::Columns(identity_columns.to_vec()),
+            false,
+        )
+    }
+
+    /// Like [`EditBuffer::snapshot_by_identity`], but cells are matched to the
+    /// reloaded model by column id instead of index, so a document grid whose
+    /// page holds another set of columns can lay each value under its own
+    /// field.
+    pub fn snapshot_by_identity_matching_columns(
+        &self,
+        model: &TableModel,
+        identity_columns: &[usize],
+    ) -> KeyedPendingEdits {
+        self.snapshot_with(
+            model,
+            RowIdentityScheme::Columns(identity_columns.to_vec()),
+            true,
+        )
     }
 
     /// Lift the pending edits off the rows of `model`, keyed by row index.
@@ -971,10 +1099,21 @@ impl EditBuffer {
     /// it already had where they were, such as one that appends rows. An edit
     /// on an index the reloaded model does not reach is dropped and counted.
     pub fn snapshot_by_position(&self, model: &TableModel) -> KeyedPendingEdits {
-        self.snapshot_with(model, RowIdentityScheme::Position)
+        self.snapshot_with(model, RowIdentityScheme::Position, false)
     }
 
-    fn snapshot_with(&self, model: &TableModel, identity: RowIdentityScheme) -> KeyedPendingEdits {
+    /// Like [`EditBuffer::snapshot_by_position`], with cells matched by
+    /// column id for a document grid.
+    pub fn snapshot_by_position_matching_columns(&self, model: &TableModel) -> KeyedPendingEdits {
+        self.snapshot_with(model, RowIdentityScheme::Position, true)
+    }
+
+    fn snapshot_with(
+        &self,
+        model: &TableModel,
+        identity: RowIdentityScheme,
+        columns_by_name: bool,
+    ) -> KeyedPendingEdits {
         let mut edited_rows: BTreeSet<usize> = self.overrides.keys().map(|&(row, _)| row).collect();
         edited_rows.extend(
             self.row_states
@@ -985,7 +1124,8 @@ impl EditBuffer {
 
         let mut snapshot = KeyedPendingEdits {
             identity,
-            column_count: model.col_count(),
+            columns: model.columns.clone(),
+            columns_by_name,
             ..KeyedPendingEdits::default()
         };
 
@@ -998,6 +1138,7 @@ impl EditBuffer {
             let mut cells: Vec<(usize, CellValue)> = self
                 .row_changes(row)
                 .into_iter()
+                .filter(|(col, _)| *col < model.col_count())
                 .map(|(col, value)| (col, value.clone()))
                 .collect();
             cells.sort_by_key(|(col, _)| *col);
@@ -1016,7 +1157,14 @@ impl EditBuffer {
             .pending_inserts
             .iter()
             .map(|insert| KeyedInsert {
-                data: insert.data.clone(),
+                cells: insert
+                    .data
+                    .iter()
+                    .enumerate()
+                    .filter(|(col, _)| *col < model.col_count())
+                    .map(|(col, value)| (col, value.clone()))
+                    .collect(),
+                len: insert.data.len(),
                 anchor: match insert.anchor {
                     InsertAnchor::BeforeFirst => KeyedAnchor::BeforeFirst,
                     InsertAnchor::After(row) => row_identity(model, row, &snapshot.identity)
@@ -1030,17 +1178,64 @@ impl EditBuffer {
     }
 
     /// Lay `edits` onto the rows of `model`, the model this buffer was just
-    /// rebased onto, matching each edited row by its identity.
+    /// rebased onto, matching each edited row by its identity and each cell by
+    /// its column's identity (`ColumnSpec::id`).
     ///
     /// Returns how many edited rows were dropped because no row of `model`
-    /// carries their identity (or it could not be read). Undo history is not
-    /// restored: it addresses the rows of the replaced model.
+    /// carries their identity (or it could not be read). A value whose column
+    /// is not in `model` cannot be laid anywhere, so a model that cannot hold
+    /// every staged column drops all of them and reports them, as a changed
+    /// shape always did. Undo history is not restored: it addresses the rows
+    /// of the replaced model.
     pub fn restore_by_identity(&mut self, edits: KeyedPendingEdits, model: &TableModel) -> usize {
         let mut dropped_rows = edits.unkeyed_rows;
+        let columns_by_name = edits.columns_by_name;
 
-        // Cells are addressed by column index, which only means the same
-        // column in a model of the same shape.
-        if model.col_count() != edits.column_count {
+        // A cell keeps its old column index; this maps each old column to the
+        // column of the new model that carries the same id. Only a document
+        // grid matches by id. Every other grid keeps the index matching it
+        // always had: another column count drops everything, and the same
+        // count maps each cell to the column at its index (duplicate ids
+        // included). A model with the same column ids at the same indices
+        // keeps even duplicate ids at their index.
+        let column_swap: Vec<Option<usize>> = if !columns_by_name {
+            if edits.columns.len() != model.col_count() {
+                return dropped_rows + edits.rows.len() + edits.inserts.len();
+            }
+            (0..edits.columns.len()).map(Some).collect()
+        } else {
+            let same_shape = edits.columns.len() == model.col_count()
+                && edits
+                    .columns
+                    .iter()
+                    .zip(&model.columns)
+                    .all(|(old, new)| old.id == new.id);
+            edits
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(old_col, old)| {
+                    if same_shape {
+                        return Some(old_col);
+                    }
+                    model.columns.iter().position(|new| new.id == old.id)
+                })
+                .collect()
+        };
+
+        let mut loses_a_column = false;
+        for (old_col, _) in edits.rows.iter().flat_map(|row| row.cells.iter()).chain(
+            edits
+                .inserts
+                .iter()
+                .flat_map(|insert| insert.cells.iter())
+                .filter(|(_, cell)| !cell.is_missing() && !cell.is_null()),
+        ) {
+            if column_swap.get(*old_col).copied().flatten().is_none() {
+                loses_a_column = true;
+            }
+        }
+        if loses_a_column {
             return dropped_rows + edits.rows.len() + edits.inserts.len();
         }
 
@@ -1057,8 +1252,10 @@ impl EditBuffer {
                 continue;
             };
 
-            for (col, value) in row_edits.cells {
-                self.overrides.insert((row, col), value);
+            for (old_col, value) in row_edits.cells {
+                if let Some(col) = column_swap.get(old_col).copied().flatten() {
+                    self.overrides.insert((row, col), value);
+                }
             }
             self.set_row_state(row, row_edits.state);
         }
@@ -1072,10 +1269,23 @@ impl EditBuffer {
                 KeyedAnchor::End => InsertAnchor::End,
             };
 
-            self.pending_inserts.push(PendingInsert {
-                data: insert.data,
-                anchor,
-            });
+            let mut data = vec![
+                CellValue::missing();
+                if columns_by_name {
+                    model.col_count()
+                } else {
+                    insert.len
+                }
+            ];
+            for (old_col, value) in insert.cells {
+                if let Some(col) = column_swap.get(old_col).copied().flatten()
+                    && let Some(slot) = data.get_mut(col)
+                {
+                    *slot = value;
+                }
+            }
+
+            self.pending_inserts.push(PendingInsert { data, anchor });
         }
 
         dropped_rows
@@ -1435,6 +1645,16 @@ impl EditBuffer {
             .and_then(|insert| insert.data.get(col).cloned());
 
         if let Some(old) = old_value {
+            let mut value = value;
+            if matches!(value.kind, CellKind::Text(_)) {
+                value.object_id_origin |= old.object_id_origin;
+                // Closing the editor without changing the text must keep a
+                // copied Decimal128: its exponent form is refused by the
+                // decimal editor's validation. Changed text keeps no origin.
+                value.decimal_origin |=
+                    old.decimal_origin && value.display_text() == old.display_text();
+            }
+
             self.push_undo(EditAction::SetInsertCell {
                 insert_idx,
                 col,
@@ -1716,6 +1936,7 @@ mod tests {
         CellValue, ColumnKind, ColumnSpec, EditBuffer, FK_LABEL_DISPLAY_LEN, IdentityValue,
         InsertAnchor, RowData, RowState, TableModel, VisualRowSource,
     };
+    use datatab_core::Value;
 
     #[test]
     fn compute_visual_order_interleaves_pending_inserts() {
@@ -2167,6 +2388,53 @@ mod tests {
     }
 
     #[test]
+    fn changing_a_pending_object_id_keeps_its_origin_through_undo_and_redo() {
+        let original = "507f1f77bcf86cd799439011";
+        let edited = "507f1f77bcf86cd799439012";
+        let mut buffer = EditBuffer::new();
+        let insert = buffer.add_pending_insert(vec![
+            CellValue::from(&Value::ObjectId(original.to_string())),
+            CellValue::text(original),
+        ]);
+        let check = |buffer: &EditBuffer, expected: &str| {
+            let row = buffer.get_pending_insert_by_idx(insert).expect("insert");
+            let object_id = row.first().expect("ObjectId");
+            let text = row.get(1).expect("text");
+            assert!(object_id.has_object_id_origin());
+            assert!(!text.has_object_id_origin());
+            assert_eq!(object_id.to_value(), Value::Text(expected.to_string()));
+            assert!(object_id.holds_same_value(&CellValue::text(expected)));
+        };
+
+        buffer.set_insert_cell(insert, 0, CellValue::text(edited));
+        check(&buffer, edited);
+        assert!(buffer.undo());
+        check(&buffer, original);
+        assert!(buffer.redo());
+        check(&buffer, edited);
+    }
+
+    #[test]
+    fn staging_the_same_decimal_text_keeps_the_pending_cells_origin() {
+        let mut buffer = EditBuffer::new();
+        let insert = buffer.add_pending_insert(vec![CellValue::decimal("1E-7")]);
+
+        buffer.set_insert_cell(insert, 0, CellValue::text("1E-7"));
+        let cell = &buffer.pending_inserts()[insert].data[0];
+        assert!(
+            cell.has_decimal_origin(),
+            "closing the editor with the same text must keep the copied decimal"
+        );
+
+        buffer.set_insert_cell(insert, 0, CellValue::text("2.5"));
+        let cell = &buffer.pending_inserts()[insert].data[0];
+        assert!(
+            !cell.has_decimal_origin(),
+            "changed text must go through the typed validation"
+        );
+    }
+
+    #[test]
     fn dirty_rows_and_pending_deletes_are_tracked_separately() {
         let mut buffer = EditBuffer::new();
         buffer.set_base_row_count(4);
@@ -2554,6 +2822,8 @@ mod tests {
     #[test]
     fn keeping_row_edits_changes_only_the_edited_cells() {
         let mut model = keyed_model(&[1, 2]);
+        model.rows[0].cells[1] =
+            CellValue::from(&Value::ObjectId("507f1f77bcf86cd799439011".to_string()));
         model.rows[0].cells.push(CellValue::bytes(16));
 
         let mut buffer = EditBuffer::new();
@@ -2562,7 +2832,12 @@ mod tests {
 
         let kept = model.with_row_edits(0, &buffer);
 
-        assert_eq!(kept.cell(0, 1).unwrap().display_text().as_ref(), "edited");
+        let edited = kept.cell(0, 1).expect("edited cell");
+        assert_eq!(edited.display_text().as_ref(), "edited");
+        assert!(
+            edited.has_object_id_origin(),
+            "the saved edit keeps its ObjectId origin"
+        );
         assert!(
             kept.cell(0, 2)
                 .unwrap()

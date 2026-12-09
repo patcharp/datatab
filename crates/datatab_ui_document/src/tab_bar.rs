@@ -388,13 +388,18 @@ impl TabBar {
         .when_some(tooltip, |el, tooltip| {
             el.tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
         })
-        // Click to activate
+        // Click to activate. Every header click also tells the workspace to
+        // hand the keyboard to the tab's content: the workspace root is
+        // focusable and takes it on the click's mouse-down. Activating here,
+        // then emitting for both the active and an inactive tab, keeps that
+        // one path and stays useful to a bar rendered without a workspace.
         .on_click({
             let tab_manager = tab_manager.clone();
             cx.listener(move |_this, _event, _window, cx| {
-                tab_manager.update(cx, |mgr, cx| {
-                    mgr.activate(id, cx);
-                });
+                if tab_manager.read(cx).active_id() != Some(id) {
+                    tab_manager.update(cx, |mgr, cx| mgr.activate(id, cx));
+                }
+                cx.emit(TabBarEvent::ActiveTabClicked(id));
             })
         })
         // Middle-click to close: routed through the workspace, like every
@@ -537,6 +542,9 @@ impl EventEmitter<TabBarEvent> for TabBar {}
 #[derive(Clone, Debug)]
 pub enum TabBarEvent {
     NewTabRequested,
+    /// A click on a tab header, after the bar has activated that tab. The
+    /// workspace hands the keyboard to the tab's content.
+    ActiveTabClicked(DocumentId),
     CloseTab(DocumentId),
     CloseOtherTabs(DocumentId),
     CloseAllTabs,
@@ -811,6 +819,82 @@ mod tests {
                 tab.size.width
             );
         }
+    }
+
+    /// The active tab keeps its other gestures: a middle-click still asks for
+    /// its close, and a right-click still opens its context menu.
+    #[gpui::test]
+    fn middle_click_and_context_menu_still_work_on_the_active_tab(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        cx.update(theme::init);
+        cx.update(|cx| {
+            let host = cx.new(|_| ToastHost::new());
+            cx.set_global(ToastGlobal { host });
+        });
+
+        let app_state = cx.update(|cx| {
+            cx.new(|_| {
+                AppStateEntity::new_with_storage_runtime(
+                    StorageRuntime::in_memory().expect("isolated storage runtime"),
+                )
+                .expect("test storage setup")
+            })
+        });
+        let manager = cx.update(|cx| cx.new(|_| TabManager::new()));
+        let (bar, window) = cx.add_window_view({
+            let manager = manager.clone();
+            move |_, cx| TabBar::new(manager, cx)
+        });
+
+        let active = window.update(|window, cx| {
+            let document = cx.new(|cx| {
+                CodeDocument::new_with_language(app_state, None, QueryLanguage::Sql, window, cx)
+            });
+            let id = document.read(cx).id();
+            let pane = CodeDocument::into_pane(document, cx);
+            manager.update(cx, |manager, cx| {
+                manager.open(Tab::Pane(Box::new(pane)), cx);
+            });
+            id
+        });
+        window.update(|window, _| window.refresh());
+        window.run_until_parked();
+
+        let selector = Box::leak(format!("tab-{}", active.0).into_boxed_str());
+        let bounds = window
+            .debug_bounds(selector)
+            .expect("the active tab is laid out");
+
+        let events: Rc<RefCell<Vec<TabBarEvent>>> = Rc::new(RefCell::new(Vec::new()));
+        let sink = events.clone();
+        window.update(|_, cx| {
+            cx.subscribe(&bar, move |_, event: &TabBarEvent, _| {
+                sink.borrow_mut().push(event.clone());
+            })
+            .detach();
+        });
+
+        window.simulate_mouse_down(
+            bounds.center(),
+            gpui::MouseButton::Middle,
+            gpui::Modifiers::default(),
+        );
+        assert!(
+            matches!(events.borrow().as_slice(), [TabBarEvent::CloseTab(id)] if *id == active),
+            "a middle-click on the active tab still asks for its close"
+        );
+
+        window.simulate_mouse_down(
+            bounds.center(),
+            gpui::MouseButton::Right,
+            gpui::Modifiers::default(),
+        );
+        let menu = window.update(|_, cx| bar.read(cx).context_menu_state().cloned());
+        assert_eq!(
+            menu.map(|menu| menu.tab_id),
+            Some(active),
+            "a right-click on the active tab still opens its context menu"
+        );
     }
 
     /// Keeps the latest rendered accessibility frame of the window it observes.

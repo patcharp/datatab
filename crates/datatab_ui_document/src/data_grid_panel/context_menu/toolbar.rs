@@ -374,8 +374,18 @@ impl DataGridPanel {
             actions.extend(self.document_query_bar_actions(cx));
         }
 
-        if self.has_pending_edits(cx) || self.has_pending_document_commit(cx) {
+        let can_save = self.has_pending_edits(cx)
+            || self.has_pending_document_commit(cx)
+            // A value still being typed is work Save collects (#790).
+            || self.has_unsaved_input(cx);
+        // Unreadable JSON cannot be saved, so it only offers Revert (#769).
+        let can_revert = can_save
+            || (self.view_config.mode == crate::DataViewMode::Json && self.has_unsent_json_edits());
+
+        if can_save {
             actions.push(ToolbarAction::SaveChanges);
+        }
+        if can_revert {
             actions.push(ToolbarAction::RevertChanges);
         }
 
@@ -764,6 +774,17 @@ impl DataGridPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.document_save_running(cx)
+            && matches!(
+                action,
+                ToolbarAction::SaveChanges
+                    | ToolbarAction::RevertChanges
+                    | ToolbarAction::ClearFilter
+            )
+        {
+            return;
+        }
+
         match action {
             ToolbarAction::Export => self.export_results(window, cx),
             ToolbarAction::ClearFilter => {

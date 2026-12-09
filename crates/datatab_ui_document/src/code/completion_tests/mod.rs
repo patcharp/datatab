@@ -20,8 +20,13 @@ impl gpui::FrameObserver for MenuWidths {
     }
 }
 
-#[gpui::test]
-fn completion_menu_keeps_table_labels_visible_while_typing(cx: &mut TestAppContext) {
+struct CompletionMenuFixture<'a> {
+    window: &'a mut gpui::VisualTestContext,
+    menu_width: std::sync::Arc<MenuWidths>,
+    expected_width: Rc<std::cell::Cell<Option<gpui::Pixels>>>,
+}
+
+fn open_table_completions(cx: &mut TestAppContext) -> CompletionMenuFixture<'_> {
     struct TableCompletions;
 
     impl gpui_component::input::CompletionProvider for TableCompletions {
@@ -116,6 +121,20 @@ fn completion_menu_keeps_table_labels_visible_while_typing(cx: &mut TestAppConte
     let input = input_slot.borrow().clone().expect("editor input");
     window.run_until_parked();
     window.update(|window, cx| input.update(cx, |state, cx| state.show_completions(window, cx)));
+    CompletionMenuFixture {
+        window,
+        menu_width,
+        expected_width,
+    }
+}
+
+#[gpui::test]
+fn completion_menu_keeps_table_labels_visible_while_typing(cx: &mut TestAppContext) {
+    let CompletionMenuFixture {
+        window,
+        menu_width,
+        expected_width,
+    } = open_table_completions(cx);
     let mut widths = Vec::new();
 
     for text in ["", "t", "bl", "_verification_"] {
@@ -147,4 +166,31 @@ fn completion_menu_keeps_table_labels_visible_while_typing(cx: &mut TestAppConte
             "highlighting a prefix must not shrink unchanged labels: {widths:?}"
         );
     }
+}
+
+#[gpui::test]
+fn completion_rows_keep_the_compact_row_style(cx: &mut TestAppContext) {
+    use datatab_components::accessibility::FrameCapture;
+
+    let window = open_table_completions(cx).window;
+    let capture = FrameCapture::observe(window);
+    let frame = capture.frame(window);
+    let row = |label: &str| {
+        frame
+            .nodes()
+            .find_map(|(_, node)| {
+                let accessible = frame.accessibility_node(node)?;
+                (accessible.label() == Some(label)).then(|| node.bounds())
+            })
+            .unwrap_or_else(|| panic!("missing completion row {label}"))
+    };
+    let first = row("tbl_verification_profile");
+    let second = row("tbl_verification_data");
+    let expected = window.update(|window, _| gpui::rems(1.25).to_pixels(window.rem_size()));
+    assert!(
+        (first.size.height - expected).abs() <= gpui::px(0.5),
+        "completion row height {:?}, expected {expected:?}",
+        first.size.height
+    );
+    assert_eq!(second.top(), first.bottom());
 }

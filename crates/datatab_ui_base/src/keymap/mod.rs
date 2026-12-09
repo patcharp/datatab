@@ -372,7 +372,7 @@ impl Drop for KeymapStateTestGuard {
 const DERIVED_BINDING_META: KeyBindingMetaIndex = KeyBindingMetaIndex(0xDBF1);
 
 #[derive(Default)]
-struct DerivedKeybindingSources(Vec<fn() -> Vec<KeyBinding>>);
+struct DerivedKeybindingSources(Vec<fn(&App) -> Vec<KeyBinding>>);
 
 impl Global for DerivedKeybindingSources {}
 
@@ -401,7 +401,7 @@ pub fn init_keymap(cx: &mut App) {
     })
     .detach();
 
-    register_derived_keybindings(keymap_keybindings, cx);
+    register_derived_keybindings(|_| keymap_keybindings(), cx);
 
     cx.set_global(datatab_components::actions::ShortcutLabels(Box::new(
         |context, command| {
@@ -443,8 +443,9 @@ fn is_us_keyboard_layout(layout_id: &str) -> bool {
 
 /// Registers `source` as a producer of native GPUI bindings generated from
 /// the effective keymap, and binds what it produces now. Every registered
-/// producer runs again whenever the overrides change.
-pub fn register_derived_keybindings(source: fn() -> Vec<KeyBinding>, cx: &mut App) {
+/// producer runs again whenever the overrides change. Sources receive the app
+/// because `KeyBinding::load` requires it starting with gpui-pre 0.3.10.
+pub fn register_derived_keybindings(source: fn(&App) -> Vec<KeyBinding>, cx: &mut App) {
     cx.default_global::<DerivedKeybindingSources>()
         .0
         .push(source);
@@ -459,7 +460,7 @@ fn refresh_derived_keybindings(cx: &mut App) {
 
     let derived: Vec<KeyBinding> = sources
         .iter()
-        .flat_map(|source| source())
+        .flat_map(|source| source(cx))
         .map(|binding| binding.with_meta(DERIVED_BINDING_META))
         .collect();
 
@@ -925,6 +926,7 @@ pub fn known_context_names() -> Vec<&'static str> {
         WORKSPACE_KEY_CONTEXT,
         SETTINGS_WINDOW_KEY_CONTEXT,
         CONNECTION_MANAGER_WINDOW_KEY_CONTEXT,
+        bolt::keymap::OPEN_DROPDOWN_CONTEXT,
         VIM_MODE_KEY,
         LANGUAGE_KEY,
         "section",

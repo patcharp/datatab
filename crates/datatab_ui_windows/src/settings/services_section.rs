@@ -1,15 +1,16 @@
 use super::SettingsSection;
 use super::SettingsSectionId;
-use super::form_section::FormSection;
+use super::confirmation::{ConfirmAction, Confirmation};
+use super::form_section::{FormLoad, FormLoadFocus, FormSection, form_discard_confirmation};
 use super::section_trait::SectionFocusEvent;
 use datatab_app::keymap::Modifiers;
 use datatab_components::controls::InputState;
 use datatab_core::{RpcServiceKind, ServiceConfig};
 use datatab_ui_base::AppStateEntity;
 use datatab_ui_base::keymap::key_chord_from_gpui;
+use datatab_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
 use gpui::prelude::*;
 use gpui::*;
-use gpui_component::dialog::{Dialog, DialogButtonProps};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum ServiceFocus {
@@ -41,6 +42,10 @@ pub(super) enum ServiceFormRow {
 pub(super) struct ServicesSection {
     pub(super) app_state: Entity<AppStateEntity>,
     pub(super) svc_services: Vec<ServiceConfig>,
+    /// Set when the initial read of the stored services failed: `svc_services`
+    /// is then empty rather than the stored list, so saving it would delete
+    /// every stored service.
+    pub(super) svc_load_failed: bool,
 
     pub(super) svc_focus: ServiceFocus,
     pub(super) svc_selected_idx: Option<usize>,
@@ -63,6 +68,7 @@ pub(super) struct ServicesSection {
 
     pub(super) editing_svc_idx: Option<usize>,
     pub(super) pending_delete_svc_idx: Option<usize>,
+    pub(super) pending_form_load: Option<FormLoad<usize>>,
     pub(super) content_focused: bool,
 }
 
@@ -83,6 +89,7 @@ impl ServicesSection {
         let mut section = Self {
             app_state,
             svc_services: Vec::new(),
+            svc_load_failed: false,
             svc_focus: ServiceFocus::List,
             svc_selected_idx: None,
             svc_list_scroll_handle: ScrollHandle::new(),
@@ -101,11 +108,20 @@ impl ServicesSection {
             svc_env_value_inputs: Vec::new(),
             editing_svc_idx: None,
             pending_delete_svc_idx: None,
+            pending_form_load: None,
             content_focused: false,
         };
 
         let runtime = section.app_state.read(cx).storage_runtime();
-        section.load_services(runtime);
+        if let Err(error) = section.load_services(runtime) {
+            report_error(
+                UserFacingError::new(
+                    ErrorKind::Storage,
+                    datatab_i18n::t!("settings.rpc_services.error.load_failed", error = error),
+                ),
+                cx,
+            );
+        }
         section
     }
 }
@@ -121,7 +137,10 @@ impl SettingsSection for ServicesSection {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pending_delete_svc_idx.is_some() || !self.content_focused {
+        if self.pending_delete_svc_idx.is_some()
+            || self.pending_form_load.is_some()
+            || !self.content_focused
+        {
             return;
         }
 
@@ -134,14 +153,12 @@ impl SettingsSection for ServicesSection {
         match self.svc_focus {
             ServiceFocus::List => match (chord.key.as_str(), chord.modifiers) {
                 ("j", modifiers) | ("down", modifiers) if modifiers == Modifiers::none() => {
-                    self.svc_move_next_profile();
-                    self.svc_load_selected_profile(window, cx);
+                    self.svc_request_list_move(1, window, cx);
                     self.svc_pending_scroll_idx = self.svc_selected_idx;
                     cx.notify();
                 }
                 ("k", modifiers) | ("up", modifiers) if modifiers == Modifiers::none() => {
-                    self.svc_move_prev_profile();
-                    self.svc_load_selected_profile(window, cx);
+                    self.svc_request_list_move(-1, window, cx);
                     self.svc_pending_scroll_idx = self.svc_selected_idx;
                     cx.notify();
                 }
@@ -157,22 +174,15 @@ impl SettingsSection for ServicesSection {
                     }
                 }
                 ("n", modifiers) if modifiers == Modifiers::none() => {
-                    self.svc_selected_idx = None;
-                    self.svc_load_selected_profile(window, cx);
-                    self.svc_enter_form(window, cx);
+                    self.request_form_load(FormLoad::new_form(FormLoadFocus::Form), window, cx);
                     cx.notify();
                 }
                 ("g", modifiers) if modifiers == Modifiers::none() => {
-                    self.svc_selected_idx = None;
-                    self.svc_load_selected_profile(window, cx);
+                    self.request_form_load(FormLoad::new_form(FormLoadFocus::List), window, cx);
                     cx.notify();
                 }
                 ("g", modifiers) if modifiers == Modifiers::shift() => {
-                    if !self.svc_services.is_empty() {
-                        self.svc_selected_idx = Some(self.svc_services.len() - 1);
-                        self.svc_load_selected_profile(window, cx);
-                        self.svc_pending_scroll_idx = self.svc_selected_idx;
-                    }
+                    self.svc_request_last(window, cx);
                     cx.notify();
                 }
                 _ => {}
@@ -266,6 +276,7 @@ impl SettingsSection for ServicesSection {
 impl FormSection for ServicesSection {
     type Focus = ServiceFocus;
     type FormField = ServiceFormRow;
+    type Entry = usize;
 
     fn focus_area(&self) -> Self::Focus {
         self.svc_focus
@@ -335,6 +346,49 @@ impl FormSection for ServicesSection {
         )
     }
 
+    fn loaded_entry(&self) -> Option<Self::Entry> {
+        self.editing_svc_idx
+    }
+
+    fn has_unsaved_form_changes(&self, cx: &App) -> bool {
+        self.has_unsaved_svc_changes(cx)
+    }
+
+    fn load_form_entry(
+        &mut self,
+        entry: Option<Self::Entry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match entry {
+            Some(idx) => {
+                self.svc_selected_idx = Some(idx);
+                self.svc_pending_scroll_idx = Some(idx);
+                self.edit_service(idx, window, cx);
+            }
+            None => {
+                self.svc_selected_idx = None;
+                self.clear_svc_form(window, cx);
+            }
+        }
+    }
+
+    fn discard_dialog_title(&self) -> &'static str {
+        "settings.rpc_services.discard_dialog_title"
+    }
+
+    fn discard_dialog_body(&self) -> &'static str {
+        "settings.rpc_services.discard_dialog.body"
+    }
+
+    fn pending_form_load(&self) -> Option<&FormLoad<Self::Entry>> {
+        self.pending_form_load.as_ref()
+    }
+
+    fn set_pending_form_load(&mut self, load: Option<FormLoad<Self::Entry>>) {
+        self.pending_form_load = load;
+    }
+
     fn focus_current_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.svc_focus_current_field(window, cx);
     }
@@ -378,47 +432,30 @@ impl FormSection for ServicesSection {
 
 impl Render for ServicesSection {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let show_svc_delete = self.pending_delete_svc_idx.is_some();
-        let svc_delete_name = self
-            .pending_delete_svc_idx
-            .and_then(|idx| self.svc_services.get(idx))
-            .map(|service| service.socket_id.clone())
-            .unwrap_or_default();
+        div().size_full().child(self.render_services_section(cx))
+    }
+}
 
-        div()
-            .size_full()
-            .child(self.render_services_section(cx))
-            .when(show_svc_delete, |element| {
-                let entity = cx.entity().clone();
-                let entity_cancel = entity.clone();
+impl ServicesSection {
+    pub(super) fn confirmation(&self, entity: &Entity<Self>) -> Option<Confirmation> {
+        if let Some(index) = self.pending_delete_svc_idx {
+            let name = self
+                .svc_services
+                .get(index)
+                .map(|service| service.socket_id.as_str())
+                .unwrap_or_default();
+            return Some(Confirmation::new(
+                entity,
+                datatab_i18n::t!("settings.rpc_services.delete_dialog_title"),
+                crate::labels::rpc_services_delete_body(name),
+                ConfirmAction::Delete,
+                Self::confirm_delete_service,
+                Self::cancel_delete_service,
+            ));
+        }
 
-                element.child(
-                    Dialog::new(cx)
-                        .title(datatab_i18n::t!(
-                            "settings.rpc_services.delete_dialog_title"
-                        ))
-                        .button_props(DialogButtonProps::default().show_cancel(true))
-                        .overlay_closable(false)
-                        .close_button(false)
-                        .on_ok(move |_, window, cx| {
-                            entity.update(cx, |section, cx| {
-                                section.confirm_delete_service(window, cx);
-                            });
-                            true
-                        })
-                        .on_cancel(move |_, _, cx| {
-                            entity_cancel.update(cx, |section, cx| {
-                                section.cancel_delete_service(cx);
-                            });
-                            true
-                        })
-                        .child(
-                            div()
-                                .text_sm()
-                                .child(crate::labels::rpc_services_delete_body(&svc_delete_name)),
-                        ),
-                )
-            })
+        self.pending_form_load.as_ref()?;
+        form_discard_confirmation(entity, self)
     }
 }
 
@@ -427,6 +464,8 @@ mod tests {
     const SERVICES_KEYS: &[&str] = &[
         "settings.rpc_services.delete_dialog_title",
         "settings.rpc_services.delete_dialog.body",
+        "settings.rpc_services.discard_dialog_title",
+        "settings.rpc_services.discard_dialog.body",
     ];
 
     #[test]

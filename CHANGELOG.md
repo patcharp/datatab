@@ -2,6 +2,73 @@
 
 All notable changes to DataTab will be documented in this file.
 
+## [0.1.5] - 2026-12-09
+
+### Changed
+
+* **UI kit** — Updated the UI kit. The text caret is thinner, and some tree rows now select when the mouse button is released.
+* **SSH routes** — When a connection cannot go through its SSH tunnel, the message says what cannot go through, why DataTab stops and what you can do.
+
+### Fixed
+
+* **Cell editing** — Typing after double-clicking a table cell goes into the cell editor.
+* **Editor** — Accepting a completion with Enter no longer runs a command.
+* **Dropdowns** — An open dropdown takes the keyboard: arrows move in the list, Enter picks and Escape closes only the list, so Escape no longer discards a connection form or closes the query builder.
+* **Command palette** — The command palette (Ctrl+Shift+P and the title-bar search) shows again.
+* **Tabs** — Clicking a tab's header puts the keyboard in that tab, and clicking the active tab's header keeps the keyboard in the editor.
+* **Keyboard** — `d` in the sidebar disconnects the selected connection, `G` goes to the last entry in the proxy and SSH tunnel lists and in the other Settings pages, Escape from a Settings field stays in the form, Tab wraps around the proxy and service forms, and a key pressed after adding a condition or filter stays in the builder.
+* **Unsaved settings** — Settings asks before a section switch, a list change, closing or quitting discards unsaved changes, and a keyboard move no longer drops an unsaved proxy or tunnel edit.
+* **Unsaved tab changes** — Quitting or closing the window asks first when a table or collection tab has changes that were not saved.
+* **Typing in Settings and builders** — Typing in a Settings field or a builder field no longer runs page or sidebar shortcuts, and the keyboard follows a mouse click in Settings and in the builder.
+* **Settings confirm dialogs** — Confirm dialogs in Settings have their buttons again, so you can delete proxies, SSH tunnels and other items, and leave a page with unsaved changes. A deleted proxy or SSH tunnel no longer stays in the form.
+* **Deleted proxies and tunnels** — A deleted proxy or SSH tunnel no longer comes back after a restart, and connections that used it now connect directly. Deleting one tells you which connections will connect directly.
+* **Add document** — The Add document dialog has the right title and its Save button stays visible in small windows.
+* **Connection form** — "Connection name is required" clears once you type a name.
+* **Status bar** — A connect or disconnect shows its end state in the status bar.
+* **Approval requests** — A request queued in the app shows in the status bar and the notification list at once, and one from the MCP server within a few seconds.
+* **Password hint** — The password hint matches the selected source.
+* **PostgreSQL and Redshift schemas** — Queries run in the schema selected in the editor, and a schema that cannot apply inside an open transaction is reported. While a transaction you opened is still open, the schema it started with stays in effect.
+* **Turso and charts** — Turso text keeps a NUL byte, and a chart no longer draws a TIME column as a timestamp.
+* **SQL Server columns** — `sql_variant` columns are decoded instead of crashing the app.
+* **Results grid** — Saving while a cell is still being edited keeps and saves what you typed, and after Add row from the row menu the keyboard stays in the grid so Ctrl+S saves at once.
+* **SQL grids** — When a save fails part way, the grid reloads and keeps the changes that were not saved.
+* **Start-up errors** — When DataTab cannot read its saved connections, services or settings, it now shows an error that names what failed, records it in the audit log and closes, instead of opening with an empty list that could overwrite them. On Linux the start-up error window needs zenity, which the .deb recommends.
+* **MongoDB documents** — Documents with a numeric or boolean `_id` can be edited and deleted, and a write is never keyed on another column when `_id` is missing or unreadable. ObjectId references keep their type when a row is added, duplicated or edited from the grid or tree, and Copy as Query of a document that is not saved yet keeps ObjectId fields as ObjectIds.
+* **MongoDB query builder** — The document query builder accepts 24-digit hex text on fields other than `_id` and matches it as text.
+* **MongoDB bulk delete** — The warnings after a bulk delete that skips unreadable documents say what really happened to their delete marks.
+* **MongoDB saving** — Ctrl+S and Commit save added and deleted documents, and one save runs at a time. The grid waits for a running save before taking new changes, and after a partly failed delete, a stopped save or Reload document it stays locked until the reload has finished.
+* **MongoDB saves and reloads** — Closing a tab during a save asks first, or offers to wait when the write is already sent. After a save that fails part way the grid reloads to show what was saved and keeps the rest, and Revert works for all unsaved changes.
+* **MongoDB unsaved work** — Unsaved new documents and edits are no longer dropped when a save changes the grid's columns.
+* **MongoDB header** — The document count in the header updates after documents are added or deleted.
+* **MongoDB JSON view** — Edits in the JSON view survive a view switch and a reload, closing a tab with unsent JSON view edits asks first, and the view reloads only the conflicting document. Ctrl+S commits from the JSON view editor.
+* **MongoDB tree** — The delete confirmation names the document that will be deleted, and no row operation is offered inside a nested document value.
+* **MongoDB copy** — Copy as INSERT writes expanded nested columns as nested objects, and Copy only INSERT is offered inside a nested document value.
+* **MongoDB values** — A new document row stores typed numbers and true/false with their BSON type, and a new document saved with expanded columns stores nested objects instead of keys with dots. Editing a nested value in the cell editor keeps it nested, and Copy as query on a new row keeps decimals as decimals.
+
+### Security
+
+* **MySQL names** — A database, table or routine name from a MySQL server is now always sent as one quoted name. Under the `gbk`, `gb18030`, `big5`, `sjis` or `cp932` client character set, a non-ASCII name could end the quoting and run a second statement; DataTab now resets those five to `utf8mb4` before it works, and a query of yours that sets one shows a warning.
+* **AI agent approvals** — A pending request gets at most one decision, also between the app and the MCP server, the decision and its audit record are saved together or not at all, and an approval that has expired is never used.
+* **SQL Server connection strings** — Connection strings that hold a password are no longer written to the log or shown in errors. SQL Server ADO and JDBC strings were logged with the password in earlier versions: delete or protect old log files, and change a password that may have been shared in one.
+* **SQL Server passwords** — SQL Server connections no longer write the password's length or a fingerprint of the password to the log.
+* **SSH tunnels** — Connections that use a URI or connection string now go through the SSH tunnel entered on the connection: MongoDB, PostgreSQL, Redshift, MySQL, MariaDB and SQL Server. A URI or string that one tunnel cannot carry, such as a `mongodb+srv://` address, several hosts, a socket path or a named instance, is refused when an SSH tunnel is set.
+* **Redis over SSH** — Redis connections that use a URI can now go through the SSH tunnel entered on the connection, for a standalone server. Cluster and Sentinel are refused when an SSH tunnel is set, so no node is dialled outside the tunnel.
+* **MongoDB ObjectId text** — MongoDB reads a 24-digit hexadecimal string as an ObjectId only under `_id`; elsewhere it stays text. **Check your saved queries:** a condition such as `{userId: "…"}` that used to match an ObjectId now matches nothing; write `{userId: {"$oid": "…"}}`.
+* **PostgreSQL and Redshift TLS** — PostgreSQL and Redshift use rustls for TLS: TLS 1.2 or newer is required, SHA-1 server certificates are refused in `verify-ca` and `verify-full`, and every certificate of a CA bundle is trusted. In `verify-ca` and `verify-full`, a server certificate listed in your CA file is accepted, a self-signed one included; any other certificate needs a subject alternative name that matches the host, so a certificate that carries only a common name is refused, and a host given as an IP address needs an IP address in the certificate.
+
+### Upgrading
+
+* **Before you upgrade** — 0.1.5 adds no database migration and changes no stored format, so your connections, settings and saved queries carry over as they are.
+* **Windows** — Close DataTab, then run the new `datatab-windows-amd64-setup.exe`. It installs over 0.1.4 and keeps your data.
+* **Debian and Ubuntu** — Close DataTab, then run `sudo apt install ./datatab-linux-amd64.deb` with the new package.
+* **macOS** — Close DataTab, open the disk image for your Mac and drag `DataTab.app` to Applications, replacing the old one. Run `xattr -dr com.apple.quarantine /Applications/DataTab.app` before you start it. The app is signed with the PCPLab certificate, so macOS may ask once more for access to a saved password: choose **Always Allow**. Your data stays in its folder.
+
+### Rollback
+
+* **Windows** — Uninstall DataTab in Settings, Installed apps, then run the 0.1.4 installer. Your data folder stays, and 0.1.4 reads it as it is.
+* **Debian and Ubuntu** — Run `sudo apt install --allow-downgrades ./datatab-linux-amd64.deb` with the 0.1.4 package.
+* **macOS** — Close DataTab, then replace `DataTab.app` with the 0.1.4 one, and run `xattr -dr com.apple.quarantine /Applications/DataTab.app` before you start it. Your data stays.
+
 ## [0.1.4] - 2026-11-24
 
 ### Added

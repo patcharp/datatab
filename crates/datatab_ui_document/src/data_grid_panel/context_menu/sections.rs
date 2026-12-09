@@ -812,7 +812,11 @@ impl DataGridPanel {
             .when(copy_submenu_open, |d: Stateful<Div>| {
                 d.child(submenu_frame(
                     submenus_open_left,
-                    Self::build_copy_query_submenu_flyout(submenu_selected_index, cx),
+                    Self::build_copy_query_submenu_flyout(
+                        self.copy_query_forms(),
+                        submenu_selected_index,
+                        cx,
+                    ),
                 ))
             })
             .into_any_element(),
@@ -822,28 +826,26 @@ impl DataGridPanel {
     /// Builds the absolute-positioned flyout listing INSERT / UPDATE / DELETE
     /// copy-as-query templates for the current row.
     fn build_copy_query_submenu_flyout(
+        forms: &'static [(&'static str, ContextMenuAction)],
         submenu_selected_index: usize,
         cx: &mut Context<Self>,
     ) -> Div {
-        let rows: Vec<AnyElement> = [
-            ("INSERT", ContextMenuAction::CopyAsInsert),
-            ("UPDATE", ContextMenuAction::CopyAsUpdate),
-            ("DELETE", ContextMenuAction::CopyAsDelete),
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(idx, (label, action))| {
-            Self::submenu_action_row(
-                SharedString::from(format!("copy-{}", label)),
-                &MenuItem::new(label).icon(AppIcon::Columns),
-                idx,
-                submenu_selected_index,
-                action,
-                cx,
-            )
-            .into_any_element()
-        })
-        .collect();
+        let rows: Vec<AnyElement> = forms
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(idx, (label, action))| {
+                Self::submenu_action_row(
+                    SharedString::from(format!("copy-{}", label)),
+                    &MenuItem::new(label).icon(AppIcon::Columns),
+                    idx,
+                    submenu_selected_index,
+                    action,
+                    cx,
+                )
+                .into_any_element()
+            })
+            .collect();
 
         submenu_flyout(COPY_QUERY_SUBMENU_WIDTH, cx).children(rows)
     }

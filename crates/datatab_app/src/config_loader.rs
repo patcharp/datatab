@@ -213,7 +213,10 @@ pub fn save_driver_settings(
     let overrides_repo = runtime.driver_overrides();
     let values_repo = runtime.driver_setting_values();
 
-    let existing_overrides = overrides_repo.all().unwrap_or_default();
+    // The delete and replace steps below are driven by the keys in this list.
+    // A failed read must fail the save: treating it as empty would delete the
+    // stored rows the save meant to keep.
+    let existing_overrides = overrides_repo.all()?;
     let existing_overrides_keys: std::collections::HashSet<_> = existing_overrides
         .iter()
         .map(|d| d.driver_key.clone())
@@ -1084,8 +1087,13 @@ pub fn save_auth_profiles(
         repo.set_fields_and_secrets(&dto.id, &profile.fields, &secret_refs)?;
     }
 
-    // Delete profiles that are in DB but not in the desired state.
+    // Delete profiles that are in DB but not in the desired state. Rows with an
+    // invalid ID are never loaded, so their absence from the desired state does
+    // not mean they were deleted.
     for row in &existing_rows {
+        if uuid::Uuid::parse_str(&row.id).is_err() {
+            continue;
+        }
         if !desired_ids.contains(&row.id) {
             repo.delete(&row.id)?;
         }
@@ -1245,18 +1253,27 @@ pub fn load_config(
     let proxy_repo = runtime.proxy_profiles();
     let ssh_repo = runtime.ssh_tunnels();
     let hooks_repo = runtime.hook_definitions();
-    let general_settings = load_general_settings(&runtime.general_settings());
+    let general_settings = load_general_settings(&runtime.general_settings())
+        .map_err(|error| error.reading("general settings"))?;
     let (driver_overrides, driver_settings) = load_driver_maps(
         &runtime.driver_overrides(),
         &runtime.driver_setting_values(),
-    );
+    )?;
     let (hook_definitions, hook_load_diagnostics, protected_hook_rows) =
-        load_hook_definitions(&hooks_repo)?;
-    let services = datatab_storage::load_service_configs(runtime);
-    let (profiles, value_ref_diagnostics) = load_profiles(&profiles_repo);
-    let auth_profiles = load_auth_profiles(&auth_repo);
-    let proxy_profiles = load_proxy_profiles(&proxy_repo, &proxy_repo.auth_repo());
-    let ssh_tunnels = load_ssh_tunnels(&ssh_repo);
+        load_hook_definitions(&hooks_repo).map_err(|error| error.reading("hook definitions"))?;
+    let services = datatab_storage::try_load_service_configs(runtime)
+        .map_err(|error| error.reading("services"))?;
+    // Read errors propagate instead of loading as empty lists: the save paths
+    // rewrite or delete rows from the in-memory state, so a partial load followed
+    // by any edit would destroy the rows that failed to read.
+    let (profiles, value_ref_diagnostics) =
+        load_profiles(&profiles_repo).map_err(|error| error.reading("connection profiles"))?;
+    let auth_profiles =
+        load_auth_profiles(&auth_repo).map_err(|error| error.reading("auth profiles"))?;
+    let proxy_profiles = load_proxy_profiles(&proxy_repo, &proxy_repo.auth_repo())
+        .map_err(|error| error.reading("proxy profiles"))?;
+    let ssh_tunnels =
+        load_ssh_tunnels(&ssh_repo).map_err(|error| error.reading("SSH tunnel profiles"))?;
 
     Ok(LoadedConfig {
         general_settings,
@@ -1280,20 +1297,14 @@ pub fn load_config(
 
 fn load_general_settings(
     repo: &datatab_storage::repositories::general_settings::GeneralSettingsRepository,
-) -> GeneralSettings {
-    let dto = match repo.get() {
-        Ok(Some(dto)) => dto,
-        Ok(None) => {
-            // No settings yet, use defaults
-            return GeneralSettings::default();
-        }
-        Err(e) => {
-            log::warn!("Failed to load general settings, using defaults: {}", e);
-            return GeneralSettings::default();
-        }
+) -> Result<GeneralSettings, datatab_storage::error::StorageError> {
+    let dto = match repo.get()? {
+        Some(dto) => dto,
+        // No settings yet, use defaults.
+        None => return Ok(GeneralSettings::default()),
     };
 
-    GeneralSettings {
+    Ok(GeneralSettings {
         theme: theme_setting_from_storage(&dto.theme),
         style: app_style_from_storage(&dto.style),
         restore_session_on_startup: dto.restore_session_on_startup != 0,
@@ -1350,7 +1361,7 @@ fn load_general_settings(
         grid_fk_labels: dto.grid_fk_labels != 0,
         scrollbar_visibility: scrollbar_visibility_from_storage(&dto.scrollbar_visibility),
         send_error_reports: dto.send_error_reports != 0,
-    }
+    })
 }
 
 /// Converts a stored inspector width to the `f32` the settings carry. A
@@ -1432,51 +1443,55 @@ fn scrollbar_visibility_from_storage(visibility: &str) -> datatab_core::Scrollba
 // Driver Maps helpers
 // ---------------------------------------------------------------------------
 
+type LoadedDriverMaps = (
+    HashMap<DriverKey, GlobalOverrides>,
+    HashMap<DriverKey, FormValues>,
+);
+
 fn load_driver_maps(
     overrides_repo: &datatab_storage::repositories::driver_overrides::DriverOverridesRepository,
     values_repo: &datatab_storage::repositories::driver_setting_values::DriverSettingValuesRepository,
-) -> (
-    HashMap<DriverKey, GlobalOverrides>,
-    HashMap<DriverKey, FormValues>,
-) {
+) -> Result<LoadedDriverMaps, datatab_storage::error::StorageError> {
     let mut overrides = HashMap::new();
     let mut settings = HashMap::new();
 
-    if let Ok(entries) = overrides_repo.all() {
-        for entry in entries {
-            let key = entry.driver_key.clone();
-            let refresh_policy = entry.refresh_policy.as_ref().map(|rp| match rp.as_str() {
-                "interval" => datatab_core::RefreshPolicySetting::Interval,
-                _ => datatab_core::RefreshPolicySetting::Manual,
-            });
+    for entry in overrides_repo
+        .all()
+        .map_err(|error| error.reading("driver overrides"))?
+    {
+        let key = entry.driver_key.clone();
+        let refresh_policy = entry.refresh_policy.as_ref().map(|rp| match rp.as_str() {
+            "interval" => datatab_core::RefreshPolicySetting::Interval,
+            _ => datatab_core::RefreshPolicySetting::Manual,
+        });
 
-            let ov = GlobalOverrides {
-                refresh_policy,
-                refresh_interval_secs: entry.refresh_interval_secs.map(|v| v as u32),
-                confirm_dangerous: entry.confirm_dangerous.map(|v| v != 0),
-                requires_where: entry.requires_where.map(|v| v != 0),
-                requires_preview: entry.requires_preview.map(|v| v != 0),
-            };
+        let ov = GlobalOverrides {
+            refresh_policy,
+            refresh_interval_secs: entry.refresh_interval_secs.map(|v| v as u32),
+            confirm_dangerous: entry.confirm_dangerous.map(|v| v != 0),
+            requires_where: entry.requires_where.map(|v| v != 0),
+            requires_preview: entry.requires_preview.map(|v| v != 0),
+        };
 
-            if !ov.is_empty() {
-                overrides.insert(key.clone(), ov);
+        if !ov.is_empty() {
+            overrides.insert(key.clone(), ov);
+        }
+
+        let values = values_repo
+            .get_for_driver(&key)
+            .map_err(|error| error.reading("driver settings"))?;
+        let mut form_values = FormValues::new();
+        for v in values {
+            if let Some(val) = v.setting_value {
+                form_values.insert(v.setting_key, val);
             }
-
-            if let Ok(values) = values_repo.get_for_driver(&key) {
-                let mut form_values = FormValues::new();
-                for v in values {
-                    if let Some(val) = v.setting_value {
-                        form_values.insert(v.setting_key, val);
-                    }
-                }
-                if !form_values.is_empty() {
-                    settings.insert(key, form_values);
-                }
-            }
+        }
+        if !form_values.is_empty() {
+            settings.insert(key, form_values);
         }
     }
 
-    (overrides, settings)
+    Ok((overrides, settings))
 }
 
 // ---------------------------------------------------------------------------
@@ -1675,7 +1690,7 @@ fn load_connection_hooks_from_dtos(
     hooks: &[ConnectionProfileHookDto],
     hook_args_repo: &datatab_storage::repositories::connection_profile_hook_args::ConnectionProfileHookArgsRepository,
     hook_envs_repo: &datatab_storage::repositories::connection_profile_hook_envs::ConnectionProfileHookEnvsRepository,
-) -> ConnectionHooks {
+) -> Result<ConnectionHooks, datatab_storage::error::StorageError> {
     let mut result = ConnectionHooks::default();
 
     for hook_dto in hooks {
@@ -1753,9 +1768,10 @@ fn load_connection_hooks_from_dtos(
             HookKind::Command { command, .. } => HookKind::Command {
                 command,
                 args: hook_args_repo
-                    .get_for_hook(&hook_dto.id)
-                    .map(|args| args.into_iter().map(|arg| arg.value).collect())
-                    .unwrap_or_default(),
+                    .get_for_hook(&hook_dto.id)?
+                    .into_iter()
+                    .map(|arg| arg.value)
+                    .collect(),
             },
             other => other,
         };
@@ -1765,9 +1781,10 @@ fn load_connection_hooks_from_dtos(
             kind,
             cwd: hook_dto.cwd.as_ref().map(std::path::PathBuf::from),
             env: hook_envs_repo
-                .get_for_hook(&hook_dto.id)
-                .map(|envs| envs.into_iter().map(|env| (env.key, env.value)).collect())
-                .unwrap_or_default(),
+                .get_for_hook(&hook_dto.id)?
+                .into_iter()
+                .map(|env| (env.key, env.value))
+                .collect(),
             inherit_env: hook_dto.inherit_env,
             env_denylist: hook_dto.env_denylist.clone(),
             timeout_ms: hook_dto.timeout_ms.map(|v| v as u64),
@@ -1779,7 +1796,7 @@ fn load_connection_hooks_from_dtos(
         result.phase_hooks_mut(phase).push(hook);
     }
 
-    result
+    Ok(result)
 }
 
 /// Loads ConnectionHookBindings from binding DTOs.
@@ -1823,226 +1840,257 @@ fn warn_dropped_value_ref(profile_id: &str, diagnostic: &ValueRefLoadDiagnostic)
 
 fn load_profiles(
     repo: &datatab_storage::repositories::connection_profiles::ConnectionProfileRepository,
-) -> (Vec<ConnectionProfile>, ProfileValueRefDiagnostics) {
-    let Ok(dtos) = repo.all() else {
-        return (Vec::new(), HashMap::new());
-    };
-    let mut diagnostics = HashMap::new();
+) -> Result<
+    (Vec<ConnectionProfile>, ProfileValueRefDiagnostics),
+    datatab_storage::error::StorageError,
+> {
+    let mut profiles = Vec::new();
+    let mut diagnostics = ProfileValueRefDiagnostics::new();
 
-    let profiles = dtos
-        .into_iter()
-        .filter_map(|dto| {
-            let profile_id = &dto.id;
-            let id = uuid::Uuid::parse_str(profile_id).ok()?;
-
-            // Load DbConfig from connection_driver_configs (native columns)
-            let driver_configs_repo = repo.driver_configs();
-            let driver_dto = driver_configs_repo.get_for_profile(profile_id).ok().flatten();
-            let Some(config) = driver_dto
-                .and_then(|d| d.to_db_config())
-                .or_else(|| {
-                    // Fallback: construct default config based on kind if driver config is missing
-                    dto.kind.as_ref().and_then(|kind_str| {
-                        let kind = str_to_db_kind(kind_str)?;
-                        default_db_config_for_kind(kind)
-                    })
-                })
-            else {
+    for dto in repo.all()? {
+        let profile_id = dto.id.clone();
+        match load_profile(repo, dto, &mut diagnostics) {
+            Ok(Some(profile)) => profiles.push(profile),
+            Ok(None) => {}
+            // Leaving the profile out of memory keeps its rows intact:
+            // save_profiles only writes the profiles it is given.
+            Err((list, error)) => {
                 log::warn!(
-                    "Dropping stored connection profile {profile_id}: it is missing a valid driver config"
+                    "Skipping connection profile {profile_id}: could not read its {list}: {error}"
                 );
-                return None;
-            };
+            }
+        }
+    }
 
-            // Load settings overrides and connection settings from connection_profile_settings
-            let settings_repo = repo.settings();
-            let settings = settings_repo.get_for_profile(profile_id).ok().unwrap_or_default();
-            let (settings_overrides, connection_settings) = load_profile_settings(&settings);
+    Ok((profiles, diagnostics))
+}
 
-            // Load value refs from connection_profile_value_refs
-            let value_refs_repo = repo.value_refs();
-            let value_refs = value_refs_repo.get_for_profile(profile_id).ok().unwrap_or_default();
-            let value_refs_map = value_refs
-                .into_iter()
-                .filter_map(|vr| {
-                    let kind = match vr.load_kind() {
-                        Ok(kind) => kind,
-                        Err(diagnostic) => {
-                            warn_dropped_value_ref(profile_id, &diagnostic);
-                            diagnostics.entry(id).or_insert_with(Vec::new).push(diagnostic);
-                            return None;
-                        }
-                    };
-                    let value_ref = match kind {
-                        datatab_storage::repositories::connection_profile_value_refs::RefKind::Literal => {
-                            ValueRef::Literal {
-                                value: vr.literal_value.unwrap_or(vr.ref_value),
-                            }
-                        }
-                        datatab_storage::repositories::connection_profile_value_refs::RefKind::Env => {
-                            ValueRef::Env {
-                                key: vr.env_key.unwrap_or(vr.ref_value),
-                            }
-                        }
-                        datatab_storage::repositories::connection_profile_value_refs::RefKind::Dotenv => {
-                            let key = vr.env_key?;
-                            ValueRef::Dotenv {
-                                path: vr.ref_value,
-                                key,
-                            }
-                        }
-                        datatab_storage::repositories::connection_profile_value_refs::RefKind::File => {
-                            ValueRef::File {
-                                path: vr.ref_value,
-                                json_key: vr.ref_json_key,
-                            }
-                        }
-                        datatab_storage::repositories::connection_profile_value_refs::RefKind::Secret => {
-                            let provider = vr.ref_provider?;
-                            ValueRef::Secret {
-                                locator: vr.secret_locator.unwrap_or(vr.ref_value),
-                                provider,
-                                json_key: vr.ref_json_key,
-                            }
-                        }
-                        datatab_storage::repositories::connection_profile_value_refs::RefKind::Auth => {
-                            ValueRef::Auth {
-                                field: vr.auth_field.unwrap_or(vr.ref_value),
-                            }
-                        }
-                    };
-                    Some((vr.ref_key, value_ref))
-                })
-                .collect();
+/// Builds one profile from its row and child rows. `Ok(None)` skips a row that
+/// cannot be represented; a failed child read is an error, never an empty list.
+fn load_profile(
+    repo: &datatab_storage::repositories::connection_profiles::ConnectionProfileRepository,
+    dto: ConnectionProfileDto,
+    diagnostics: &mut ProfileValueRefDiagnostics,
+) -> Result<Option<ConnectionProfile>, (&'static str, datatab_storage::error::StorageError)> {
+    let profile_id = dto.id.clone();
+    let Ok(id) = uuid::Uuid::parse_str(&profile_id) else {
+        return Ok(None);
+    };
 
-            // Load access_kind from connection_profile_access_params
-            let access_params_repo = repo.access_params();
-            let access_params = access_params_repo.get_for_profile(profile_id).ok().unwrap_or_default();
-            let access_kind = if dto.access_kind.as_deref() == Some("direct") {
-                Some(AccessKind::Direct)
-            } else if dto.access_kind.as_deref() == Some("ssh") {
-                dto.ssh_tunnel_profile_id.as_ref().and_then(|s| {
-                    uuid::Uuid::parse_str(s).ok().map(|id| AccessKind::Ssh {
-                        ssh_tunnel_profile_id: id,
-                    })
-                })
-            } else if dto.access_kind.as_deref() == Some("proxy") {
-                dto.proxy_profile_id.as_ref().and_then(|s| {
-                    uuid::Uuid::parse_str(s).ok().map(|id| AccessKind::Proxy {
-                        proxy_profile_id: id,
-                    })
-                })
-            } else if dto.access_kind.as_deref() == Some("managed") {
-                let params = access_params
-                    .into_iter()
-                    .map(|p| (p.param_key, p.param_value))
-                    .collect();
-                Some(AccessKind::Managed {
-                    provider: dto.access_provider.unwrap_or_default(),
-                    params,
-                })
-            } else {
-                None
-            };
+    // Load DbConfig from connection_driver_configs (native columns)
+    let driver_configs_repo = repo.driver_configs();
+    let driver_dto = driver_configs_repo
+        .get_for_profile(&profile_id)
+        .map_err(|error| ("driver config", error))?;
+    let Some(config) = driver_dto.and_then(|d| d.to_db_config()).or_else(|| {
+        // Fallback: construct default config based on kind if driver config is missing
+        dto.kind.as_ref().and_then(|kind_str| {
+            let kind = str_to_db_kind(kind_str)?;
+            default_db_config_for_kind(kind)
+        })
+    }) else {
+        log::warn!(
+            "Dropping stored connection profile {profile_id}: it is missing a valid driver config"
+        );
+        return Ok(None);
+    };
 
-            // Load hooks from connection_profile_hooks
-            let hooks_repo = repo.hooks();
-            let hooks_dtos = hooks_repo.get_for_profile(profile_id).ok().unwrap_or_default();
-            let hooks = if hooks_dtos.is_empty() {
-                None
-            } else {
-                Some(load_connection_hooks_from_dtos(
-                    &hooks_dtos,
-                    &repo.hook_args(),
-                    &repo.hook_envs(),
-                ))
-            };
+    // Load settings overrides and connection settings from connection_profile_settings
+    let settings = repo
+        .settings()
+        .get_for_profile(&profile_id)
+        .map_err(|error| ("settings", error))?;
+    let (settings_overrides, connection_settings) = load_profile_settings(&settings);
 
-            // Load hook bindings from connection_profile_hook_bindings
-            let bindings_repo = repo.hook_bindings();
-            let bindings = bindings_repo.get_for_profile(profile_id).ok().unwrap_or_default();
-            let hook_bindings = if bindings.is_empty() {
-                None
-            } else {
-                Some(load_hook_bindings_from_dtos(&bindings))
-            };
-
-            // Load mcp_governance from connection_profile_governance
-            let gov_repo = repo.governance();
-            let gov_enabled = gov_repo
-                .get_for_profile(profile_id)
-                .ok()
-                .and_then(|entries| {
-                    entries
-                        .into_iter()
-                        .find(|e| e.governance_key == "enabled")
-                        .and_then(|e| e.governance_value.and_then(|v| v.parse().ok()))
-                });
-            let gov_bindings_repo = repo.governance_bindings();
-            let gov_bindings = gov_bindings_repo.get_for_profile(profile_id).ok().unwrap_or_default();
-            let mcp_governance = if gov_enabled.is_some() || !gov_bindings.is_empty() {
-                let mut policy_bindings = Vec::new();
-                for binding in &gov_bindings {
-                    let roles_repo = repo.governance_binding_roles();
-                    let policies_repo = repo.governance_binding_policies();
-                    let role_ids = roles_repo
-                        .get_for_binding(&binding.id)
-                        .ok()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|r| r.role_id)
-                        .collect();
-                    let policy_ids = policies_repo
-                        .get_for_binding(&binding.id)
-                        .ok()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|p| p.policy_id)
-                        .collect();
-                    policy_bindings.push(ConnectionMcpPolicyBinding {
-                        actor_id: binding.actor_id.clone(),
-                        role_ids,
-                        policy_ids,
-                    });
+    // Load value refs from connection_profile_value_refs
+    let value_refs = repo
+        .value_refs()
+        .get_for_profile(&profile_id)
+        .map_err(|error| ("value references", error))?;
+    let value_refs_map = value_refs
+        .into_iter()
+        .filter_map(|vr| {
+            let kind = match vr.load_kind() {
+                Ok(kind) => kind,
+                Err(diagnostic) => {
+                    warn_dropped_value_ref(&profile_id, &diagnostic);
+                    diagnostics.entry(id).or_default().push(diagnostic);
+                    return None;
                 }
-                Some(ConnectionMcpGovernance {
-                    enabled: gov_enabled.unwrap_or(false),
-                    policy_bindings,
-                })
-            } else {
-                None
             };
-
-            Some(ConnectionProfile {
-                id,
-                name: dto.name,
-                kind: dto.kind.as_ref().and_then(|k| str_to_db_kind(k)),
-                driver_id: dto.driver_id,
-                config,
-                save_password: dto.save_password,
-                settings_overrides,
-                connection_settings,
-                hooks,
-                hook_bindings,
-                proxy_profile_id: dto.proxy_profile_id.as_ref().and_then(|s| uuid::Uuid::parse_str(s).ok()),
-                auth_profile_id: dto.auth_profile_id.as_ref().and_then(|s| uuid::Uuid::parse_str(s).ok()),
-                value_refs: value_refs_map,
-                access_kind,
-                mcp_governance,
-                read_only_flag: dto.read_only,
-                environment: dto
-                    .environment
-                    .as_deref()
-                    .and_then(datatab_core::ConnectionEnvironment::from_id),
-                navigator_view: datatab_core::NavigatorView::from_storage_str(&dto.navigator_view),
-                show_all_databases: dto.show_all_databases,
-                keyring_secret_fields: parse_keyring_secret_fields(
-                    dto.keyring_secret_fields.as_deref(),
-                ),
-            })
+            let value_ref = match kind {
+                datatab_storage::repositories::connection_profile_value_refs::RefKind::Literal => {
+                    ValueRef::Literal {
+                        value: vr.literal_value.unwrap_or(vr.ref_value),
+                    }
+                }
+                datatab_storage::repositories::connection_profile_value_refs::RefKind::Env => {
+                    ValueRef::Env {
+                        key: vr.env_key.unwrap_or(vr.ref_value),
+                    }
+                }
+                datatab_storage::repositories::connection_profile_value_refs::RefKind::Dotenv => {
+                    let key = vr.env_key?;
+                    ValueRef::Dotenv {
+                        path: vr.ref_value,
+                        key,
+                    }
+                }
+                datatab_storage::repositories::connection_profile_value_refs::RefKind::File => {
+                    ValueRef::File {
+                        path: vr.ref_value,
+                        json_key: vr.ref_json_key,
+                    }
+                }
+                datatab_storage::repositories::connection_profile_value_refs::RefKind::Secret => {
+                    let provider = vr.ref_provider?;
+                    ValueRef::Secret {
+                        locator: vr.secret_locator.unwrap_or(vr.ref_value),
+                        provider,
+                        json_key: vr.ref_json_key,
+                    }
+                }
+                datatab_storage::repositories::connection_profile_value_refs::RefKind::Auth => {
+                    ValueRef::Auth {
+                        field: vr.auth_field.unwrap_or(vr.ref_value),
+                    }
+                }
+            };
+            Some((vr.ref_key, value_ref))
         })
         .collect();
-    (profiles, diagnostics)
+
+    // Load access_kind from connection_profile_access_params
+    let access_params = repo
+        .access_params()
+        .get_for_profile(&profile_id)
+        .map_err(|error| ("access parameters", error))?;
+    let access_kind = if dto.access_kind.as_deref() == Some("direct") {
+        Some(AccessKind::Direct)
+    } else if dto.access_kind.as_deref() == Some("ssh") {
+        dto.ssh_tunnel_profile_id.as_ref().and_then(|s| {
+            uuid::Uuid::parse_str(s).ok().map(|id| AccessKind::Ssh {
+                ssh_tunnel_profile_id: id,
+            })
+        })
+    } else if dto.access_kind.as_deref() == Some("proxy") {
+        dto.proxy_profile_id.as_ref().and_then(|s| {
+            uuid::Uuid::parse_str(s).ok().map(|id| AccessKind::Proxy {
+                proxy_profile_id: id,
+            })
+        })
+    } else if dto.access_kind.as_deref() == Some("managed") {
+        let params = access_params
+            .into_iter()
+            .map(|p| (p.param_key, p.param_value))
+            .collect();
+        Some(AccessKind::Managed {
+            provider: dto.access_provider.unwrap_or_default(),
+            params,
+        })
+    } else {
+        None
+    };
+
+    // Load hooks from connection_profile_hooks
+    let hooks_dtos = repo
+        .hooks()
+        .get_for_profile(&profile_id)
+        .map_err(|error| ("hooks", error))?;
+    let hooks = if hooks_dtos.is_empty() {
+        None
+    } else {
+        Some(
+            load_connection_hooks_from_dtos(&hooks_dtos, &repo.hook_args(), &repo.hook_envs())
+                .map_err(|error| ("hook arguments or environment", error))?,
+        )
+    };
+
+    // Load hook bindings from connection_profile_hook_bindings
+    let bindings = repo
+        .hook_bindings()
+        .get_for_profile(&profile_id)
+        .map_err(|error| ("hook bindings", error))?;
+    let hook_bindings = if bindings.is_empty() {
+        None
+    } else {
+        Some(load_hook_bindings_from_dtos(&bindings))
+    };
+
+    // Load mcp_governance from connection_profile_governance
+    let gov_enabled = repo
+        .governance()
+        .get_for_profile(&profile_id)
+        .map_err(|error| ("MCP governance", error))?
+        .into_iter()
+        .find(|e| e.governance_key == "enabled")
+        .and_then(|e| e.governance_value.and_then(|v| v.parse().ok()));
+    let gov_bindings = repo
+        .governance_bindings()
+        .get_for_profile(&profile_id)
+        .map_err(|error| ("MCP governance bindings", error))?;
+    let mcp_governance = if gov_enabled.is_some() || !gov_bindings.is_empty() {
+        let mut policy_bindings = Vec::new();
+        for binding in &gov_bindings {
+            let role_ids = repo
+                .governance_binding_roles()
+                .get_for_binding(&binding.id)
+                .map_err(|error| ("MCP governance binding roles", error))?
+                .into_iter()
+                .map(|r| r.role_id)
+                .collect();
+            let policy_ids = repo
+                .governance_binding_policies()
+                .get_for_binding(&binding.id)
+                .map_err(|error| ("MCP governance binding policies", error))?
+                .into_iter()
+                .map(|p| p.policy_id)
+                .collect();
+            policy_bindings.push(ConnectionMcpPolicyBinding {
+                actor_id: binding.actor_id.clone(),
+                role_ids,
+                policy_ids,
+            });
+        }
+        Some(ConnectionMcpGovernance {
+            enabled: gov_enabled.unwrap_or(false),
+            policy_bindings,
+        })
+    } else {
+        None
+    };
+
+    Ok(Some(ConnectionProfile {
+        id,
+        name: dto.name,
+        kind: dto.kind.as_ref().and_then(|k| str_to_db_kind(k)),
+        driver_id: dto.driver_id,
+        config,
+        save_password: dto.save_password,
+        settings_overrides,
+        connection_settings,
+        hooks,
+        hook_bindings,
+        proxy_profile_id: dto
+            .proxy_profile_id
+            .as_ref()
+            .and_then(|s| uuid::Uuid::parse_str(s).ok()),
+        auth_profile_id: dto
+            .auth_profile_id
+            .as_ref()
+            .and_then(|s| uuid::Uuid::parse_str(s).ok()),
+        value_refs: value_refs_map,
+        access_kind,
+        mcp_governance,
+        read_only_flag: dto.read_only,
+        environment: dto
+            .environment
+            .as_deref()
+            .and_then(datatab_core::ConnectionEnvironment::from_id),
+        navigator_view: datatab_core::NavigatorView::from_storage_str(&dto.navigator_view),
+        show_all_databases: dto.show_all_databases,
+        keyring_secret_fields: parse_keyring_secret_fields(dto.keyring_secret_fields.as_deref()),
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -2051,29 +2099,35 @@ fn load_profiles(
 
 fn load_auth_profiles(
     repo: &datatab_storage::repositories::auth_profiles::AuthProfileRepository,
-) -> Vec<datatab_core::AuthProfile> {
-    if let Ok(entries) = repo.all() {
-        entries
-            .into_iter()
-            .filter_map(|dto| {
-                let fields = repo.get_fields(&dto.id).unwrap_or_default();
-                let id = uuid::Uuid::parse_str(&dto.id).ok()?;
-                Some(datatab_core::AuthProfile {
-                    id,
-                    name: dto.name,
-                    provider_id: dto.provider_id,
-                    fields,
-                    // Re-hydrated from the keyring by AppState after load, where
-                    // the auth-provider registry is available to identify which
-                    // fields are secret-kind.
-                    secret_fields: std::collections::HashMap::new(),
-                    enabled: dto.enabled,
-                })
-            })
-            .collect()
-    } else {
-        Vec::new()
+) -> Result<Vec<datatab_core::AuthProfile>, datatab_storage::error::StorageError> {
+    let mut profiles = Vec::new();
+
+    for dto in repo.all()? {
+        // A row with an invalid ID is skipped before its fields are read, so
+        // its field read cannot stop startup; `save_auth_profiles` leaves such
+        // rows alone.
+        let Ok(id) = uuid::Uuid::parse_str(&dto.id) else {
+            log::warn!("Skipping auth profile with invalid ID '{}'", dto.id);
+            continue;
+        };
+        // A row whose fields fail to read cannot be skipped: `save_auth_profiles`
+        // deletes every stored row that is not in memory, so the next auth
+        // profile edit would delete it.
+        let fields = repo.get_fields(&dto.id)?;
+        profiles.push(datatab_core::AuthProfile {
+            id,
+            name: dto.name,
+            provider_id: dto.provider_id,
+            fields,
+            // Re-hydrated from the keyring by AppState after load, where
+            // the auth-provider registry is available to identify which
+            // fields are secret-kind.
+            secret_fields: std::collections::HashMap::new(),
+            enabled: dto.enabled,
+        });
     }
+
+    Ok(profiles)
 }
 
 // ---------------------------------------------------------------------------
@@ -2083,46 +2137,51 @@ fn load_auth_profiles(
 fn load_proxy_profiles(
     repo: &datatab_storage::repositories::proxy_profiles::ProxyProfileRepository,
     auth_repo: &datatab_storage::repositories::proxy_auth::ProxyAuthRepository,
-) -> Vec<ProxyProfile> {
-    if let Ok(entries) = repo.all() {
-        entries
-            .into_iter()
-            .filter_map(|dto| {
-                let id = uuid::Uuid::parse_str(&dto.id).ok()?;
-                let auth = match dto.auth_kind.as_str() {
-                    "basic" => {
-                        if let Ok(Some(auth_dto)) = auth_repo.get(&dto.id) {
-                            datatab_core::ProxyAuth::Basic {
-                                username: auth_dto.username.unwrap_or_default(),
-                            }
-                        } else {
-                            datatab_core::ProxyAuth::None
-                        }
-                    }
-                    _ => datatab_core::ProxyAuth::None,
-                };
-                let kind = match dto.kind.to_lowercase().as_str() {
-                    "http" => datatab_core::ProxyKind::Http,
-                    "https" => datatab_core::ProxyKind::Https,
-                    "socks5" | "socks" => datatab_core::ProxyKind::Socks5,
-                    _ => datatab_core::ProxyKind::Http,
-                };
-                Some(ProxyProfile {
-                    id,
-                    name: dto.name,
-                    kind,
-                    host: dto.host,
-                    port: dto.port as u16,
-                    auth,
-                    no_proxy: dto.no_proxy,
-                    enabled: dto.enabled,
-                    save_secret: dto.save_secret,
-                })
-            })
-            .collect()
-    } else {
-        Vec::new()
+) -> Result<Vec<ProxyProfile>, datatab_storage::error::StorageError> {
+    let mut profiles = Vec::new();
+
+    for dto in repo.all()? {
+        let Ok(id) = uuid::Uuid::parse_str(&dto.id) else {
+            continue;
+        };
+        let auth = match dto.auth_kind.as_str() {
+            "basic" => match auth_repo.get(&dto.id) {
+                Ok(Some(auth_dto)) => datatab_core::ProxyAuth::Basic {
+                    username: auth_dto.username.unwrap_or_default(),
+                },
+                Ok(None) => datatab_core::ProxyAuth::None,
+                // Leaving the proxy out of memory keeps its rows intact:
+                // save_proxy_profiles only upserts the profiles it is given.
+                Err(error) => {
+                    log::warn!(
+                        "Skipping proxy profile {}: could not read its credentials: {error}",
+                        dto.id
+                    );
+                    continue;
+                }
+            },
+            _ => datatab_core::ProxyAuth::None,
+        };
+        let kind = match dto.kind.to_lowercase().as_str() {
+            "http" => datatab_core::ProxyKind::Http,
+            "https" => datatab_core::ProxyKind::Https,
+            "socks5" | "socks" => datatab_core::ProxyKind::Socks5,
+            _ => datatab_core::ProxyKind::Http,
+        };
+        profiles.push(ProxyProfile {
+            id,
+            name: dto.name,
+            kind,
+            host: dto.host,
+            port: dto.port as u16,
+            auth,
+            no_proxy: dto.no_proxy,
+            enabled: dto.enabled,
+            save_secret: dto.save_secret,
+        });
     }
+
+    Ok(profiles)
 }
 
 // ---------------------------------------------------------------------------
@@ -2131,42 +2190,47 @@ fn load_proxy_profiles(
 
 fn load_ssh_tunnels(
     repo: &datatab_storage::repositories::ssh_tunnel_profiles::SshTunnelProfileRepository,
-) -> Vec<SshTunnelProfile> {
-    if let Ok(entries) = repo.all() {
-        entries
-            .into_iter()
-            .filter_map(|dto| {
-                let id = uuid::Uuid::parse_str(&dto.id).ok()?;
-                let auth_method = match dto.auth_method.as_str() {
-                    "key" => {
-                        if let Ok(Some(auth_dto)) = repo.get_auth(&dto.id) {
-                            datatab_core::SshAuthMethod::PrivateKey {
-                                key_path: auth_dto.key_path.map(std::path::PathBuf::from),
-                            }
-                        } else {
-                            datatab_core::SshAuthMethod::PrivateKey { key_path: None }
-                        }
-                    }
-                    _ => datatab_core::SshAuthMethod::Password,
-                };
-                let config = datatab_core::SshTunnelConfig {
-                    host: dto.host,
-                    port: dto.port as u16,
-                    user: dto.user,
-                    auth_method,
-                    ssh_config_host: dto.ssh_config_host,
-                };
-                Some(SshTunnelProfile {
-                    id,
-                    name: dto.name,
-                    config,
-                    save_secret: dto.save_secret,
-                })
-            })
-            .collect()
-    } else {
-        Vec::new()
+) -> Result<Vec<SshTunnelProfile>, datatab_storage::error::StorageError> {
+    let mut tunnels = Vec::new();
+
+    for dto in repo.all()? {
+        let Ok(id) = uuid::Uuid::parse_str(&dto.id) else {
+            continue;
+        };
+        let auth_method = match dto.auth_method.as_str() {
+            "key" => match repo.get_auth(&dto.id) {
+                Ok(Some(auth_dto)) => datatab_core::SshAuthMethod::PrivateKey {
+                    key_path: auth_dto.key_path.map(std::path::PathBuf::from),
+                },
+                Ok(None) => datatab_core::SshAuthMethod::PrivateKey { key_path: None },
+                // Leaving the tunnel out of memory keeps its rows intact:
+                // save_ssh_tunnels only upserts the profiles it is given.
+                Err(error) => {
+                    log::warn!(
+                        "Skipping SSH tunnel profile {}: could not read its credentials: {error}",
+                        dto.id
+                    );
+                    continue;
+                }
+            },
+            _ => datatab_core::SshAuthMethod::Password,
+        };
+        let config = datatab_core::SshTunnelConfig {
+            host: dto.host,
+            port: dto.port as u16,
+            user: dto.user,
+            auth_method,
+            ssh_config_host: dto.ssh_config_host,
+        };
+        tunnels.push(SshTunnelProfile {
+            id,
+            name: dto.name,
+            config,
+            save_secret: dto.save_secret,
+        });
     }
+
+    Ok(tunnels)
 }
 
 #[cfg(test)]
@@ -2180,9 +2244,10 @@ mod tests {
     };
     use datatab_core::{
         AccessKind, ConnectionHook, ConnectionHookBindings, ConnectionHooks, ConnectionProfile,
-        DbConfig, DbKind, GeneralSettings, HookExecutionMode, HookFailureMode, HookKind,
-        LuaCapabilities, RpcServiceKind, ScriptLanguage, ScriptSource, ServiceConfig,
-        SshAuthMethod, SshTunnelConfig, SshTunnelProfile, ThemeSetting,
+        DbConfig, DbKind, FormValues, GeneralSettings, GlobalOverrides, HookExecutionMode,
+        HookFailureMode, HookKind, LuaCapabilities, RefreshPolicySetting, RpcServiceKind,
+        ScriptLanguage, ScriptSource, ServiceConfig, SshAuthMethod, SshTunnelConfig,
+        SshTunnelProfile, ThemeSetting,
     };
     use datatab_storage::bootstrap::StorageRuntime;
     use datatab_storage::repositories::connection_profiles::ConnectionProfileDto;
@@ -2961,7 +3026,7 @@ mod tests {
             let profile = ConnectionProfile::new("TLS", config.clone());
             save_profiles(
                 &runtime,
-                &[profile.clone()],
+                std::slice::from_ref(&profile),
                 &std::collections::HashSet::new(),
             )
             .expect("save TLS paths");
@@ -3481,7 +3546,8 @@ mod tests {
         let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
 
         super::save_general_settings(&runtime, &settings).expect("save general settings");
-        let loaded = super::load_general_settings(&runtime.general_settings());
+        let loaded = super::load_general_settings(&runtime.general_settings())
+            .expect("load general settings");
         let loaded_value = serde_json::to_value(loaded).expect("serialize loaded settings");
         assert_eq!(loaded_value["editor_row_limit"], serde_json::json!(321));
     }
@@ -3503,7 +3569,9 @@ mod tests {
             "a row limit above SQLite's i64 maximum must fail instead of being clamped"
         );
         assert_eq!(
-            super::load_general_settings(&runtime.general_settings()).editor_row_limit,
+            super::load_general_settings(&runtime.general_settings())
+                .expect("load general settings")
+                .editor_row_limit,
             10_000,
             "an invalid save must not upsert settings"
         );
@@ -3895,6 +3963,448 @@ mod tests {
             loaded.general_settings.style,
             AppStyle::Default,
             "unknown style string should fall back to Default"
+        );
+    }
+
+    #[test]
+    fn failed_service_child_read_fails_the_load_and_keeps_stored_rows() {
+        let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
+
+        let stored = ServiceConfig {
+            socket_id: "stored.sock".to_string(),
+            enabled: true,
+            command: Some("stored-host".to_string()),
+            args: vec!["--stored-arg".to_string()],
+            env: [("STORED_KEY".to_string(), "stored-value".to_string())].into(),
+            startup_timeout_ms: Some(5_000),
+            kind: RpcServiceKind::Driver,
+            api_contract: None,
+        };
+        save_services(&runtime, std::slice::from_ref(&stored)).expect("save stored service");
+        let before = serde_json::to_value(
+            load_config(&runtime)
+                .expect("load stored service")
+                .services
+                .into_iter()
+                .find(|service| service.socket_id == stored.socket_id)
+                .expect("stored service loads"),
+        )
+        .expect("stored service JSON");
+
+        let conn = runtime.open_datatab_db().expect("open runtime database");
+        conn.execute_batch("ALTER TABLE cfg_service_args RENAME TO broken_service_args")
+            .expect("break the service args table");
+
+        let error = match load_config(&runtime) {
+            Ok(_) => panic!(
+                "unreadable service args must fail the load, not load as an empty list that \
+                 the next save_services would turn into a delete"
+            ),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("services"),
+            "the error must name the list that failed: {error}"
+        );
+
+        conn.execute_batch("ALTER TABLE broken_service_args RENAME TO cfg_service_args")
+            .expect("restore the service args table");
+
+        let reloaded = load_config(&runtime).expect("reload configuration");
+        save_services(&runtime, &reloaded.services).expect("save the loaded services");
+
+        let after = serde_json::to_value(
+            load_config(&runtime)
+                .expect("reload after saving")
+                .services
+                .into_iter()
+                .find(|service| service.socket_id == stored.socket_id)
+                .expect("the stored service survives the next save"),
+        )
+        .expect("stored service JSON");
+        assert_eq!(after, before, "no stored row of the service may change");
+    }
+
+    #[test]
+    fn failed_connection_list_read_fails_the_load_and_keeps_stored_rows() {
+        let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
+
+        let mut stored = ConnectionProfile::new("stored", DbConfig::default_postgres());
+        stored.value_refs.insert(
+            "password".into(),
+            datatab_core::ValueRef::literal("stored-literal"),
+        );
+        stored.hooks = Some(ConnectionHooks {
+            pre_connect: vec![command_hook("echo stored")],
+            ..ConnectionHooks::default()
+        });
+        save_profiles(
+            &runtime,
+            std::slice::from_ref(&stored),
+            &std::collections::HashSet::new(),
+        )
+        .expect("save stored profile");
+        let before = serde_json::to_value(
+            load_config(&runtime)
+                .expect("load stored profile")
+                .profiles
+                .into_iter()
+                .find(|profile| profile.id == stored.id)
+                .expect("stored profile loads"),
+        )
+        .expect("stored profile JSON");
+
+        let conn = runtime.open_datatab_db().expect("open runtime database");
+        conn.execute_batch(
+            "ALTER TABLE cfg_connection_profiles RENAME TO broken_connection_profiles",
+        )
+        .expect("break the connection list");
+
+        let error = match load_config(&runtime) {
+            Ok(_) => panic!(
+                "an unreadable connection list must fail the load, not load as an empty list \
+                 that a later save would write back"
+            ),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("connection profiles"),
+            "the error must name the list that failed: {error}"
+        );
+
+        conn.execute_batch(
+            "ALTER TABLE broken_connection_profiles RENAME TO cfg_connection_profiles",
+        )
+        .expect("restore the connection list");
+
+        let other = ConnectionProfile::new("other", DbConfig::default_postgres());
+        save_profiles(&runtime, &[other], &std::collections::HashSet::new())
+            .expect("save another profile");
+
+        let after = serde_json::to_value(
+            load_config(&runtime)
+                .expect("reload configuration")
+                .profiles
+                .into_iter()
+                .find(|profile| profile.id == stored.id)
+                .expect("the stored profile survives the save of another profile"),
+        )
+        .expect("stored profile JSON");
+        assert_eq!(after, before, "no stored row of the profile may change");
+    }
+
+    #[test]
+    fn failed_auth_profile_list_read_fails_the_load_and_deletes_nothing_on_save() {
+        let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
+
+        let stored = datatab_core::AuthProfile {
+            id: Uuid::new_v4(),
+            name: "stored".to_string(),
+            provider_id: "aws-sso".to_string(),
+            fields: [("region".to_string(), "eu-west-1".to_string())].into(),
+            secret_fields: std::collections::HashMap::new(),
+            enabled: true,
+        };
+        super::save_auth_profiles(&runtime, std::slice::from_ref(&stored))
+            .expect("save stored auth profile");
+
+        let conn = runtime.open_datatab_db().expect("open runtime database");
+        conn.execute_batch("ALTER TABLE cfg_auth_profiles RENAME TO broken_auth_profiles")
+            .expect("break the auth profile list");
+
+        let error = match load_config(&runtime) {
+            Ok(_) => panic!(
+                "an unreadable auth profile list must fail the load, not load as an empty list \
+                 that the next save_auth_profiles would turn into a delete"
+            ),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("auth profiles"),
+            "the error must name the list that failed: {error}"
+        );
+
+        let other = datatab_core::AuthProfile {
+            id: Uuid::new_v4(),
+            name: "other".to_string(),
+            provider_id: "aws-sso".to_string(),
+            fields: std::collections::HashMap::new(),
+            secret_fields: std::collections::HashMap::new(),
+            enabled: true,
+        };
+        assert!(
+            super::save_auth_profiles(&runtime, std::slice::from_ref(&other)).is_err(),
+            "a save cannot read the list either, so it must delete nothing"
+        );
+
+        conn.execute_batch("ALTER TABLE broken_auth_profiles RENAME TO cfg_auth_profiles")
+            .expect("restore the auth profile list");
+
+        let reloaded = load_config(&runtime).expect("reload configuration");
+        assert!(
+            reloaded
+                .auth_profiles
+                .iter()
+                .any(|profile| profile.id == stored.id),
+            "the stored auth profile must survive the failed read and the save"
+        );
+    }
+
+    #[test]
+    fn saving_auth_profiles_keeps_rows_with_an_invalid_id() {
+        let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
+        let conn = runtime.open_datatab_db().expect("open runtime database");
+        conn.execute(
+            "INSERT INTO cfg_auth_profiles (id, name, provider_id, enabled) \
+             VALUES ('not-a-uuid', 'legacy', 'aws-sso', 1)",
+            [],
+        )
+        .expect("insert invalid-id row");
+
+        let loaded = load_config(&runtime).expect("load configuration");
+        assert!(
+            loaded.auth_profiles.is_empty(),
+            "an invalid ID is skipped, not an error"
+        );
+
+        super::save_auth_profiles(&runtime, &loaded.auth_profiles).expect("save auth profiles");
+
+        let remaining: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM cfg_auth_profiles WHERE id = 'not-a-uuid'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count rows");
+        assert_eq!(remaining, 1, "the skipped row must survive the save");
+    }
+
+    #[test]
+    fn profile_with_unreadable_hooks_is_skipped_and_keeps_its_rows_after_the_next_save() {
+        let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
+
+        let mut stored = ConnectionProfile::new("with-hooks", DbConfig::default_postgres());
+        stored.hooks = Some(ConnectionHooks {
+            pre_connect: vec![command_hook("echo stored")],
+            ..ConnectionHooks::default()
+        });
+        save_profiles(
+            &runtime,
+            std::slice::from_ref(&stored),
+            &std::collections::HashSet::new(),
+        )
+        .expect("save stored profile");
+
+        let conn = runtime.open_datatab_db().expect("open runtime database");
+        conn.execute_batch("ALTER TABLE cfg_connection_profile_hooks RENAME TO broken_hooks")
+            .expect("break the hooks table");
+
+        let loaded =
+            load_config(&runtime).expect("a failed child read skips the profile, not the load");
+        assert!(
+            loaded
+                .profiles
+                .iter()
+                .all(|profile| profile.id != stored.id),
+            "the profile whose hooks cannot be read must be left out of memory"
+        );
+
+        conn.execute_batch("ALTER TABLE broken_hooks RENAME TO cfg_connection_profile_hooks")
+            .expect("restore the hooks table");
+
+        let other = ConnectionProfile::new("other", DbConfig::default_postgres());
+        save_profiles(&runtime, &[other], &std::collections::HashSet::new())
+            .expect("save another profile");
+
+        let reloaded = load_config(&runtime).expect("reload configuration");
+        let reloaded_profile = reloaded
+            .profiles
+            .iter()
+            .find(|profile| profile.id == stored.id)
+            .expect("the skipped profile is still stored");
+        assert_eq!(
+            reloaded_profile.hooks, stored.hooks,
+            "the stored hooks must survive the next save"
+        );
+    }
+
+    fn stored_driver_settings() -> (
+        std::collections::HashMap<datatab_core::DriverKey, GlobalOverrides>,
+        std::collections::HashMap<datatab_core::DriverKey, FormValues>,
+    ) {
+        let overrides = [(
+            "postgres".to_string(),
+            GlobalOverrides {
+                refresh_policy: Some(RefreshPolicySetting::Interval),
+                refresh_interval_secs: Some(30),
+                confirm_dangerous: Some(true),
+                requires_where: Some(true),
+                requires_preview: Some(false),
+            },
+        )]
+        .into_iter()
+        .collect();
+        let settings = [(
+            "postgres".to_string(),
+            [("host".to_string(), "stored-host".to_string())]
+                .into_iter()
+                .collect(),
+        )]
+        .into_iter()
+        .collect();
+        (overrides, settings)
+    }
+
+    #[test]
+    fn failed_general_settings_read_fails_the_load_and_keeps_stored_values() {
+        let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
+        let stored = GeneralSettings {
+            theme: ThemeSetting::System,
+            max_history_entries: 222,
+            ..GeneralSettings::default()
+        };
+        super::save_general_settings(&runtime, &stored).expect("save stored general settings");
+        let before = load_config(&runtime)
+            .expect("load stored general settings")
+            .general_settings;
+        assert_eq!(before, stored);
+
+        let conn = runtime.open_datatab_db().expect("open runtime database");
+        conn.execute_batch("ALTER TABLE cfg_general_settings RENAME TO broken_general_settings")
+            .expect("break the general settings table");
+
+        let error = match load_config(&runtime) {
+            Ok(_) => panic!(
+                "an unreadable general settings row must fail the load, not load as defaults \
+                 that a later save would write over the stored values"
+            ),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("general settings"),
+            "the error must name the list that failed: {error}"
+        );
+
+        conn.execute_batch("ALTER TABLE broken_general_settings RENAME TO cfg_general_settings")
+            .expect("restore the general settings table");
+
+        let reloaded = load_config(&runtime).expect("reload configuration");
+        super::save_general_settings(&runtime, &reloaded.general_settings)
+            .expect("save the loaded general settings");
+        let after = load_config(&runtime)
+            .expect("reload after saving")
+            .general_settings;
+        assert_eq!(after, before, "no stored general setting may change");
+    }
+
+    #[test]
+    fn failed_driver_overrides_read_fails_the_load_and_keeps_stored_values() {
+        let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
+        let (overrides, settings) = stored_driver_settings();
+        super::save_driver_settings(&runtime, &overrides, &settings)
+            .expect("save stored driver settings");
+        let before = load_config(&runtime).expect("load stored driver settings");
+        let before_overrides = before.driver_overrides;
+        let before_settings = before.driver_settings;
+
+        let conn = runtime.open_datatab_db().expect("open runtime database");
+        conn.execute_batch("ALTER TABLE cfg_driver_overrides RENAME TO broken_driver_overrides")
+            .expect("break the driver overrides table");
+
+        let error = match load_config(&runtime) {
+            Ok(_) => panic!(
+                "an unreadable driver overrides list must fail the load, not load as an empty \
+                 list that a later save would turn into a delete"
+            ),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("driver overrides"),
+            "the error must name the list that failed: {error}"
+        );
+        assert!(
+            super::save_driver_settings(
+                &runtime,
+                &std::collections::HashMap::new(),
+                &std::collections::HashMap::new(),
+            )
+            .is_err(),
+            "a save that cannot read the existing overrides must fail, not delete them"
+        );
+
+        conn.execute_batch("ALTER TABLE broken_driver_overrides RENAME TO cfg_driver_overrides")
+            .expect("restore the driver overrides table");
+
+        let reloaded = load_config(&runtime).expect("reload configuration");
+        super::save_driver_settings(
+            &runtime,
+            &reloaded.driver_overrides,
+            &reloaded.driver_settings,
+        )
+        .expect("save the loaded driver settings");
+        let after = load_config(&runtime).expect("reload after saving");
+        assert_eq!(
+            after.driver_overrides, before_overrides,
+            "no stored driver override may change"
+        );
+        assert_eq!(
+            after.driver_settings, before_settings,
+            "no stored driver setting may change"
+        );
+    }
+
+    #[test]
+    fn failed_driver_setting_values_read_fails_the_load_and_keeps_stored_values() {
+        let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
+        let (overrides, settings) = stored_driver_settings();
+        super::save_driver_settings(&runtime, &overrides, &settings)
+            .expect("save stored driver settings");
+        let before = load_config(&runtime).expect("load stored driver settings");
+        let before_overrides = before.driver_overrides;
+        let before_settings = before.driver_settings;
+
+        let conn = runtime.open_datatab_db().expect("open runtime database");
+        conn.execute_batch(
+            "ALTER TABLE cfg_driver_setting_values RENAME TO broken_driver_setting_values",
+        )
+        .expect("break the driver setting values table");
+
+        let error = match load_config(&runtime) {
+            Ok(_) => panic!(
+                "an unreadable driver setting values list must fail the load, not load as an \
+                 empty list that a later save would turn into a delete"
+            ),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("driver settings"),
+            "the error must name the list that failed: {error}"
+        );
+        assert!(
+            super::save_driver_settings(&runtime, &overrides, &settings).is_err(),
+            "a save cannot replace values it cannot read; it must fail, not drop them"
+        );
+
+        conn.execute_batch(
+            "ALTER TABLE broken_driver_setting_values RENAME TO cfg_driver_setting_values",
+        )
+        .expect("restore the driver setting values table");
+
+        let reloaded = load_config(&runtime).expect("reload configuration");
+        super::save_driver_settings(
+            &runtime,
+            &reloaded.driver_overrides,
+            &reloaded.driver_settings,
+        )
+        .expect("save the loaded driver settings");
+        let after = load_config(&runtime).expect("reload after saving");
+        assert_eq!(
+            after.driver_overrides, before_overrides,
+            "no stored driver override may change"
+        );
+        assert_eq!(
+            after.driver_settings, before_settings,
+            "no stored driver setting may change"
         );
     }
 

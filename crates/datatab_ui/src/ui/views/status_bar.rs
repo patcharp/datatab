@@ -135,17 +135,44 @@ impl StatusBar {
         )
     }
 
-    /// The text of a finished task. A connect that succeeded reads
-    /// "Connected to <profile> · 87 ms" instead of the "Connecting to" it ran
-    /// under, when `profile_name` names its profile.
+    /// The text of a finished task. A connect or disconnect reads its end
+    /// state ("Connected to <profile> · 87 ms", "Disconnected from
+    /// <profile> · 7 ms", or the failed or cancelled form) instead of the
+    /// running wording it ran under, when `profile_name` names its profile.
     fn finished_text(task: &TaskSnapshot, profile_name: Option<&str>) -> String {
-        match (task.kind, &task.status, profile_name) {
-            (TaskKind::Connect, TaskStatus::Completed, Some(name)) => format!(
+        let outcome = profile_name.and_then(|name| match (task.kind, &task.status) {
+            (TaskKind::Connect, TaskStatus::Completed) => {
+                Some(datatab_i18n::t!("status_bar.connected_to", name = name))
+            }
+            (TaskKind::Connect, TaskStatus::Failed(_)) => {
+                Some(datatab_i18n::t!("status_bar.connect_failed", name = name))
+            }
+            (TaskKind::Connect, TaskStatus::Cancelled) => Some(datatab_i18n::t!(
+                "status_bar.connect_cancelled",
+                name = name
+            )),
+            (TaskKind::Disconnect, TaskStatus::Completed) => Some(datatab_i18n::t!(
+                "status_bar.disconnected_from",
+                name = name
+            )),
+            (TaskKind::Disconnect, TaskStatus::Failed(_)) => Some(datatab_i18n::t!(
+                "status_bar.disconnect_failed",
+                name = name
+            )),
+            (TaskKind::Disconnect, TaskStatus::Cancelled) => Some(datatab_i18n::t!(
+                "status_bar.disconnect_cancelled",
+                name = name
+            )),
+            _ => None,
+        });
+
+        match outcome {
+            Some(text) => format!(
                 "{} \u{b7} {}",
-                datatab_i18n::t!("status_bar.connected_to", name = name),
+                text,
                 Self::format_elapsed(task.elapsed_secs)
             ),
-            _ => Self::statement_text(task),
+            None => Self::statement_text(task),
         }
     }
 
@@ -221,13 +248,11 @@ impl StatusBar {
     fn pending_approvals_count(&self, cx: &App) -> usize {
         #[cfg(feature = "mcp")]
         {
-            match self.app_state.read(cx).list_mcp_pending_executions() {
-                Ok(pending) => pending.len(),
-                Err(error) => {
-                    log::debug!("Failed to list pending MCP approvals: {error}");
-                    0
-                }
-            }
+            self.app_state
+                .read(cx)
+                .pending_approvals_cache()
+                .snapshot()
+                .len()
         }
 
         #[cfg(not(feature = "mcp"))]
@@ -578,13 +603,36 @@ mod tests {
         );
     }
 
-    fn connect_task(status: TaskStatus, elapsed_secs: f64) -> TaskSnapshot {
+    fn connection_task(
+        kind: TaskKind,
+        description: &str,
+        status: TaskStatus,
+        elapsed_secs: f64,
+    ) -> TaskSnapshot {
         let mut manager = TaskManager::new();
-        let (id, _token) = manager.start(TaskKind::Connect, "Connecting to shop-pg");
+        let (id, _token) = manager.start(kind, description);
         let mut snapshot = manager.get(id).expect("started task");
         snapshot.status = status;
         snapshot.elapsed_secs = elapsed_secs;
         snapshot
+    }
+
+    fn connect_task(status: TaskStatus, elapsed_secs: f64) -> TaskSnapshot {
+        connection_task(
+            TaskKind::Connect,
+            "Connecting to shop-pg",
+            status,
+            elapsed_secs,
+        )
+    }
+
+    fn disconnect_task(status: TaskStatus, elapsed_secs: f64) -> TaskSnapshot {
+        connection_task(
+            TaskKind::Disconnect,
+            "Disconnecting shop-pg",
+            status,
+            elapsed_secs,
+        )
     }
 
     #[test]
@@ -604,16 +652,101 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_connect_keeps_its_connecting_text() {
-        let failed = connect_task(TaskStatus::Failed("refused".into()), 0.087);
+    fn a_failed_connect_reads_the_failure_and_its_duration() {
+        let failed = connect_task(TaskStatus::Failed("refused".into()), 0.076);
 
         assert_eq!(
             StatusBar::statement_summary(None, Some(&failed), Some("shop-pg")),
             StatementSummary::Finished {
                 status: TaskStatus::Failed("refused".into()),
-                text: "Connecting to shop-pg \u{b7} 87 ms".into(),
+                text: format!(
+                    "{} \u{b7} 76 ms",
+                    datatab_i18n::t!("status_bar.connect_failed", name = "shop-pg")
+                ),
             }
         );
+    }
+
+    #[test]
+    fn a_finished_disconnect_reads_disconnected_with_its_duration() {
+        let disconnected = disconnect_task(TaskStatus::Completed, 0.007);
+
+        assert_eq!(
+            StatusBar::statement_summary(None, Some(&disconnected), Some("shop-pg")),
+            StatementSummary::Finished {
+                status: TaskStatus::Completed,
+                text: format!(
+                    "{} \u{b7} 7 ms",
+                    datatab_i18n::t!("status_bar.disconnected_from", name = "shop-pg")
+                ),
+            }
+        );
+    }
+
+    #[test]
+    fn a_failed_disconnect_reads_the_failure_and_its_duration() {
+        let failed = disconnect_task(TaskStatus::Failed("refused".into()), 0.007);
+
+        assert_eq!(
+            StatusBar::statement_summary(None, Some(&failed), Some("shop-pg")),
+            StatementSummary::Finished {
+                status: TaskStatus::Failed("refused".into()),
+                text: format!(
+                    "{} \u{b7} 7 ms",
+                    datatab_i18n::t!("status_bar.disconnect_failed", name = "shop-pg")
+                ),
+            }
+        );
+    }
+
+    #[test]
+    fn a_cancelled_connect_reads_the_cancellation_and_its_duration() {
+        let cancelled = connect_task(TaskStatus::Cancelled, 0.014);
+
+        assert_eq!(
+            StatusBar::statement_summary(None, Some(&cancelled), Some("shop-pg")),
+            StatementSummary::Finished {
+                status: TaskStatus::Cancelled,
+                text: format!(
+                    "{} \u{b7} 14 ms",
+                    datatab_i18n::t!("status_bar.connect_cancelled", name = "shop-pg")
+                ),
+            }
+        );
+    }
+
+    #[test]
+    fn a_cancelled_disconnect_reads_the_cancellation_and_its_duration() {
+        let cancelled = disconnect_task(TaskStatus::Cancelled, 0.007);
+
+        assert_eq!(
+            StatusBar::statement_summary(None, Some(&cancelled), Some("shop-pg")),
+            StatementSummary::Finished {
+                status: TaskStatus::Cancelled,
+                text: format!(
+                    "{} \u{b7} 7 ms",
+                    datatab_i18n::t!("status_bar.disconnect_cancelled", name = "shop-pg")
+                ),
+            }
+        );
+    }
+
+    #[test]
+    fn connection_outcome_keys_resolve() {
+        for key in [
+            "status_bar.connected_to",
+            "status_bar.connect_failed",
+            "status_bar.connect_cancelled",
+            "status_bar.disconnected_from",
+            "status_bar.disconnect_failed",
+            "status_bar.disconnect_cancelled",
+        ] {
+            let value = datatab_i18n::t!(key, locale = "en");
+
+            assert!(!value.is_empty(), "{key} resolved empty");
+            assert_ne!(value, key, "{key} resolved to its own key");
+            assert_ne!(value, format!("en.{key}"), "{key} missing from catalog");
+        }
     }
 
     #[test]

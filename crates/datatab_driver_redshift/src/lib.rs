@@ -15,6 +15,7 @@ pub mod driver;
 pub mod error_formatter;
 pub(crate) mod introspection;
 mod table_views;
+mod tls_adapter;
 pub mod types;
 
 pub use dialect::RedshiftDialect;

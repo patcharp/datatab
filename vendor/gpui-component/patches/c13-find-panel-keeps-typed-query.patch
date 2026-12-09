@@ -1,0 +1,13 @@
+diff --git a/src/input/overlay.rs b/src/input/overlay.rs
+index a916e19..f5095db 100644
+--- a/src/input/overlay.rs
++++ b/src/input/overlay.rs
+@@ -365,7 +365,7 @@ impl<M: OverlayMode> InputOverlayHost<M> {
+                 && was.open
+                 && (was.replace_mode == search_signature.replace_mode
+                     || panel_replace_mode == search_signature.replace_mode)
+-                && was.anchor_offset == search_signature.anchor_offset
++                // Typing can move the viewport anchor within the same activation.
+                 && was.activation_revision == search_signature.activation_revision
+                 && self.search.read(cx).query(cx) == search_session.query;
+             self.search_signature = search_signature;

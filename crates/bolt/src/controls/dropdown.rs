@@ -15,6 +15,7 @@
 //! commands and propagates the ones it does not own.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -22,8 +23,8 @@ use gpui::prelude::*;
 use gpui::{
     Anchor, App, ClickEvent, Context, ElementId, EventEmitter, FocusHandle, FontWeight, Hsla,
     InteractiveElement, IntoElement, ParentElement, Pixels, Render, Role, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, Window, anchored, canvas,
-    deferred, div, point, px,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, WindowId,
+    anchored, canvas, deferred, div, point, px,
 };
 use gpui_component::{ActiveTheme, IconName};
 
@@ -31,7 +32,7 @@ use crate::controls::select_trigger::{SelectField, select_field};
 use crate::controls::{ButtonVariant, button_colors};
 use crate::density;
 use crate::icon::IconSource;
-use crate::keymap::{Command, CommandSet};
+use crate::keymap::{Command, CommandSet, OPEN_DROPDOWN_CONTEXT};
 use crate::primitives::{BadgeTone, Chamfer, Icon};
 use crate::selector::id_selector;
 use crate::tokens::{ChamferCut, ChromeColors, ChromeEdgeRole, Feedback, Fields, Heights, Spacing};
@@ -45,6 +46,11 @@ pub struct DropdownSelectionChanged {
 
 #[derive(Clone, Debug)]
 pub struct DropdownDismissed;
+
+#[derive(Default)]
+struct PointerDropdowns(HashMap<WindowId, WeakEntity<Dropdown>>);
+
+impl gpui::Global for PointerDropdowns {}
 
 #[derive(Clone, Debug)]
 pub struct DropdownItem {
@@ -242,8 +248,13 @@ fn dropdown_dismiss_transition(open: bool) -> Option<DropdownDismissTransition> 
 enum MenuKey {
     SelectNext,
     SelectPrev,
+    SelectFirst,
+    SelectLast,
+    PageDown,
+    PageUp,
     Confirm,
     Cancel,
+    MoveFocus,
 }
 
 /// The icon a row draws before its label: the one its item carries, and
@@ -258,8 +269,13 @@ fn menu_key(keys: &CommandSet, action_id: &str) -> Option<MenuKey> {
     match keys.command(action_id)? {
         Command::SelectNext => Some(MenuKey::SelectNext),
         Command::SelectPrev => Some(MenuKey::SelectPrev),
+        Command::SelectFirst => Some(MenuKey::SelectFirst),
+        Command::SelectLast => Some(MenuKey::SelectLast),
+        Command::PageDown => Some(MenuKey::PageDown),
+        Command::PageUp => Some(MenuKey::PageUp),
         Command::Execute | Command::ExpandCollapse => Some(MenuKey::Confirm),
         Command::Cancel => Some(MenuKey::Cancel),
+        Command::CycleFocusForward | Command::CycleFocusBackward => Some(MenuKey::MoveFocus),
         Command::FocusSearch | Command::Save | Command::OpenInNewTab => None,
     }
 }
@@ -288,13 +304,13 @@ pub struct Dropdown {
     /// against the trigger and takes this as its minimum width instead.
     trigger_width: Rc<Cell<Pixels>>,
     on_select: Option<Arc<dyn Fn(usize, &DropdownItem, &mut Context<Self>) + Send + Sync>>,
-    /// Created the first time the dropdown is focused from the keyboard
-    /// (see [`Dropdown::focus`]); a dropdown only ever driven by its owner
-    /// never takes focus.
+    /// Created when the trigger first takes focus.
     focus_handle: Option<FocusHandle>,
-    /// Where focus was before [`Dropdown::focus`], given back when the menu
-    /// is confirmed or dismissed from the keyboard.
+    /// Where focus was before the dropdown took it.
     return_focus: Option<FocusHandle>,
+    /// A pointer-opened list keeps focus on its trigger after a keyboard close.
+    /// A keyboard-opened list hands it back to the owner's navigation ring.
+    pointer_focus: bool,
     _focus_out: Option<Subscription>,
 }
 
@@ -337,6 +353,7 @@ impl Dropdown {
             on_select: None,
             focus_handle: None,
             return_focus: None,
+            pointer_focus: false,
             _focus_out: None,
         }
     }
@@ -658,6 +675,7 @@ impl Dropdown {
     pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let handle = self.ensure_focus_handle(window, cx);
 
+        self.pointer_focus = false;
         if !handle.contains_focused(window, cx) {
             self.return_focus = window.focused(cx);
         }
@@ -679,6 +697,35 @@ impl Dropdown {
             .is_some_and(|handle| handle.is_focused(window))
     }
 
+    /// Returns focus to the input's owner after blur. If a click moved focus
+    /// into a dropdown, remember the owner for when the list gives focus back.
+    pub fn focus_after_input_blur(owner: &FocusHandle, window: &mut Window, cx: &mut App) {
+        if !Self::keep_focus_after_input_blur(owner, window, cx) {
+            owner.focus(window, cx);
+        }
+    }
+
+    /// Keeps focus on a pointer-opened list and records the owner to return to.
+    /// Returns whether the input blurred into such a list.
+    pub fn keep_focus_after_input_blur(owner: &FocusHandle, window: &Window, cx: &mut App) -> bool {
+        let dropdown = cx
+            .try_global::<PointerDropdowns>()
+            .and_then(|dropdowns| dropdowns.0.get(&window.window_handle().window_id()))
+            .and_then(WeakEntity::upgrade)
+            .filter(|dropdown| {
+                let dropdown = dropdown.read(cx);
+                dropdown.pointer_focus && dropdown.open && dropdown.is_focused(window)
+            });
+
+        let Some(dropdown) = dropdown else {
+            return false;
+        };
+        dropdown.update(cx, |dropdown, _| {
+            dropdown.return_focus = Some(owner.clone());
+        });
+        true
+    }
+
     fn ensure_focus_handle(&mut self, window: &mut Window, cx: &mut Context<Self>) -> FocusHandle {
         if let Some(handle) = &self.focus_handle {
             return handle.clone();
@@ -691,13 +738,9 @@ impl Dropdown {
         self._focus_out = Some(
             cx.on_focus_out(&handle, window, |this, _event, _window, cx| {
                 this.return_focus = None;
-
-                if let Some(transition) = dropdown_dismiss_transition(this.open) {
-                    this.open = transition.open;
-                    this.highlighted_index = transition.highlighted_index;
-                    cx.emit(DropdownDismissed);
-                    cx.notify();
-                }
+                this.pointer_focus = false;
+                this.dismiss(cx);
+                cx.notify();
             }),
         );
 
@@ -706,12 +749,36 @@ impl Dropdown {
     }
 
     fn give_focus_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pointer_focus = false;
         let Some(previous) = self.return_focus.take() else {
             return;
         };
 
         if self.is_focused(window) {
             previous.focus(window, cx);
+        }
+    }
+
+    fn dismiss(&mut self, cx: &mut Context<Self>) {
+        if let Some(transition) = dropdown_dismiss_transition(self.open) {
+            self.open = transition.open;
+            self.highlighted_index = transition.highlighted_index;
+            cx.emit(DropdownDismissed);
+            cx.notify();
+        }
+    }
+
+    fn restore_focus_after_keyboard_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.pointer_focus {
+            self.give_focus_back(window, cx);
+        }
+    }
+
+    fn highlight_item(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.items.len() {
+            self.highlighted_index = Some(index);
+            self.menu_scroll_handle.scroll_to_item(index);
+            cx.notify();
         }
     }
 
@@ -724,40 +791,63 @@ impl Dropdown {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(key) = cx
+        let key = cx
             .try_global::<CommandSet>()
-            .and_then(|keys| menu_key(keys, action_id))
-        else {
-            return false;
-        };
+            .and_then(|keys| menu_key(keys, action_id));
 
         match key {
-            MenuKey::SelectNext if self.open => {
+            Some(MenuKey::SelectNext) if self.open => {
                 self.select_next_item(cx);
                 true
             }
-            MenuKey::SelectPrev if self.open => {
+            Some(MenuKey::SelectPrev) if self.open => {
                 self.select_prev_item(cx);
                 true
             }
-            MenuKey::Confirm if self.open => {
-                self.accept_selection(cx);
-                self.give_focus_back(window, cx);
+            Some(MenuKey::SelectFirst) if self.open => {
+                self.highlight_item(0, cx);
                 true
             }
-            MenuKey::Confirm if !self.disabled && !self.items.is_empty() => {
+            Some(MenuKey::SelectLast) if self.open => {
+                self.highlight_item(self.items.len().saturating_sub(1), cx);
+                true
+            }
+            Some(MenuKey::PageDown) if self.open => {
+                self.select_next_page(cx);
+                true
+            }
+            Some(MenuKey::PageUp) if self.open => {
+                self.select_prev_page(cx);
+                true
+            }
+            Some(MenuKey::Confirm) if self.open => {
+                self.accept_selection(cx);
+                self.restore_focus_after_keyboard_close(window, cx);
+                true
+            }
+            Some(MenuKey::Confirm) if !self.disabled && !self.items.is_empty() => {
                 self.open(cx);
                 true
             }
-            MenuKey::Cancel if self.open => {
-                self.close(cx);
-                cx.emit(DropdownDismissed);
+            Some(MenuKey::Cancel) if self.open => {
+                self.dismiss(cx);
+                self.restore_focus_after_keyboard_close(window, cx);
+                true
+            }
+            Some(MenuKey::Cancel) if !self.pointer_focus && self.return_focus.is_some() => {
                 self.give_focus_back(window, cx);
                 true
             }
-            MenuKey::Cancel if self.return_focus.is_some() => {
+            Some(MenuKey::MoveFocus) if self.open => {
+                self.dismiss(cx);
                 self.give_focus_back(window, cx);
-                true
+                false
+            }
+            _ if self.pointer_focus && !self.open => {
+                // The owner may be a virtual focus ring. Let it move its
+                // cursor without leaving the next activation on this trigger.
+                self.give_focus_back(window, cx);
+                false
             }
             _ => false,
         }
@@ -766,27 +856,43 @@ impl Dropdown {
     fn handle_trigger_click(
         &mut self,
         _event: &ClickEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         cx.stop_propagation();
-        self.toggle_open(cx);
+        if cx.has_global::<CommandSet>() {
+            self.focus(window, cx);
+            self.pointer_focus = true;
+            let dropdown = cx.entity().downgrade();
+            let dropdowns = &mut cx.default_global::<PointerDropdowns>().0;
+            dropdowns.retain(|_, dropdown| dropdown.upgrade().is_some());
+            dropdowns.insert(window.window_handle().window_id(), dropdown);
+        }
+        self.open(cx);
     }
 
     fn handle_mouse_down_out(
         &mut self,
         _event: &gpui::MouseDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(transition) = dropdown_dismiss_transition(self.open) else {
+        self.dismiss(cx);
+        if self.return_focus.is_none() {
             return;
-        };
-
-        self.open = transition.open;
-        self.highlighted_index = transition.highlighted_index;
-        cx.emit(DropdownDismissed);
-        cx.notify();
+        }
+        // The press can still focus the trigger or another control in the
+        // bubble phase. Restore the ring only if the dropdown kept focus.
+        let dropdown = cx.weak_entity();
+        window.defer(cx, move |window, cx| {
+            if let Some(dropdown) = dropdown.upgrade() {
+                dropdown.update(cx, |dropdown, cx| {
+                    if !dropdown.open {
+                        dropdown.give_focus_back(window, cx);
+                    }
+                });
+            }
+        });
     }
 
     fn render_menu(&self, cx: &Context<Self>) -> gpui::AnyElement {
@@ -1079,8 +1185,12 @@ impl Render for Dropdown {
         let mut element = div()
             .id(self.id.clone())
             .debug_selector(id_selector(&self.id))
-            .when_some(self.focus_handle.as_ref(), |element, handle| {
-                element.track_focus(handle)
+            .when_some(
+                self.focus_handle.as_ref().filter(|_| keyboard_focused),
+                |element, handle| element.track_focus(handle),
+            )
+            .when(keyboard_focused && self.open, |element| {
+                element.tab_index(0).tab_stop(false)
             })
             .w_full()
             .when(
@@ -1096,9 +1206,13 @@ impl Render for Dropdown {
         // The product's keymap seam, installed once per app: the dropdown
         // answers the keymap action under its key context and propagates
         // the keys it does not own. Without a seam it answers none.
-        if let Some(keys) = cx.try_global::<CommandSet>() {
+        if keyboard_focused && let Some(keys) = cx.try_global::<CommandSet>() {
             let attach = keys.attach;
-            let key_context = keys.key_context.clone();
+            let mut key_context = gpui::KeyContext::default();
+            key_context.add(keys.key_context.clone());
+            if self.open {
+                key_context.add(OPEN_DROPDOWN_CONTEXT);
+            }
             let handle = cx.entity().downgrade();
             let handler: crate::keymap::KeyCommandHandler =
                 Rc::new(move |action_id, window, cx| {
@@ -1111,7 +1225,7 @@ impl Render for Dropdown {
                     })
                 });
 
-            element = attach(element.key_context(key_context.as_ref()), handler);
+            element = attach(element.key_context(key_context), handler);
         }
 
         element

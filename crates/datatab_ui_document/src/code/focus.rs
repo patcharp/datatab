@@ -21,6 +21,15 @@ impl CodeDocument {
         }
     }
 
+    /// Puts the keyboard in the results position without building a result
+    /// grid, so tests in other crates can start from "the keyboard is in the
+    /// results" — the state `focus_down` reaches after a query runs.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn focus_results_for_tests(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_mode = SqlQueryFocus::Results;
+        self.focus_handle.focus(window, cx);
+    }
+
     /// Handles a pane move (`FocusLeft` / `FocusRight` / `FocusUp` /
     /// `FocusDown`) while one of the editor's own overlays has the keyboard,
     /// before the workspace moves focus.

@@ -55,7 +55,7 @@ pub use notification_center::{
 };
 pub use rail_nav::{
     RailHandler, RailMark, RailMenuEntry, RailMoveHandler, RailNav, RailOutcome, RailOwner,
-    RailRow, RailTarget, rail_command, rail_scroll_area, render_rail_menu,
+    RailPlaceHandler, RailRow, RailTarget, rail_command, rail_scroll_area, render_rail_menu,
 };
 pub use refresh_split_button::{refresh_policy_label, refresh_split_button};
 pub use wizard_rail::{

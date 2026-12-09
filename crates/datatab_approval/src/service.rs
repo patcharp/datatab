@@ -4,7 +4,8 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::store::{
-    ExecutionPlan, PendingExecution, PendingExecutionStore, PendingStatus, PendingStoreError,
+    ApprovalDecision, ExecutionPlan, PendingExecution, PendingExecutionStore, PendingStatus,
+    PendingStoreError,
 };
 
 /// Default approval TTL: 24 hours in milliseconds.
@@ -30,12 +31,6 @@ pub fn normalize_rejection_reason(reason: Option<&str>) -> Option<String> {
             .trim_end()
             .to_string(),
     )
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ApprovalDecision {
-    Approve,
-    Reject,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,11 +81,7 @@ impl ApprovalService {
         &mut self,
         plan: &ExecutionPlan,
     ) -> Result<PendingExecution, ApprovalError> {
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as i64;
-        let expires_at = Some(now_ms + self.ttl_ms);
+        let expires_at = Some(now_epoch_ms() + self.ttl_ms);
         Ok(self.store.create_pending(plan, expires_at)?)
     }
 
@@ -121,25 +112,49 @@ impl ApprovalService {
         Ok(self.store.purge_terminal_and_expired(now_ms)?)
     }
 
-    pub fn approve(&mut self, pending_id: Uuid) -> Result<ApprovedExecution, ApprovalError> {
-        let pending = self
+    /// Applies a decision without auditing it and returns the entry this call
+    /// wrote, or the #621 error explaining why no row changed.
+    pub fn decide(
+        &mut self,
+        pending_id: Uuid,
+        decision: ApprovalDecision,
+        normalized_rejection_reason: Option<&str>,
+    ) -> Result<PendingExecution, ApprovalError> {
+        match self
             .store
-            .get_pending(pending_id)?
-            .ok_or(ApprovalError::PendingNotFound(pending_id))?;
-
-        if pending.status != PendingStatus::Pending {
-            return Err(ApprovalError::InvalidTransition(pending_id));
+            .decide(pending_id, decision, normalized_rejection_reason)?
+        {
+            Some(updated) => Ok(updated),
+            None => Err(self.failed_decision(pending_id)?),
         }
+    }
 
-        let replay_plan = pending.plan.clone();
-        let updated = self
-            .store
-            .update_status(pending_id, PendingStatus::Approved)?
-            .ok_or(ApprovalError::PendingNotFound(pending_id))?;
+    /// Applies a decision and runs `before_commit` before committing it. A
+    /// callback error leaves the entry unchanged.
+    pub fn decide_atomic(
+        &mut self,
+        pending_id: Uuid,
+        decision: ApprovalDecision,
+        normalized_rejection_reason: Option<&str>,
+        before_commit: &mut dyn FnMut(&PendingExecution) -> Result<(), PendingStoreError>,
+    ) -> Result<PendingExecution, ApprovalError> {
+        match self.store.decide_atomic(
+            pending_id,
+            decision,
+            normalized_rejection_reason,
+            before_commit,
+        )? {
+            Some(updated) => Ok(updated),
+            None => Err(self.failed_decision(pending_id)?),
+        }
+    }
+
+    pub fn approve(&mut self, pending_id: Uuid) -> Result<ApprovedExecution, ApprovalError> {
+        let updated = self.decide(pending_id, ApprovalDecision::Approve, None)?;
 
         Ok(ApprovedExecution {
+            replay_plan: updated.plan.clone(),
             pending: updated,
-            replay_plan,
         })
     }
 
@@ -150,32 +165,67 @@ impl ApprovalService {
         pending_id: Uuid,
         reason: Option<&str>,
     ) -> Result<RejectedExecution, ApprovalError> {
-        let pending = self
-            .store
-            .get_pending(pending_id)?
-            .ok_or(ApprovalError::PendingNotFound(pending_id))?;
-
-        if pending.status != PendingStatus::Pending {
-            return Err(ApprovalError::InvalidTransition(pending_id));
-        }
-
         let reason = normalize_rejection_reason(reason);
-        let updated = self
-            .store
-            .record_rejection(pending_id, reason.as_deref())?
-            .ok_or(ApprovalError::PendingNotFound(pending_id))?;
+        let updated = self.decide(pending_id, ApprovalDecision::Reject, reason.as_deref())?;
 
         Ok(RejectedExecution { pending: updated })
     }
+
+    /// Explains a decision that changed no row. A row that still exists and
+    /// has not expired was decided by another caller or process, so the
+    /// decision cannot apply. A missing or expired row is reported as absent,
+    /// which is the visibility rule `get_pending` has always used.
+    fn failed_decision(&self, pending_id: Uuid) -> Result<ApprovalError, ApprovalError> {
+        let now_ms = now_epoch_ms();
+        let current = self.store.get_execution(pending_id)?;
+
+        Ok(classify_failed_decision(
+            pending_id,
+            current.as_ref(),
+            now_ms,
+        ))
+    }
+}
+
+/// Canonical #621 classification when an atomic `decide` updates 0 rows.
+pub fn classify_failed_decision(
+    pending_id: Uuid,
+    existing: Option<&PendingExecution>,
+    now_ms: i64,
+) -> ApprovalError {
+    match existing {
+        Some(entry)
+            if entry.status != PendingStatus::Pending
+                && entry
+                    .expires_at
+                    .is_none_or(|expires_at| expires_at > now_ms) =>
+        {
+            ApprovalError::InvalidTransition(pending_id)
+        }
+        _ => ApprovalError::PendingNotFound(pending_id),
+    }
+}
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use datatab_policy::ExecutionClassification;
+    use uuid::Uuid;
 
-    use crate::store::{ExecutionPlan, InMemoryPendingExecutionStore, PendingStatus};
+    use crate::store::{
+        ApprovalDecision, ExecutionPlan, InMemoryPendingExecutionStore, PendingExecution,
+        PendingExecutionStore, PendingStatus, PendingStoreError,
+    };
 
-    use super::ApprovalService;
+    use super::{ApprovalError, ApprovalService};
 
     fn sample_plan() -> ExecutionPlan {
         ExecutionPlan {
@@ -213,25 +263,93 @@ mod tests {
     }
 
     #[test]
-    fn reject_prevents_future_approval() {
+    fn approve_after_reject_is_invalid_transition_and_keeps_the_reason() {
         let mut service = service();
 
         let pending = service
             .request_execution(&sample_plan())
             .expect("request_execution should succeed");
         service
-            .reject(pending.id, None)
+            .reject(pending.id, Some("not now"))
             .expect("reject should succeed for pending record");
 
         let result = service.approve(pending.id);
         assert!(
-            matches!(
-                result,
-                Err(super::ApprovalError::InvalidTransition(_))
-                    | Err(super::ApprovalError::PendingNotFound(_))
-            ),
-            "expected approval to fail for a rejected record, got {:?}",
-            result
+            matches!(result, Err(ApprovalError::InvalidTransition(id)) if id == pending.id),
+            "expected InvalidTransition for a rejected record, got {result:?}"
+        );
+
+        let stored = service
+            .get_execution(pending.id)
+            .expect("get_execution should succeed")
+            .expect("the rejected row is kept");
+        assert_eq!(stored.status, PendingStatus::Rejected);
+        assert_eq!(stored.rejection_reason.as_deref(), Some("not now"));
+    }
+
+    #[test]
+    fn second_approve_is_invalid_transition_and_keeps_the_first_decision() {
+        let mut service = service();
+
+        let pending = service
+            .request_execution(&sample_plan())
+            .expect("request_execution should succeed");
+        service
+            .approve(pending.id)
+            .expect("the first approve should succeed");
+
+        let result = service.approve(pending.id);
+        assert!(
+            matches!(result, Err(ApprovalError::InvalidTransition(id)) if id == pending.id),
+            "expected InvalidTransition for an approved record, got {result:?}"
+        );
+
+        let stored = service
+            .get_execution(pending.id)
+            .expect("get_execution should succeed")
+            .expect("the approved row is kept");
+        assert_eq!(stored.status, PendingStatus::Approved);
+        assert!(stored.rejection_reason.is_none());
+    }
+
+    #[test]
+    fn reject_after_approve_is_invalid_transition_and_keeps_the_approval() {
+        let mut service = service();
+
+        let pending = service
+            .request_execution(&sample_plan())
+            .expect("request_execution should succeed");
+        service.approve(pending.id).expect("approve should succeed");
+
+        let result = service.reject(pending.id, Some("too late"));
+        assert!(
+            matches!(result, Err(ApprovalError::InvalidTransition(id)) if id == pending.id),
+            "expected InvalidTransition for an approved record, got {result:?}"
+        );
+
+        let stored = service
+            .get_execution(pending.id)
+            .expect("get_execution should succeed")
+            .expect("the approved row is kept");
+        assert_eq!(stored.status, PendingStatus::Approved);
+        assert!(stored.rejection_reason.is_none());
+    }
+
+    #[test]
+    fn unknown_id_is_not_found_for_either_decision() {
+        let mut service = service();
+        let unknown = uuid::Uuid::new_v4();
+
+        let approve_result = service.approve(unknown);
+        let reject_result = service.reject(unknown, Some("no such row"));
+
+        assert!(
+            matches!(approve_result, Err(ApprovalError::PendingNotFound(id)) if id == unknown),
+            "expected PendingNotFound for approve, got {approve_result:?}"
+        );
+        assert!(
+            matches!(reject_result, Err(ApprovalError::PendingNotFound(id)) if id == unknown),
+            "expected PendingNotFound for reject, got {reject_result:?}"
         );
     }
 
@@ -286,6 +404,47 @@ mod tests {
             matches!(result, Err(super::ApprovalError::PendingNotFound(_))),
             "expected PendingNotFound for expired entry, got {:?}",
             result
+        );
+    }
+
+    #[test]
+    fn reject_expired_pending_returns_not_found() {
+        let mut service = service();
+        service.set_ttl_ms(1);
+
+        let pending = service
+            .request_execution(&sample_plan())
+            .expect("request_execution should succeed");
+
+        std::thread::sleep(std::time::Duration::from_millis(10));
+
+        let result = service.reject(pending.id, Some("too late"));
+        assert!(
+            matches!(result, Err(super::ApprovalError::PendingNotFound(id)) if id == pending.id),
+            "expected PendingNotFound for expired entry, got {result:?}"
+        );
+    }
+
+    /// An entry that was decided and then expired is reported as absent, as
+    /// `get_pending` has always hidden it, not as a second decision.
+    #[test]
+    fn expired_decided_entry_returns_not_found() {
+        let mut service = service();
+        service.set_ttl_ms(250);
+
+        let pending = service
+            .request_execution(&sample_plan())
+            .expect("request_execution should succeed");
+        service
+            .approve(pending.id)
+            .expect("approve should succeed before expiry");
+
+        std::thread::sleep(std::time::Duration::from_millis(300));
+
+        let result = service.reject(pending.id, Some("too late"));
+        assert!(
+            matches!(result, Err(super::ApprovalError::PendingNotFound(id)) if id == pending.id),
+            "expected PendingNotFound for an expired entry, got {result:?}"
         );
     }
 
@@ -401,6 +560,113 @@ mod tests {
         assert_eq!(
             normalized.chars().count(),
             super::MAX_REJECTION_REASON_CHARS
+        );
+    }
+
+    /// One store shared by two services, as the app and the `mcp` process
+    /// share one database.
+    struct SharedStore {
+        inner: Arc<Mutex<Box<dyn PendingExecutionStore>>>,
+    }
+
+    impl SharedStore {
+        fn lock(
+            &self,
+        ) -> Result<std::sync::MutexGuard<'_, Box<dyn PendingExecutionStore>>, PendingStoreError>
+        {
+            self.inner
+                .lock()
+                .map_err(|error| PendingStoreError::Backend(error.to_string()))
+        }
+    }
+
+    impl PendingExecutionStore for SharedStore {
+        fn create_pending(
+            &mut self,
+            plan: &ExecutionPlan,
+            expires_at: Option<i64>,
+        ) -> Result<PendingExecution, PendingStoreError> {
+            self.lock()?.create_pending(plan, expires_at)
+        }
+
+        fn get_pending(&self, id: Uuid) -> Result<Option<PendingExecution>, PendingStoreError> {
+            self.lock()?.get_pending(id)
+        }
+
+        fn get_execution(&self, id: Uuid) -> Result<Option<PendingExecution>, PendingStoreError> {
+            self.lock()?.get_execution(id)
+        }
+
+        fn decide(
+            &mut self,
+            id: Uuid,
+            decision: ApprovalDecision,
+            rejection_reason: Option<&str>,
+        ) -> Result<Option<PendingExecution>, PendingStoreError> {
+            self.lock()?.decide(id, decision, rejection_reason)
+        }
+
+        fn decide_atomic(
+            &mut self,
+            id: Uuid,
+            decision: ApprovalDecision,
+            rejection_reason: Option<&str>,
+            before_commit: &mut dyn FnMut(&PendingExecution) -> Result<(), PendingStoreError>,
+        ) -> Result<Option<PendingExecution>, PendingStoreError> {
+            self.lock()?
+                .decide_atomic(id, decision, rejection_reason, before_commit)
+        }
+
+        fn list_pending(&self) -> Result<Vec<PendingExecution>, PendingStoreError> {
+            self.lock()?.list_pending()
+        }
+
+        fn consume_approved(
+            &mut self,
+            plan: &ExecutionPlan,
+        ) -> Result<Option<PendingExecution>, PendingStoreError> {
+            self.lock()?.consume_approved(plan)
+        }
+
+        fn purge_terminal_and_expired(&mut self, now_ms: i64) -> Result<usize, PendingStoreError> {
+            self.lock()?.purge_terminal_and_expired(now_ms)
+        }
+    }
+
+    /// Two callers share one row and both approve it. Only the first decision
+    /// may be written (#621).
+    #[test]
+    fn two_decisions_cannot_both_win() {
+        let inner: Arc<Mutex<Box<dyn PendingExecutionStore>>> = Arc::new(Mutex::new(Box::new(
+            InMemoryPendingExecutionStore::default(),
+        )));
+        let pending = inner
+            .lock()
+            .expect("store lock")
+            .create_pending(&sample_plan(), Some(i64::MAX))
+            .expect("create_pending should succeed");
+
+        let mut app = ApprovalService::new(Box::new(SharedStore {
+            inner: inner.clone(),
+        }));
+        let mut mcp = ApprovalService::new(Box::new(SharedStore { inner }));
+
+        let app_result = app.approve(pending.id);
+        let mcp_result = mcp.approve(pending.id);
+
+        assert!(
+            app_result.is_ok() ^ mcp_result.is_ok(),
+            "exactly one decision may win: app={app_result:?}, mcp={mcp_result:?}"
+        );
+
+        let loser = if app_result.is_ok() {
+            mcp_result
+        } else {
+            app_result
+        };
+        assert!(
+            matches!(loser, Err(ApprovalError::InvalidTransition(id)) if id == pending.id),
+            "the losing caller must see InvalidTransition, got {loser:?}"
         );
     }
 }

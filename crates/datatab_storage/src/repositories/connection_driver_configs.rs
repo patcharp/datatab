@@ -845,11 +845,21 @@ fn fill_ssh_tunnel_fields(dto: &mut ConnectionDriverConfigDto, tunnel: &SshTunne
 
 fn build_ssh_tunnel(dto: &ConnectionDriverConfigDto) -> Option<SshTunnelConfig> {
     if dto.ssh_tunnel_host.is_some() {
+        let auth_method = match str_to_ssh_auth_method(&dto.ssh_tunnel_auth_method) {
+            SshAuthMethod::PrivateKey { .. } => SshAuthMethod::PrivateKey {
+                key_path: dto
+                    .ssh_tunnel_key_path
+                    .as_deref()
+                    .filter(|path| !path.is_empty())
+                    .map(std::path::PathBuf::from),
+            },
+            SshAuthMethod::Password => SshAuthMethod::Password,
+        };
         Some(SshTunnelConfig {
             host: dto.ssh_tunnel_host.clone()?,
             port: dto.ssh_tunnel_port? as u16,
             user: dto.ssh_tunnel_user.clone()?,
-            auth_method: str_to_ssh_auth_method(&dto.ssh_tunnel_auth_method),
+            auth_method,
             ssh_config_host: dto.ssh_config_host.clone(),
         })
     } else {
@@ -1221,6 +1231,91 @@ mod tests {
         let repo = ConnectionDriverConfigsRepository::new(runtime.datatab_db());
 
         (temp_dir, repo)
+    }
+
+    #[test]
+    fn inline_ssh_tunnel_key_path_roundtrips_through_repository() {
+        use std::path::PathBuf;
+
+        let (_temp_dir, repo) = temp_repo();
+        for (auth_method, stored_path, expected) in [
+            (
+                SshAuthMethod::PrivateKey {
+                    key_path: Some(PathBuf::from("/example/identity")),
+                },
+                Some("/example/identity"),
+                SshAuthMethod::PrivateKey {
+                    key_path: Some(PathBuf::from("/example/identity")),
+                },
+            ),
+            (
+                SshAuthMethod::PrivateKey { key_path: None },
+                None,
+                SshAuthMethod::PrivateKey { key_path: None },
+            ),
+            (
+                SshAuthMethod::PrivateKey { key_path: None },
+                Some(""),
+                SshAuthMethod::PrivateKey { key_path: None },
+            ),
+            (
+                SshAuthMethod::Password,
+                Some("/example/ignored"),
+                SshAuthMethod::Password,
+            ),
+        ] {
+            let profile_id = uuid::Uuid::new_v4().to_string();
+            repo.conn().execute(
+                "INSERT INTO cfg_connection_profiles (id, name, driver_id, kind, created_at, updated_at) VALUES (?1, 'PG', 'postgres', 'Postgres', datetime('now'), datetime('now'))",
+                params![profile_id],
+            ).expect("insert profile");
+            let config = DbConfig::Postgres {
+                use_uri: false,
+                uri: None,
+                host: "db.example.test".to_string(),
+                port: 5432,
+                user: "pg".to_string(),
+                database: "app".to_string(),
+                ssl_mode: None,
+                ssl_root_cert_path: None,
+                ssl_client_cert_path: None,
+                ssl_client_key_path: None,
+                ssh_tunnel: Some(SshTunnelConfig {
+                    host: "ssh.example.test".to_string(),
+                    port: 22,
+                    user: "user".to_string(),
+                    auth_method,
+                    ssh_config_host: None,
+                }),
+                ssh_tunnel_profile_id: None,
+            };
+            let mut dto = ConnectionDriverConfigDto::from_db_config(profile_id.clone(), &config);
+            if stored_path == Some("") || matches!(expected, SshAuthMethod::Password) {
+                dto.ssh_tunnel_key_path = stored_path.map(str::to_string);
+            } else {
+                assert_eq!(dto.ssh_tunnel_key_path.as_deref(), stored_path);
+            }
+            repo.insert(&dto).expect("insert config");
+
+            for _ in 0..2 {
+                let loaded = repo
+                    .get_for_profile(&profile_id)
+                    .expect("load config")
+                    .expect("stored config")
+                    .to_db_config()
+                    .expect("db config");
+                let DbConfig::Postgres {
+                    ssh_tunnel: Some(ref tunnel),
+                    ..
+                } = loaded
+                else {
+                    panic!("expected postgres config with inline tunnel");
+                };
+                assert_eq!(tunnel.auth_method, expected);
+                let dto = ConnectionDriverConfigDto::from_db_config(profile_id.clone(), &loaded);
+                repo.upsert(&dto).expect("upsert config");
+            }
+        }
     }
 
     #[test]

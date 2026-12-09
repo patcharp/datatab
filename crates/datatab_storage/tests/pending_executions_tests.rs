@@ -1,6 +1,7 @@
-use datatab_approval::{ExecutionPlan, PendingExecutionStore, PendingStatus};
+use datatab_approval::{ApprovalDecision, ExecutionPlan, PendingExecutionStore, PendingStatus};
+use datatab_core::observability::{EventCategory, EventOutcome, EventRecord, EventSeverity};
 use datatab_policy::ExecutionClassification;
-use datatab_storage::StorageRuntime;
+use datatab_storage::{OwnedAuditEventExtended, StorageRuntime};
 
 fn sample_plan() -> ExecutionPlan {
     ExecutionPlan {
@@ -11,6 +12,22 @@ fn sample_plan() -> ExecutionPlan {
         payload: serde_json::json!({"table": "users", "where": "id = 1"}),
     }
 }
+
+/// An AFTER UPDATE trigger inserts an orphan under a DEFERRABLE INITIALLY
+/// DEFERRED foreign key, so the commit fails after SQLite has produced the
+/// updated row.
+const COMMIT_GUARD_SCHEMA: &str = "CREATE TABLE commit_guard_parent (id INTEGER PRIMARY KEY);
+     CREATE TABLE commit_guard_child (
+         id INTEGER PRIMARY KEY,
+         parent_id INTEGER NOT NULL,
+         FOREIGN KEY (parent_id) REFERENCES commit_guard_parent(id)
+             DEFERRABLE INITIALLY DEFERRED
+     );
+     CREATE TRIGGER pending_commit_guard
+     AFTER UPDATE ON app_pending_executions
+     BEGIN
+         INSERT INTO commit_guard_child (id, parent_id) VALUES (1, 999);
+     END;";
 
 #[expect(
     clippy::expect_used,
@@ -52,7 +69,7 @@ fn create_and_get_round_trip() {
 }
 
 #[test]
-fn update_status_changes_stored_row() {
+fn decide_approve_changes_stored_row() {
     let rt = runtime();
     let mut store = rt.pending_executions().expect("store should open");
 
@@ -61,9 +78,9 @@ fn update_status_changes_stored_row() {
         .expect("create_pending should succeed");
 
     let updated = store
-        .update_status(entry.id, PendingStatus::Approved)
-        .expect("update_status should succeed")
-        .expect("entry should be found after update");
+        .decide(entry.id, ApprovalDecision::Approve, None)
+        .expect("decide should succeed")
+        .expect("entry should be found after the decision");
 
     assert_eq!(updated.status, PendingStatus::Approved);
 
@@ -104,8 +121,8 @@ fn list_pending_excludes_non_pending_status() {
         .create_pending(&sample_plan(), None)
         .expect("create_pending should succeed");
     store
-        .update_status(entry.id, PendingStatus::Rejected)
-        .expect("update_status should succeed");
+        .decide(entry.id, ApprovalDecision::Reject, None)
+        .expect("decide should succeed");
 
     let list = store.list_pending().expect("list_pending should succeed");
     assert!(
@@ -202,8 +219,8 @@ fn approved_plan_is_consumed_exactly_once() {
         .create_pending(&sample_plan(), None)
         .expect("create_pending should succeed");
     store
-        .update_status(entry.id, PendingStatus::Approved)
-        .expect("update_status should succeed");
+        .decide(entry.id, ApprovalDecision::Approve, None)
+        .expect("decide should succeed");
 
     let consumed = store
         .consume_approved(&sample_plan())
@@ -233,8 +250,8 @@ fn consume_approved_skips_pending_rejected_and_other_payloads() {
         .create_pending(&sample_plan(), None)
         .expect("create_pending should succeed");
     store
-        .update_status(rejected.id, PendingStatus::Rejected)
-        .expect("update_status should succeed");
+        .decide(rejected.id, ApprovalDecision::Reject, None)
+        .expect("decide should succeed");
 
     let mut other = sample_plan();
     other.payload = serde_json::json!({"table": "users", "where": "id = 2"});
@@ -242,8 +259,8 @@ fn consume_approved_skips_pending_rejected_and_other_payloads() {
         .create_pending(&other, None)
         .expect("create_pending should succeed");
     store
-        .update_status(approved_other.id, PendingStatus::Approved)
-        .expect("update_status should succeed");
+        .decide(approved_other.id, ApprovalDecision::Approve, None)
+        .expect("decide should succeed");
 
     assert!(
         store
@@ -258,24 +275,29 @@ fn purge_keeps_live_approvals_and_drops_consumed_and_rejected_rows() {
     let rt = runtime();
     let mut store = rt.pending_executions().expect("store should open");
 
-    let approved = store
-        .create_pending(&sample_plan(), None)
-        .expect("create_pending should succeed");
-    store
-        .update_status(approved.id, PendingStatus::Approved)
-        .expect("update_status should succeed");
-    let rejected = store
-        .create_pending(&sample_plan(), None)
-        .expect("create_pending should succeed");
-    store
-        .update_status(rejected.id, PendingStatus::Rejected)
-        .expect("update_status should succeed");
     let consumed = store
         .create_pending(&sample_plan(), None)
         .expect("create_pending should succeed");
     store
-        .update_status(consumed.id, PendingStatus::Consumed)
-        .expect("update_status should succeed");
+        .decide(consumed.id, ApprovalDecision::Approve, None)
+        .expect("decide should succeed")
+        .expect("the row is pending");
+    store
+        .consume_approved(&sample_plan())
+        .expect("consume_approved should succeed")
+        .expect("the approved row matches");
+    let approved = store
+        .create_pending(&sample_plan(), None)
+        .expect("create_pending should succeed");
+    store
+        .decide(approved.id, ApprovalDecision::Approve, None)
+        .expect("decide should succeed");
+    let rejected = store
+        .create_pending(&sample_plan(), None)
+        .expect("create_pending should succeed");
+    store
+        .decide(rejected.id, ApprovalDecision::Reject, None)
+        .expect("decide should succeed");
 
     let purged = store
         .purge_terminal_and_expired(i64::MAX - 1)
@@ -318,8 +340,25 @@ fn approval_given_by_one_process_is_consumed_by_another() {
     assert!(listed.iter().any(|entry| entry.id == queued.id));
 
     app_store
-        .update_status(queued.id, PendingStatus::Approved)
-        .expect("update_status should succeed");
+        .decide(queued.id, ApprovalDecision::Approve, None)
+        .expect("decide should succeed")
+        .expect("the queued row is pending");
+
+    // The other connection still sees the row as pending in a stale read, but
+    // its guarded update changes nothing and keeps the first decision.
+    let losing = server_store
+        .decide(queued.id, ApprovalDecision::Reject, Some("late reject"))
+        .expect("the losing decide should not error");
+    assert!(
+        losing.is_none(),
+        "a decided row must not accept a second decision"
+    );
+    let after_race = server_store
+        .get_execution(queued.id)
+        .expect("get_execution should succeed")
+        .expect("the row is kept");
+    assert_eq!(after_race.status, PendingStatus::Approved);
+    assert!(after_race.rejection_reason.is_none());
 
     let consumed = server_store
         .consume_approved(&sample_plan())
@@ -338,7 +377,7 @@ fn approval_given_by_one_process_is_consumed_by_another() {
 }
 
 #[test]
-fn record_rejection_stores_the_reason_for_the_requester() {
+fn decide_reject_stores_the_reason_for_the_requester() {
     let rt = runtime();
     let mut store = rt.pending_executions().expect("store should open");
 
@@ -346,8 +385,8 @@ fn record_rejection_stores_the_reason_for_the_requester() {
         .create_pending(&sample_plan(), None)
         .expect("create_pending should succeed");
     let rejected = store
-        .record_rejection(entry.id, Some("wrong table"))
-        .expect("record_rejection should succeed")
+        .decide(entry.id, ApprovalDecision::Reject, Some("wrong table"))
+        .expect("decide should succeed")
         .expect("entry should be found");
 
     assert_eq!(rejected.status, PendingStatus::Rejected);
@@ -369,7 +408,7 @@ fn record_rejection_stores_the_reason_for_the_requester() {
 }
 
 #[test]
-fn record_rejection_without_reason_keeps_it_empty() {
+fn decide_reject_without_reason_keeps_it_empty() {
     let rt = runtime();
     let mut store = rt.pending_executions().expect("store should open");
 
@@ -377,10 +416,295 @@ fn record_rejection_without_reason_keeps_it_empty() {
         .create_pending(&sample_plan(), None)
         .expect("create_pending should succeed");
     let rejected = store
-        .record_rejection(entry.id, None)
-        .expect("record_rejection should succeed")
+        .decide(entry.id, ApprovalDecision::Reject, None)
+        .expect("decide should succeed")
         .expect("entry should be found");
 
     assert_eq!(rejected.status, PendingStatus::Rejected);
     assert!(rejected.rejection_reason.is_none());
+}
+
+#[test]
+fn decide_refuses_a_second_decision_and_keeps_the_first() {
+    let rt = runtime();
+    let mut store = rt.pending_executions().expect("store should open");
+
+    let entry = store
+        .create_pending(&sample_plan(), None)
+        .expect("create_pending should succeed");
+    store
+        .decide(entry.id, ApprovalDecision::Reject, Some("first reason"))
+        .expect("decide should succeed")
+        .expect("entry should be found");
+
+    let second = store
+        .decide(entry.id, ApprovalDecision::Approve, None)
+        .expect("the losing decide should not error");
+
+    assert!(second.is_none(), "a decided row must not change again");
+    let fetched = store
+        .get_execution(entry.id)
+        .expect("get_execution should succeed")
+        .expect("a decided entry stays readable");
+    assert_eq!(fetched.status, PendingStatus::Rejected);
+    assert_eq!(fetched.rejection_reason.as_deref(), Some("first reason"));
+}
+
+#[test]
+fn decide_refuses_an_expired_pending_row() {
+    let rt = runtime();
+    let mut store = rt.pending_executions().expect("store should open");
+
+    let entry = store
+        .create_pending(&sample_plan(), Some(1_000i64))
+        .expect("create_pending should succeed");
+    let result = store
+        .decide(entry.id, ApprovalDecision::Approve, None)
+        .expect("decide should not error");
+
+    assert!(result.is_none(), "an expired row must not change");
+    let fetched = store
+        .get_execution(entry.id)
+        .expect("get_execution should succeed")
+        .expect("the row is kept until purge");
+    assert_eq!(fetched.status, PendingStatus::Pending);
+}
+
+/// A decision commits before it returns. An AFTER UPDATE trigger inserts an
+/// orphan under a DEFERRABLE INITIALLY DEFERRED foreign key, so the commit
+/// fails after SQLite has produced the RETURNING row. The failure must reach
+/// the caller, and the row must stay pending because the commit rolled back.
+#[test]
+fn decide_surfaces_a_commit_failure_and_leaves_the_row_pending() {
+    let rt = runtime();
+    rt.datatab_db()
+        .execute_batch(COMMIT_GUARD_SCHEMA)
+        .expect("the guard schema should be created");
+
+    let mut store = rt.pending_executions().expect("store should open");
+    let entry = store
+        .create_pending(&sample_plan(), None)
+        .expect("create_pending should succeed");
+
+    let result = store.decide(entry.id, ApprovalDecision::Approve, None);
+
+    assert!(
+        result.is_err(),
+        "a failed commit must not be reported as a successful decision: {result:?}"
+    );
+    let fetched = store
+        .get_execution(entry.id)
+        .expect("get_execution should succeed")
+        .expect("the row is kept");
+    assert_eq!(
+        fetched.status,
+        PendingStatus::Pending,
+        "the rolled-back decision must leave the row pending"
+    );
+}
+
+/// `consume_approved` writes with `execute`, which checks the statement reset
+/// where autocommit reports a failed commit. The failure must reach the caller
+/// and the approval must stay unconsumed.
+#[test]
+fn consume_approved_surfaces_a_commit_failure_and_keeps_the_approval() {
+    let rt = runtime();
+    let mut store = rt.pending_executions().expect("store should open");
+    let entry = store
+        .create_pending(&sample_plan(), None)
+        .expect("create_pending should succeed");
+    store
+        .decide(entry.id, ApprovalDecision::Approve, None)
+        .expect("decide should succeed")
+        .expect("the row is pending");
+
+    rt.datatab_db()
+        .execute_batch(COMMIT_GUARD_SCHEMA)
+        .expect("the guard schema should be created");
+
+    let result = store.consume_approved(&sample_plan());
+
+    assert!(
+        result.is_err(),
+        "a failed commit must not be reported as a consumed approval: {result:?}"
+    );
+    let fetched = store
+        .get_execution(entry.id)
+        .expect("get_execution should succeed")
+        .expect("the row is kept");
+    assert_eq!(
+        fetched.status,
+        PendingStatus::Approved,
+        "the rolled-back consume must leave the approval in place"
+    );
+}
+
+fn audit_event() -> OwnedAuditEventExtended {
+    let event = EventRecord::new(
+        1_700_000_000_000,
+        EventSeverity::Info,
+        EventCategory::Mcp,
+        EventOutcome::Success,
+    )
+    .with_action("mcp_approve_execution")
+    .with_summary("MCP execution approved")
+    .with_actor_id("reviewer-a")
+    .with_object_ref("pending_execution", "test-pending-id");
+
+    OwnedAuditEventExtended::from_event(&event)
+}
+
+/// Both the decision and the audit row are written inside the transaction. A
+/// deferred foreign-key failure at `COMMIT` must roll both back and leave the
+/// shared connection ready for the next decision.
+#[test]
+fn decide_with_audit_rolls_back_both_tables_when_commit_fails() {
+    let rt = runtime();
+    let (_, mut store, _writer) = rt
+        .audit_and_pending_executions()
+        .expect("the unified audit and pending store should open");
+    let entry = store
+        .create_pending(&sample_plan(), None)
+        .expect("create_pending should succeed");
+
+    rt.datatab_db()
+        .execute_batch(COMMIT_GUARD_SCHEMA)
+        .expect("the guard schema should be created");
+
+    let result = store.decide_with_audit(entry.id, ApprovalDecision::Approve, None, |_| {
+        Ok::<_, ()>(Some(audit_event()))
+    });
+
+    assert!(
+        result.is_err(),
+        "a failed commit must not be reported as a successful decision: {result:?}"
+    );
+    let fetched = store
+        .get_execution(entry.id)
+        .expect("get_execution should succeed")
+        .expect("the row is kept");
+    assert_eq!(
+        fetched.status,
+        PendingStatus::Pending,
+        "the rolled-back decision must leave the row pending"
+    );
+
+    let audit_count: i64 = rt
+        .datatab_db()
+        .query_row("SELECT COUNT(*) FROM aud_audit_events", [], |row| {
+            row.get(0)
+        })
+        .expect("the audit count should be readable");
+    assert_eq!(audit_count, 0, "the rolled-back audit row must be gone");
+
+    rt.datatab_db()
+        .execute_batch(
+            "DROP TRIGGER pending_commit_guard;
+             DROP TABLE commit_guard_child;
+             DROP TABLE commit_guard_parent;",
+        )
+        .expect("the guard schema should be dropped");
+
+    let retried = store
+        .decide_with_audit(entry.id, ApprovalDecision::Approve, None, |_| {
+            Ok::<_, ()>(Some(audit_event()))
+        })
+        .expect("the connection is not left inside the failed transaction");
+    assert!(
+        retried.1.is_some(),
+        "the retry must prove it inserted its audit row"
+    );
+
+    let fetched = store
+        .get_execution(entry.id)
+        .expect("get_execution should succeed")
+        .expect("the row is kept");
+    assert_eq!(fetched.status, PendingStatus::Approved);
+    let audit_count: i64 = rt
+        .datatab_db()
+        .query_row("SELECT COUNT(*) FROM aud_audit_events", [], |row| {
+            row.get(0)
+        })
+        .expect("the audit count should be readable");
+    assert_eq!(audit_count, 1);
+}
+
+/// A `BEFORE INSERT` trigger that skips the insert must fail the decision, not
+/// report a stale `last_insert_rowid` while the request stays pending.
+#[test]
+fn decide_with_audit_fails_when_the_audit_insert_is_skipped() {
+    let rt = runtime();
+    let (_, mut store, writer) = rt
+        .audit_and_pending_executions()
+        .expect("the unified audit and pending store should open");
+    let entry = store
+        .create_pending(&sample_plan(), None)
+        .expect("create_pending should succeed");
+
+    // Seed a row so reporting `last_insert_rowid` would return this stale id.
+    rt.datatab_db()
+        .execute_batch(
+            "INSERT INTO aud_audit_events
+                 (actor_id, tool_id, decision, created_at_epoch_ms)
+             VALUES ('seed', 'seed', 'allow', 1);",
+        )
+        .expect("the seed audit row should be inserted");
+
+    rt.datatab_db()
+        .execute_batch(
+            "CREATE TRIGGER skip_audit_insert
+             BEFORE INSERT ON aud_audit_events
+             BEGIN
+                 SELECT RAISE(IGNORE);
+             END;",
+        )
+        .expect("the skip trigger should be created");
+
+    let result =
+        writer.decide_with_audit(entry.id, ApprovalDecision::Reject, Some("unsafe"), |_| {
+            Ok::<_, ()>(Some(audit_event()))
+        });
+
+    assert!(
+        result.is_err(),
+        "a skipped audit insert must fail the decision: {result:?}"
+    );
+    let fetched = store
+        .get_execution(entry.id)
+        .expect("get_execution should succeed")
+        .expect("the row is kept");
+    assert_eq!(fetched.status, PendingStatus::Pending);
+    assert!(
+        fetched.rejection_reason.is_none(),
+        "the rolled-back rejection must not store its reason"
+    );
+
+    let audit_count: i64 = rt
+        .datatab_db()
+        .query_row("SELECT COUNT(*) FROM aud_audit_events", [], |row| {
+            row.get(0)
+        })
+        .expect("the audit count should be readable");
+    assert_eq!(
+        audit_count, 1,
+        "the failed decision must not reuse the seed row's id or add a row"
+    );
+
+    rt.datatab_db()
+        .execute_batch("DROP TRIGGER skip_audit_insert")
+        .expect("the skip trigger should be dropped");
+
+    writer
+        .decide_with_audit(entry.id, ApprovalDecision::Reject, Some("unsafe"), |_| {
+            Ok::<_, ()>(Some(audit_event()))
+        })
+        .expect("the retry should succeed once the insert is not skipped");
+
+    let audit_count: i64 = rt
+        .datatab_db()
+        .query_row("SELECT COUNT(*) FROM aud_audit_events", [], |row| {
+            row.get(0)
+        })
+        .expect("the audit count should be readable");
+    assert_eq!(audit_count, 2);
 }

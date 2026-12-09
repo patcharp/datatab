@@ -8,15 +8,14 @@ use gpui::*;
 use uuid::Uuid;
 
 use super::form_nav::FormGridNav;
-use super::form_section::FormSection;
-use super::proxies_section::{
-    PendingProxyAction, ProxiesSection, ProxyAuthSelection, ProxyFocus, ProxyFormField,
-};
+use super::form_section::{FormLoad, FormLoadFocus, FormSection};
+use super::proxies_section::{ProxiesSection, ProxyAuthSelection, ProxyFocus, ProxyFormField};
 
-/// Proxy-specific form navigation state, built on top of `FormGridNav`.
+/// Proxy-specific form state, built on top of `FormGridNav`.
 ///
 /// Holds the extra context (`auth_selection`, `editing_id`) needed to compute
-/// which rows are visible, then delegates all movement to the generic grid nav.
+/// which rows are visible. The shared `FormSection` navigation moves through
+/// those rows, and `FormGridNav` validates the cursor against them.
 #[derive(Clone)]
 pub(super) struct ProxyFormNav {
     pub(super) auth_selection: ProxyAuthSelection,
@@ -77,16 +76,6 @@ impl ProxyFormNav {
         }
 
         rows
-    }
-
-    pub(super) fn tab_next(&mut self) {
-        let rows = self.form_rows();
-        self.nav.tab_next(&rows);
-    }
-
-    pub(super) fn tab_prev(&mut self) {
-        let rows = self.form_rows();
-        self.nav.tab_prev(&rows);
     }
 
     pub(super) fn validate_field(&mut self) {
@@ -300,38 +289,27 @@ impl ProxiesSection {
         cx.notify();
     }
 
-    pub(super) fn confirm_delete_proxy(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn confirm_delete_proxy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(proxy_id) = self.pending_delete_proxy_id.take() else {
             return;
         };
 
         let deleted_idx = self.app_state.update(cx, |state, cx| {
-            let affected_profiles: Vec<_> = state
-                .profiles()
-                .iter()
-                .filter(|profile| profile.proxy_profile_id == Some(proxy_id))
-                .cloned()
-                .collect();
-
-            for mut profile in affected_profiles {
-                profile.proxy_profile_id = None;
-                state.update_profile(profile);
-            }
-
             let deleted_idx = state
                 .proxies()
                 .iter()
-                .position(|proxy| proxy.id == proxy_id);
-            if let Some(idx) = deleted_idx {
-                state.remove_proxy(idx);
-            }
+                .position(|proxy| proxy.id == proxy_id)
+                .filter(|&idx| state.remove_proxy(idx).is_some());
 
             cx.emit(AppStateChanged);
             deleted_idx
         });
 
-        if self.editing_proxy_id == Some(proxy_id) {
-            self.editing_proxy_id = None;
+        if deleted_idx.is_some() && self.editing_proxy_id == Some(proxy_id) {
+            let focus = self.proxy_focus;
+            self.clear_proxy_form(window, cx);
+            self.proxy_focus = focus;
+            self.pending_form_load = None;
         }
 
         if let Some(deleted_idx) = deleted_idx {
@@ -355,30 +333,8 @@ impl ProxiesSection {
         cx.notify();
     }
 
-    pub(super) fn confirm_discard_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(action) = self.pending_discard_action.take() else {
-            return;
-        };
-
-        self.apply_proxy_action(action, window, cx);
-    }
-
-    pub(super) fn cancel_discard_changes(&mut self, cx: &mut Context<Self>) {
-        self.pending_discard_action = None;
-        cx.notify();
-    }
-
     pub(super) fn proxy_count(&self, cx: &App) -> usize {
         self.app_state.read(cx).proxies().len()
-    }
-
-    pub(super) fn profiles_using_proxy(&self, proxy_id: Uuid, cx: &App) -> usize {
-        self.app_state
-            .read(cx)
-            .profiles()
-            .iter()
-            .filter(|profile| profile.proxy_profile_id == Some(proxy_id))
-            .count()
     }
 
     pub(super) fn has_unsaved_proxy_changes(&self, cx: &App) -> bool {
@@ -440,7 +396,7 @@ impl ProxiesSection {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pending_delete_proxy_id.is_some() || self.pending_discard_action.is_some() {
+        if self.pending_delete_proxy_id.is_some() || self.pending_form_load.is_some() {
             return;
         }
 
@@ -457,13 +413,11 @@ impl ProxiesSection {
         match self.proxy_focus {
             ProxyFocus::ProfileList => match (chord.key.as_str(), chord.modifiers) {
                 ("j", modifiers) | ("down", modifiers) if modifiers == Modifiers::none() => {
-                    self.proxy_move_next_profile(cx);
-                    self.proxy_load_selected_profile(window, cx);
+                    self.proxy_request_list_move(1, window, cx);
                     cx.notify();
                 }
                 ("k", modifiers) | ("up", modifiers) if modifiers == Modifiers::none() => {
-                    self.proxy_move_prev_profile(cx);
-                    self.proxy_load_selected_profile(window, cx);
+                    self.proxy_request_list_move(-1, window, cx);
                     cx.notify();
                 }
                 ("l", modifiers) | ("right", modifiers) | ("enter", modifiers)
@@ -484,22 +438,16 @@ impl ProxiesSection {
                     self.request_import(cx);
                 }
                 ("n", modifiers) if modifiers == Modifiers::none() => {
-                    self.proxy_selected_idx = None;
-                    self.proxy_load_selected_profile(window, cx);
-                    self.proxy_enter_form(window, cx);
+                    self.request_form_load(FormLoad::new_form(FormLoadFocus::Form), window, cx);
                     cx.notify();
                 }
                 ("g", modifiers) if modifiers == Modifiers::none() => {
-                    self.proxy_selected_idx = None;
-                    self.proxy_load_selected_profile(window, cx);
+                    self.request_form_load(FormLoad::new_form(FormLoadFocus::List), window, cx);
                     cx.notify();
                 }
-                ("G", modifiers) if modifiers == Modifiers::none() => {
-                    let count = self.proxy_count(cx);
-                    if count > 0 {
-                        self.proxy_selected_idx = Some(count - 1);
-                        self.proxy_load_selected_profile(window, cx);
-                    }
+                // `G` arrives as `g` with Shift, not as an uppercase key.
+                ("g", modifiers) if modifiers == Modifiers::shift() => {
+                    self.proxy_request_last(window, cx);
                     cx.notify();
                 }
                 _ => {}
@@ -545,7 +493,8 @@ impl ProxiesSection {
                     self.move_first();
                     cx.notify();
                 }
-                ("G", modifiers) if modifiers == Modifiers::none() => {
+                // `G` arrives as `g` with Shift, not as an uppercase key.
+                ("g", modifiers) if modifiers == Modifiers::shift() => {
                     self.move_last();
                     cx.notify();
                 }
@@ -579,109 +528,70 @@ impl ProxiesSection {
         }
     }
 
-    pub(super) fn request_proxy_action(
+    /// Asks to load the proxy the list cursor reaches with `step` (+1 next,
+    /// -1 previous), keeping the current selection when there is nowhere to
+    /// go. The reload is what discards a form edit, so it asks first.
+    fn proxy_request_list_move(
         &mut self,
-        action: PendingProxyAction,
+        step: isize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.proxy_focus == ProxyFocus::Form && self.has_unsaved_proxy_changes(cx) {
-            self.pending_discard_action = Some(action);
-            cx.notify();
-            return;
-        }
-
-        self.apply_proxy_action(action, window, cx);
-    }
-
-    fn apply_proxy_action(
-        &mut self,
-        action: PendingProxyAction,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.pending_discard_action = None;
-
-        match action {
-            PendingProxyAction::ClearForm => {
-                self.proxy_selected_idx = None;
-                self.clear_proxy_form(window, cx);
-            }
-            PendingProxyAction::EditIndex(idx) => {
+        let load = match self.proxy_target_after_move(step, cx) {
+            Some(idx) => {
                 let proxies = self.app_state.read(cx).proxies().to_vec();
-                self.proxy_selected_idx = Some(idx);
-
-                if let Some(proxy) = proxies.get(idx) {
-                    self.edit_proxy(proxy, window, cx);
+                match proxies.get(idx).map(|proxy| proxy.id) {
+                    Some(id) => FormLoad::entry(id, FormLoadFocus::Keep),
+                    None => FormLoad::new_form(FormLoadFocus::List),
                 }
             }
-        }
+            None => FormLoad::new_form(FormLoadFocus::List),
+        };
 
-        cx.notify();
+        self.request_form_load(load, window, cx);
     }
 
-    fn proxy_move_next_profile(&mut self, cx: &App) {
-        let count = self.proxy_count(cx);
-        if count == 0 {
-            self.proxy_selected_idx = None;
-            return;
-        }
-
-        match self.proxy_selected_idx {
-            None => self.proxy_selected_idx = Some(0),
-            Some(idx) if idx + 1 < count => self.proxy_selected_idx = Some(idx + 1),
-            _ => {}
-        }
-    }
-
-    fn proxy_move_prev_profile(&mut self, cx: &App) {
-        let count = self.proxy_count(cx);
-        if count == 0 {
-            self.proxy_selected_idx = None;
-            return;
-        }
-
-        match self.proxy_selected_idx {
-            Some(idx) if idx > 0 => self.proxy_selected_idx = Some(idx - 1),
-            Some(0) => self.proxy_selected_idx = None,
-            _ => {}
-        }
-    }
-
-    fn proxy_load_selected_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn proxy_request_last(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let proxies = self.app_state.read(cx).proxies().to_vec();
+        if let Some(proxy) = proxies.last() {
+            self.request_form_load(FormLoad::entry(proxy.id, FormLoadFocus::Keep), window, cx);
+        }
+    }
 
-        if let Some(idx) = self.proxy_selected_idx
-            && idx >= proxies.len()
-        {
-            self.proxy_selected_idx = if proxies.is_empty() {
-                None
-            } else {
-                Some(proxies.len() - 1)
-            };
+    /// The list index `step` moves the cursor to, or `None` for the empty
+    /// selection the cursor rests on before the first profile and after it
+    /// leaves the last one.
+    fn proxy_target_after_move(&self, step: isize, cx: &App) -> Option<usize> {
+        let count = self.proxy_count(cx);
+        if count == 0 {
+            return None;
         }
 
-        if let Some(idx) = self.proxy_selected_idx
-            && let Some(proxy) = proxies.get(idx)
-        {
-            self.edit_proxy(proxy, window, cx);
-            return;
+        match (self.proxy_selected_idx, step) {
+            (None, 1) => Some(0),
+            (None, _) => None,
+            (Some(idx), 1) => Some((idx + 1).min(count - 1)),
+            (Some(0), _) => None,
+            (Some(idx), _) => Some(idx - 1),
         }
-
-        self.clear_proxy_form(window, cx);
-        self.proxy_focus = ProxyFocus::ProfileList;
     }
 
     fn proxy_enter_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let proxies = self.app_state.read(cx).proxies().to_vec();
+        let entry = self
+            .proxy_selected_idx
+            .and_then(|idx| proxies.get(idx))
+            .map(|proxy| proxy.id);
+
+        if let Some(entry) = entry {
+            self.request_form_load(FormLoad::entry(entry, FormLoadFocus::Form), window, cx);
+            return;
+        }
+
         self.proxy_focus = ProxyFocus::Form;
         self.proxy_form_field = ProxyFormField::Name;
         self.proxy_editing_field = false;
-
-        if self.proxy_selected_idx.is_some() {
-            self.proxy_load_selected_profile(window, cx);
-        } else {
-            self.clear_proxy_form(window, cx);
-        }
+        cx.notify();
     }
 
     pub(super) fn proxy_focus_current_field(
@@ -876,14 +786,6 @@ mod tests {
         assert_eq!(nav.field(), ProxyFormField::KindSocks5);
         nav.move_right();
         assert_eq!(nav.field(), ProxyFormField::KindSocks5);
-    }
-
-    #[test]
-    fn tab_next_crosses_row_boundary() {
-        let mut nav = nav_no_auth_new();
-        nav.set_field(ProxyFormField::Port);
-        nav.tab_next();
-        assert_eq!(nav.field(), ProxyFormField::AuthNone);
     }
 
     #[test]

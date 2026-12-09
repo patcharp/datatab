@@ -384,15 +384,21 @@ Most relational drivers let you supply connection details either as individual
 fields or as a single connection string. A **Use URI** toggle on the Main tab
 switches between them.
 
-- URI mode is available for **PostgreSQL, MySQL/MariaDB, SQL Server, MongoDB, and
-  Redis**. SQLite and InfluxDB use their own field-based forms instead.
+- URI mode is available for **PostgreSQL, MySQL/MariaDB, SQL Server, MongoDB,
+  Redis, and Redshift**. SQLite and InfluxDB use their own field-based forms instead.
 - With URI mode **on**, the single URI field is authoritative and the individual
   fields are ignored; with it **off**, the fields are used.
 - A password embedded in a URI is extracted and stored separately (in the
   keyring when you save it), not kept in the URI text.
-- When you connect through an SSH/proxy tunnel, DataTab always uses the
-  field-based config (rewritten to `127.0.0.1:<local port>`), even if you typed a
-  URI.
+- When you connect through a saved SSH or proxy profile, DataTab uses the
+  field-based config (rewritten to `127.0.0.1:<local port>`), even if you typed a URI.
+- MongoDB, MySQL/MariaDB, PostgreSQL, Redis, Redshift, and SQL Server keep the URI
+  when you enter an SSH tunnel on the connection. The URI must identify one
+  TCP destination, which DataTab reaches through the tunnel. DataTab refuses
+  MongoDB `mongodb+srv://` URIs and SQL Server named instances with SSH. For Redis,
+  SSH tunneling supports standalone servers only: Cluster and Sentinel profiles
+  are refused when SSH is enabled, including a Cluster or Sentinel detected by
+  the topology probe.
 
 ---
 

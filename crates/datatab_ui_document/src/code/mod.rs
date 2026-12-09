@@ -989,6 +989,7 @@ impl CodeDocument {
             // The menu sizes itself to its longest item; allow database identifiers
             // more room than the component's 320 px default, while keeping a cap.
             state.lsp_mut().completion_menu.max_width = px(640.);
+            crate::completion_support::install_fuzzy_completion_highlight(&mut state);
             state
         });
 
@@ -3173,7 +3174,7 @@ mod tests {
                     .input_state
                     .update(cx, |state, cx| state.focus(window, cx));
             });
-            let _ = window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
             window.dispatch_action(Box::new(gpui_component::input::Undo), cx);
         });
         window.run_until_parked();

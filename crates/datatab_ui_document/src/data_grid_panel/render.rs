@@ -1501,6 +1501,9 @@ impl DataGridPanel {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let has_changes = controls.dirty_count > 0;
+        // A value still in the open editor is work Save collects, so it turns
+        // the button on the way a staged change does (#790).
+        let can_save = has_changes || self.has_unsaved_input(cx);
         let status_color = if has_changes {
             theme.warning
         } else {
@@ -1590,7 +1593,7 @@ impl DataGridPanel {
                 })
                 .icon(AppIcon::Save)
                 .kbd(SAVE_ROW_SHORTCUT_HINT)
-                .disabled(!has_changes)
+                .disabled(!can_save)
                 .tab_stop(false)
                 .on_click(cx.listener(|this, _, window, cx| {
                     if let Some(table_state) = &this.grid_table.table_state {
@@ -1625,6 +1628,10 @@ impl DataGridPanel {
     /// the selection when it now points past the last row, and hand focus
     /// back to the grid.
     fn step_edit_history(&mut self, undo: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.document_save_running(cx) {
+            return;
+        }
+
         if let Some(table_state) = &self.grid_table.table_state {
             table_state.update(cx, |state, cx| {
                 if state.is_editing() {

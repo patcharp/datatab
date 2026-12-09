@@ -1,0 +1,40 @@
+diff --git a/src/input/overlay.rs b/src/input/overlay.rs
+index 4388647..a5f8582 100644
+--- a/src/input/overlay.rs
++++ b/src/input/overlay.rs
+@@ -138,6 +138,12 @@ impl OverlayMode for crate::input::EditorMode {
+     fn install_action_handler(state: &Entity<InputBaseState<Self>>, cx: &mut App) {
+         let id = state.entity_id();
+         state.update(cx, move |state, _| {
++            state.set_completion_selection_reader(move |cx| {
++                cx.try_global::<InputOverlayRegistry<Self>>()
++                    .and_then(|registry| registry.hosts.get(&id))
++                    .and_then(|(_, host)| host.lsp.as_ref())
++                    .and_then(|lsp| lsp.completion.read(cx).selected_item(cx))
++            });
+             state.set_overlay_action_handler(move |kind, action, window, cx| {
+                 let menus = cx
+                     .try_global::<InputOverlayRegistry<Self>>()
+diff --git a/src/input/popovers/completion_menu.rs b/src/input/popovers/completion_menu.rs
+index 35a52bf..2681e6a 100644
+--- a/src/input/popovers/completion_menu.rs
++++ b/src/input/popovers/completion_menu.rs
+@@ -265,6 +265,18 @@ impl CompletionMenu {
+         self.dismiss(cx);
+     }
+ 
++    /// The highlighted item of an open menu.
++    pub(crate) fn selected_item(&self, cx: &App) -> Option<CompletionItem> {
++        if !self.open {
++            return None;
++        }
++        self.list
++            .read(cx)
++            .delegate()
++            .selected_item()
++            .map(|item| CompletionItem::clone(item))
++    }
++
+     pub(crate) fn handle_action(
+         &mut self,
+         action: Box<dyn Action>,

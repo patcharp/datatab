@@ -158,14 +158,6 @@ impl ConnectionManagerWindow {
             return Vec::new();
         };
 
-        // Extract the help text from the driver's password field definition, if any.
-        let password_help = main_tab
-            .sections
-            .iter()
-            .flat_map(|s| s.fields.iter())
-            .find(|f| f.id == "password")
-            .and_then(|f| f.help.clone());
-
         // The secret input is drawn when the driver needs a password to
         // connect, and also when its form declares a password field the user
         // may fill in: a driver whose password is optional (a cluster that
@@ -178,7 +170,6 @@ impl ConnectionManagerWindow {
                 keyring_available,
                 save_password,
                 ring_color,
-                password_help,
                 &secret_label,
                 cx,
             )

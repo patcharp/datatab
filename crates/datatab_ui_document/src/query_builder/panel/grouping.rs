@@ -23,10 +23,12 @@ impl QueryBuilderPanel {
         }
 
         if self.group_by_col_inputs.len() > gb_target {
+            self.clear_input_focus();
             self.group_by_col_inputs.clear();
         }
 
         if self.agg_fn_dropdowns.len() > agg_target {
+            self.clear_input_focus();
             self.agg_fn_dropdowns.clear();
             self.agg_col_inputs.clear();
             self.agg_alias_inputs.clear();
@@ -70,6 +72,7 @@ impl QueryBuilderPanel {
                 &col_input,
                 window,
                 move |this, entity, event: &InputEvent, _window, cx| {
+                    this.track_input_event(entity, event, cx);
                     if matches!(event, InputEvent::Change) {
                         let text = entity.read(cx).value().to_string();
                         let (alias, col) = match text.split_once('.') {
@@ -147,6 +150,7 @@ impl QueryBuilderPanel {
                 &col_input,
                 window,
                 move |this, entity, event: &InputEvent, _window, cx| {
+                    this.track_input_event(entity, event, cx);
                     if matches!(event, InputEvent::Change) {
                         let text = entity.read(cx).value().to_string();
                         let (alias, col) = match text.split_once('.') {
@@ -178,6 +182,7 @@ impl QueryBuilderPanel {
                 &alias_input,
                 window,
                 move |this, entity, event: &InputEvent, _window, cx| {
+                    this.track_input_event(entity, event, cx);
                     if matches!(event, InputEvent::Change) {
                         let text = entity.read(cx).value().to_string();
                         this.set_aggregate_alias(i, text, cx);

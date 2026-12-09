@@ -209,7 +209,22 @@ impl Workspace {
     /// in the first opens the second when it is needed, so the two never show
     /// at once. The answer that quits emits [`QuitConfirmed`].
     pub fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.request_quit_with_settings_retry(window, cx, true)
+    }
+
+    /// The quit path with the Settings retry budget: the first ask may retry a
+    /// busy Settings window once, and that retry cannot retry again.
+    pub(super) fn request_quit_with_settings_retry(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        allow_settings_retry: bool,
+    ) -> bool {
         if self.prompt_active_query(ActiveQueryScope::Quit, window, cx) {
+            return false;
+        }
+
+        if self.prompt_settings_before_quit(window, allow_settings_retry, cx) {
             return false;
         }
 
@@ -345,9 +360,13 @@ impl Workspace {
                     self.disconnect_profile_now(profile_id, cx);
                 }
                 // The shutdown sequence cancels every task itself. The
-                // unsaved-changes prompt comes next when a document needs it,
-                // and keeps the keyboard.
+                // Settings and unsaved-changes prompts come next when one is
+                // needed, and keep the keyboard.
                 ActiveQueryScope::Quit => {
+                    if self.prompt_settings_before_quit(window, true, cx) {
+                        return;
+                    }
+
                     if self.prompt_unsaved_before_quit(Vec::new(), window, cx) {
                         return;
                     }
@@ -428,8 +447,11 @@ mod active_query_prompt_tests {
     // Explicit imports, not `use super::*`: the parent glob together with
     // `#[gpui::test]` sends the macro expansion into unbounded recursion.
     use crate::keymap::{Command, CommandDispatcher, ContextId};
+    use crate::ui::document::{DelimitedDocument, Tab};
     use crate::ui::overlays::modals::ActiveQueryRequest;
     use crate::ui::views::workspace::{QuitConfirmed, Workspace};
+    use datatab_components::accessibility::{FrameCapture, accessible_name};
+    use datatab_components::components::data_table::model::CellValue;
     use datatab_core::{
         Connection, ConnectionProfile, DatabaseCategory, DbConfig, DbError, DbKind, DriverMetadata,
         DriverMetadataBuilder, QueryHandle, QueryLanguage, QueryRequest, QueryResult,
@@ -437,7 +459,14 @@ mod active_query_prompt_tests {
         TaskTarget, WritePrivilege,
     };
     use datatab_ui_base::AppStateEntity;
-    use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+    use datatab_ui_base::keymap::RunCommand;
+    use datatab_ui_windows::settings::{
+        QuitDiscardHandler, QuitGuard, SettingsCoordinator, guard_quit,
+    };
+    use gpui::{
+        AnyWindowHandle, AppContext as _, Entity, KeyUpEvent, Keystroke, TestAppContext,
+        VisualTestContext, WeakEntity,
+    };
     use std::cell::{Cell, RefCell};
     use std::path::PathBuf;
     use std::rc::Rc;
@@ -1235,6 +1264,440 @@ mod active_query_prompt_tests {
         assert!(!harness.prompt_visible());
         assert!(harness.is_connected(profile_id));
         assert_eq!(harness.task_status(query), Some(TaskStatus::Running));
+    }
+
+    /// Whether the frame draws a control that announces `name`.
+    fn frame_has_name(frame: &gpui::AccessibilityFrame, name: &str) -> bool {
+        frame
+            .nodes()
+            .any(|(_, node)| accessible_name(frame, node.id()).as_deref() == Some(name))
+    }
+
+    /// The test harness sends key-down only; button activation needs the release.
+    fn press_enter(window: &mut VisualTestContext) {
+        window.simulate_keystrokes("enter");
+        window.simulate_event(KeyUpEvent {
+            keystroke: Keystroke::parse("enter").expect("Enter"),
+        });
+    }
+
+    /// Installs the application's Quit action the way `main.rs` does, so a
+    /// test can dispatch it from the Settings window.
+    fn install_quit_action(
+        cx: &mut gpui::App,
+        main_window: AnyWindowHandle,
+        workspace: WeakEntity<Workspace>,
+    ) {
+        cx.on_action(move |action: &RunCommand, cx| {
+            if action.command.as_ref() != Command::Quit.action_id().as_ref() {
+                cx.propagate();
+                return;
+            }
+
+            let workspace = workspace.clone();
+            let _ = main_window.update(cx, |_root, window, cx| {
+                window.activate_window();
+                workspace.update(cx, |workspace, cx| {
+                    if workspace.request_quit(window, cx) {
+                        cx.emit(QuitConfirmed);
+                    }
+                })
+            });
+        });
+    }
+
+    /// Opens Settings on General and changes the theme into a draft.
+    fn open_settings_with_an_unsaved_change(harness: &mut Harness<'_>) -> VisualTestContext {
+        let app_state = harness.app_state.clone();
+        harness.window.update(|_, cx| {
+            datatab_ui_windows::settings::open_or_focus_settings(
+                app_state.clone(),
+                Some(datatab_ui_windows::settings::SettingsSectionId::General),
+                cx,
+                |_, _| {},
+            );
+        });
+        harness.window.run_until_parked();
+
+        let handle = harness
+            .window
+            .update(|_, cx| app_state.read(cx).settings_window.expect("Settings opened"));
+        let mut settings_window = VisualTestContext::from_window(handle.into(), harness.window);
+        settings_window.simulate_keystrokes("ctrl-l right");
+        settings_window.run_until_parked();
+        settings_window
+    }
+
+    /// Opens and closes Settings while keeping its coordinator alive, the way
+    /// a window that gpui cannot read still could.
+    fn closed_settings_with_live_coordinator(
+        harness: &mut Harness<'_>,
+    ) -> Entity<SettingsCoordinator> {
+        let app_state = harness.app_state.clone();
+        let captured: Rc<RefCell<Option<Entity<SettingsCoordinator>>>> = Rc::default();
+        let slot = captured.clone();
+        harness.window.update(|_, cx| {
+            datatab_ui_windows::settings::open_or_focus_settings(
+                app_state.clone(),
+                Some(datatab_ui_windows::settings::SettingsSectionId::General),
+                cx,
+                move |settings, _| {
+                    slot.replace(Some(settings.clone()));
+                },
+            );
+        });
+        harness.window.run_until_parked();
+
+        let handle = harness
+            .window
+            .update(|_, cx| app_state.read(cx).settings_window.expect("Settings opened"));
+        let mut settings_window = VisualTestContext::from_window(handle.into(), harness.window);
+        settings_window.simulate_keystrokes("ctrl-w");
+        settings_window.run_until_parked();
+        assert_eq!(
+            settings_window.windows().len(),
+            1,
+            "only the main window is left"
+        );
+
+        captured
+            .borrow()
+            .clone()
+            .expect("the closed window's coordinator is still held")
+    }
+
+    /// A CSV file in a private directory that is removed when the test ends.
+    struct TempCsv {
+        directory: PathBuf,
+        path: PathBuf,
+    }
+
+    impl TempCsv {
+        fn new() -> Self {
+            let directory = std::env::temp_dir()
+                .join(format!("datatab-settings-quit-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&directory).expect("the test directory must be creatable");
+            let path = directory.join("cities.csv");
+            std::fs::write(&path, b"name,city\nAna,Lima\n").expect("the test file is writable");
+            Self { directory, path }
+        }
+    }
+
+    impl Drop for TempCsv {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.directory).ok();
+        }
+    }
+
+    /// Opens a CSV that holds a staged edit, then changes it on disk so the
+    /// shutdown flush cannot save it: the quit must ask about it.
+    fn open_dirty_delimited_document(
+        harness: &mut Harness<'_>,
+        file: &TempCsv,
+    ) -> Entity<DelimitedDocument> {
+        let path = file.path.clone();
+        let workspace = harness.workspace.clone();
+        let document = harness.window.update(|_, cx| {
+            let document = cx.new(|cx| DelimitedDocument::open_local(path, cx));
+            let pane = DelimitedDocument::into_pane(document.clone(), cx);
+            workspace
+                .read(cx)
+                .tab_manager
+                .clone()
+                .update(cx, |manager, cx| {
+                    manager.open(Tab::Pane(Box::new(pane)), cx);
+                });
+            document
+        });
+        harness.window.run_until_parked();
+
+        harness.window.update(|_, cx| {
+            let table_state = document
+                .read(cx)
+                .table_state()
+                .expect("the file is loaded")
+                .clone();
+            table_state.update(cx, |state, cx| {
+                state.stage_cell_value(0, 1, CellValue::text("Cusco"));
+                cx.notify();
+            });
+        });
+        harness.window.run_until_parked();
+        assert!(harness.window.update(|_, cx| document.read(cx).is_dirty()));
+
+        std::fs::write(&file.path, b"name,city\nAna,Lima\nBo,Quito\n")
+            .expect("the file is writable");
+        document
+    }
+
+    /// A Settings window that cannot be read, while its coordinator is alive,
+    /// must stop being retried: the second ask in the same state lets the quit
+    /// go on instead of deferring it forever.
+    #[gpui::test]
+    fn an_unreadable_settings_window_does_not_retry_a_quit_forever(cx: &mut TestAppContext) {
+        let mut harness = new_harness(cx);
+        let _settings = closed_settings_with_live_coordinator(&mut harness);
+        let app_state = harness.app_state.clone();
+        let handler: QuitDiscardHandler = Rc::new(|_| {});
+
+        let first = harness
+            .window
+            .update(|_, cx| guard_quit(&app_state, handler.clone(), true, cx));
+        let second = harness
+            .window
+            .update(|_, cx| guard_quit(&app_state, handler, false, cx));
+
+        assert_eq!(first, QuitGuard::Retry);
+        assert_eq!(second, QuitGuard::Clear, "the retry is bounded");
+    }
+
+    /// A quit with the same unreadable Settings window ends by going on
+    /// instead of deferring itself forever.
+    #[gpui::test]
+    fn a_quit_with_an_unreadable_settings_window_still_goes_on(cx: &mut TestAppContext) {
+        let mut harness = new_harness(cx);
+        let _settings = closed_settings_with_live_coordinator(&mut harness);
+        let quit_confirmed = harness.count_quit_confirmed();
+
+        assert!(
+            !harness.request_quit(),
+            "the first ask defers for the one retry"
+        );
+        assert_eq!(
+            quit_confirmed.get(),
+            1,
+            "the bounded retry lets the quit go on"
+        );
+    }
+
+    fn unsaved_prompt_visible(harness: &mut Harness<'_>) -> bool {
+        let workspace = harness.workspace.clone();
+        harness.window.update(|_, cx| {
+            workspace
+                .read(cx)
+                .modal_unsaved_changes
+                .read(cx)
+                .is_visible()
+        })
+    }
+
+    /// With both a Settings change and a document edit unsaved, Settings is
+    /// asked first; Discard there hands over to the document question, which
+    /// still holds the quit. Cancel keeps the app, and a later quit asks the
+    /// document again.
+    #[gpui::test]
+    fn settings_asks_before_a_document_that_is_also_unsaved(cx: &mut TestAppContext) {
+        let mut harness = new_harness(cx);
+        let mut settings_window = open_settings_with_an_unsaved_change(&mut harness);
+        let file = TempCsv::new();
+        let document = open_dirty_delimited_document(&mut harness, &file);
+        let workspace = harness.workspace.clone();
+        let quit_confirmed = harness.count_quit_confirmed();
+
+        assert!(
+            !harness.request_quit(),
+            "the Settings question holds the quit"
+        );
+        let capture = FrameCapture::observe(&mut settings_window);
+        assert!(
+            frame_has_name(&capture.frame(&mut settings_window), "Discard"),
+            "Settings is asked before the document"
+        );
+        assert!(!unsaved_prompt_visible(&mut harness));
+        assert_eq!(quit_confirmed.get(), 0);
+
+        settings_window.simulate_keystrokes("tab");
+        press_enter(&mut settings_window);
+        settings_window.run_until_parked();
+        harness.window.run_until_parked();
+
+        assert!(
+            unsaved_prompt_visible(&mut harness),
+            "the document question comes after the Settings answer"
+        );
+        assert_eq!(quit_confirmed.get(), 0, "the document question holds it");
+
+        harness.window.update(|_, cx| {
+            let modal = workspace.read(cx).modal_unsaved_changes.clone();
+            modal.update(cx, |modal, cx| modal.cancel(cx));
+        });
+        harness.window.run_until_parked();
+
+        assert!(!unsaved_prompt_visible(&mut harness));
+        assert_eq!(quit_confirmed.get(), 0, "Cancel keeps the app running");
+        assert!(harness.window.update(|_, cx| document.read(cx).is_dirty()));
+
+        assert!(
+            !harness.request_quit(),
+            "a later quit asks about the document again"
+        );
+        assert!(
+            unsaved_prompt_visible(&mut harness),
+            "the document question returns"
+        );
+    }
+
+    /// A running query is asked first; its "Quit anyway" then hands over to
+    /// the Settings question, which still holds the quit.
+    #[gpui::test]
+    fn settings_asks_after_quitting_anyway_on_a_running_query(cx: &mut TestAppContext) {
+        let mut harness = new_harness(cx);
+        let (profile_id, _) = harness.connect("prod");
+        harness.start_query(profile_id);
+        let mut settings_window = open_settings_with_an_unsaved_change(&mut harness);
+        let quit_confirmed = harness.count_quit_confirmed();
+
+        assert!(!harness.request_quit(), "the running query holds the quit");
+        assert!(harness.prompt_visible(), "the query question comes first");
+
+        harness.force();
+
+        assert!(!harness.prompt_visible());
+        let capture = FrameCapture::observe(&mut settings_window);
+        assert!(
+            frame_has_name(&capture.frame(&mut settings_window), "Discard"),
+            "the Settings question comes after the query answer"
+        );
+        assert_eq!(quit_confirmed.get(), 0, "the app has not quit");
+    }
+
+    /// The Quit action dispatched from the Settings window must ask, even
+    /// though that window is out of the app's window list while it dispatches.
+    #[gpui::test]
+    fn quit_action_from_settings_asks_before_discarding_its_unsaved_change(
+        cx: &mut TestAppContext,
+    ) {
+        let mut harness = new_harness(cx);
+        let main_window = harness.window.update(|window, _| window.window_handle());
+        let workspace = harness.workspace.downgrade();
+        harness
+            .window
+            .update(|_, cx| install_quit_action(cx, main_window, workspace));
+
+        let mut settings_window = open_settings_with_an_unsaved_change(&mut harness);
+        let quit_confirmed = harness.count_quit_confirmed();
+        let windows_before = settings_window.windows().len();
+
+        settings_window.dispatch_action(RunCommand::new(Command::Quit.action_id()));
+
+        let capture = FrameCapture::observe(&mut settings_window);
+        let frame = capture.frame(&mut settings_window);
+        assert!(
+            frame_has_name(&frame, "Discard"),
+            "a quit dispatched from Settings asks first"
+        );
+        assert_eq!(quit_confirmed.get(), 0, "the unsaved change holds the quit");
+        assert_eq!(settings_window.windows().len(), windows_before);
+
+        settings_window.simulate_keystrokes("tab");
+        press_enter(&mut settings_window);
+        settings_window.run_until_parked();
+        harness.window.run_until_parked();
+        assert_eq!(quit_confirmed.get(), 1, "Discard goes on quitting");
+        assert_eq!(settings_window.windows().len(), windows_before - 1);
+    }
+
+    /// A discard dialog already open from a normal Close answers a quit too:
+    /// Discard goes on quitting, Cancel cancels both.
+    #[gpui::test]
+    fn a_settings_close_dialog_answers_a_quit_too(cx: &mut TestAppContext) {
+        let mut harness = new_harness(cx);
+        let mut settings_window = open_settings_with_an_unsaved_change(&mut harness);
+        let capture = FrameCapture::observe(&mut settings_window);
+        let quit_confirmed = harness.count_quit_confirmed();
+        let windows_before = settings_window.windows().len();
+
+        // A normal Close opens the discard dialog.
+        settings_window.simulate_keystrokes("ctrl-w");
+        settings_window.run_until_parked();
+        assert!(frame_has_name(
+            &capture.frame(&mut settings_window),
+            "Discard"
+        ));
+
+        // The quit is held by that same dialog; Cancel cancels both.
+        assert!(!harness.request_quit(), "the open dialog holds the quit");
+        settings_window.simulate_keystrokes("escape");
+        settings_window.run_until_parked();
+        assert_eq!(quit_confirmed.get(), 0);
+        assert_eq!(settings_window.windows().len(), windows_before);
+
+        // Ask again, then Discard: Settings closes and the quit goes on.
+        settings_window.simulate_keystrokes("ctrl-w");
+        settings_window.run_until_parked();
+        assert!(!harness.request_quit(), "the open dialog holds the quit");
+        assert!(frame_has_name(
+            &capture.frame(&mut settings_window),
+            "Discard"
+        ));
+        settings_window.simulate_keystrokes("tab");
+        press_enter(&mut settings_window);
+        settings_window.run_until_parked();
+        harness.window.run_until_parked();
+        assert_eq!(quit_confirmed.get(), 1, "Discard goes on quitting");
+        assert_eq!(settings_window.windows().len(), windows_before - 1);
+    }
+
+    /// A quit while Settings holds an unsaved change asks with the Settings
+    /// discard dialog: Cancel keeps the app running, Discard goes on quitting.
+    #[gpui::test]
+    fn quitting_with_an_unsaved_settings_change_asks_before_discarding_it(cx: &mut TestAppContext) {
+        let mut harness = new_harness(cx);
+        let app_state = harness.app_state.clone();
+
+        harness.window.update(|_, cx| {
+            datatab_ui_windows::settings::open_or_focus_settings(
+                app_state.clone(),
+                Some(datatab_ui_windows::settings::SettingsSectionId::General),
+                cx,
+                |_, _| {},
+            );
+        });
+        harness.window.run_until_parked();
+
+        let handle = harness
+            .window
+            .update(|_, cx| app_state.read(cx).settings_window.expect("Settings opened"));
+        let mut settings_window = VisualTestContext::from_window(handle.into(), harness.window);
+
+        // Theme is the first General row; Right changes it into a draft.
+        settings_window.simulate_keystrokes("ctrl-l right");
+        settings_window.run_until_parked();
+
+        let quit_confirmed = harness.count_quit_confirmed();
+        let windows_before = settings_window.windows().len();
+
+        assert!(
+            !harness.request_quit(),
+            "the unsaved Settings change holds the quit"
+        );
+        let capture = FrameCapture::observe(&mut settings_window);
+        let frame = capture.frame(&mut settings_window);
+        assert!(
+            frame_has_name(&frame, "Discard"),
+            "the Settings discard dialog asks first"
+        );
+        assert_eq!(quit_confirmed.get(), 0);
+
+        // Cancel keeps the app running with Settings and its change.
+        settings_window.simulate_keystrokes("escape");
+        settings_window.run_until_parked();
+        let frame = capture.frame(&mut settings_window);
+        assert!(!frame_has_name(&frame, "Discard"));
+        assert_eq!(quit_confirmed.get(), 0);
+        assert_eq!(settings_window.windows().len(), windows_before);
+
+        // Discard closes Settings and goes on quitting.
+        assert!(!harness.request_quit());
+        settings_window.run_until_parked();
+        let frame = capture.frame(&mut settings_window);
+        assert!(frame_has_name(&frame, "Discard"));
+        settings_window.simulate_keystrokes("tab");
+        press_enter(&mut settings_window);
+        settings_window.run_until_parked();
+        harness.window.run_until_parked();
+        assert_eq!(quit_confirmed.get(), 1, "Discard goes on quitting");
+        assert_eq!(settings_window.windows().len(), windows_before - 1);
     }
 
     #[gpui::test]

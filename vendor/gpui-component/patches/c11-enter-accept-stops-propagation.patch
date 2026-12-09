@@ -1,0 +1,12 @@
+diff --git a/src/input/popovers/completion_menu.rs b/src/input/popovers/completion_menu.rs
+index ac03672..e62b63a 100644
+--- a/src/input/popovers/completion_menu.rs
++++ b/src/input/popovers/completion_menu.rs
+@@ -337,6 +337,7 @@ impl CompletionMenu {
+             return;
+         };
+         self.select_item(&item, window, cx);
++        cx.stop_propagation();
+     }
+ 
+     fn on_action_escape(&mut self, _: &mut Window, cx: &mut Context<Self>) {

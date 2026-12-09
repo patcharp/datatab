@@ -11,6 +11,23 @@ use crate::error::StorageError;
 /// There is a brief TOCTOU window between `Connection::open` and the chmod; this
 /// matches the accepted pattern in `datatab_ipc::auth`.
 pub fn open_database(path: &Path) -> Result<Connection, StorageError> {
+    open_database_with_synchronous(path, "NORMAL", false)
+}
+
+/// Opens the database like [`open_database`], but with `synchronous = FULL`.
+///
+/// The decision writer uses this: its commit must have the same durability the
+/// audit writer had before decisions shared its connection. Its busy timeout
+/// is installed before WAL, as the old audit opener did.
+pub fn open_database_full(path: &Path) -> Result<Connection, StorageError> {
+    open_database_with_synchronous(path, "FULL", true)
+}
+
+fn open_database_with_synchronous(
+    path: &Path,
+    synchronous: &str,
+    busy_timeout_before_wal: bool,
+) -> Result<Connection, StorageError> {
     let conn = Connection::open(path).map_err(|source| StorageError::Sqlite {
         path: path.to_path_buf(),
         source,
@@ -18,7 +35,7 @@ pub fn open_database(path: &Path) -> Result<Connection, StorageError> {
 
     crate::paths::secure_file_permissions(path)?;
 
-    apply_default_pragmas(&conn, path)?;
+    apply_default_pragmas(&conn, path, synchronous, busy_timeout_before_wal)?;
 
     crate::paths::secure_db_sidecars(path)?;
 
@@ -28,17 +45,29 @@ pub fn open_database(path: &Path) -> Result<Connection, StorageError> {
 /// Applies the recommended PRAGMA set for internal databases.
 ///
 /// - WAL journal mode for concurrent readers.
-/// - NORMAL synchronous for a good durability/performance balance.
+/// - `synchronous` is NORMAL for ordinary connections and FULL for the
+///   decision writer.
 /// - Foreign keys ON so schema constraints are enforced.
 /// - busy_timeout of 5000ms so concurrent writers retry rather than returning SQLITE_BUSY.
-fn apply_default_pragmas(conn: &Connection, path: &Path) -> Result<(), StorageError> {
+///   The decision writer installs it first, before WAL, matching the audit
+///   opener whose connection it took over.
+fn apply_default_pragmas(
+    conn: &Connection,
+    path: &Path,
+    synchronous: &str,
+    busy_timeout_before_wal: bool,
+) -> Result<(), StorageError> {
+    if busy_timeout_before_wal {
+        apply_busy_timeout(conn, path)?;
+    }
+
     conn.pragma_update(None, "journal_mode", "WAL")
         .map_err(|source| StorageError::Sqlite {
             path: path.to_path_buf(),
             source,
         })?;
 
-    conn.pragma_update(None, "synchronous", "NORMAL")
+    conn.pragma_update(None, "synchronous", synchronous)
         .map_err(|source| StorageError::Sqlite {
             path: path.to_path_buf(),
             source,
@@ -50,13 +79,19 @@ fn apply_default_pragmas(conn: &Connection, path: &Path) -> Result<(), StorageEr
             source,
         })?;
 
+    if !busy_timeout_before_wal {
+        apply_busy_timeout(conn, path)?;
+    }
+
+    Ok(())
+}
+
+fn apply_busy_timeout(conn: &Connection, path: &Path) -> Result<(), StorageError> {
     conn.pragma_update(None, "busy_timeout", 5000)
         .map_err(|source| StorageError::Sqlite {
             path: path.to_path_buf(),
             source,
-        })?;
-
-    Ok(())
+        })
 }
 
 /// Toggles foreign-key enforcement on `conn`.
@@ -195,6 +230,22 @@ mod tests {
             .pragma_query_value(None, "foreign_keys", |row| row.get(0))
             .unwrap();
         assert_eq!(fk, 1);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn open_database_full_keeps_synchronous_full() {
+        let path = temp_db("full-sync");
+        let _ = std::fs::remove_file(&path);
+
+        let conn = open_database_full(&path).expect("should open");
+        let sync: i64 = conn
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
+            .unwrap();
+        assert_eq!(sync, 2); // FULL = 2
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));

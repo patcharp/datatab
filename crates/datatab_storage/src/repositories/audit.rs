@@ -4,6 +4,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use datatab_core::observability::EventRecord;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
@@ -116,6 +117,115 @@ pub struct AppendAuditEventExtended<'a> {
     pub error_message: Option<&'a str>,
     pub session_id: Option<&'a str>,
     pub correlation_id: Option<&'a str>,
+}
+
+/// An audit event that owns its strings, so a decision transaction can hold
+/// it while it runs the `INSERT` and then commit.
+#[derive(Debug, Clone)]
+pub struct OwnedAuditEventExtended {
+    pub actor_id: String,
+    pub tool_id: String,
+    pub decision: String,
+    pub reason: Option<String>,
+    pub profile_id: Option<String>,
+    pub classification: Option<String>,
+    pub duration_ms: Option<i64>,
+    pub created_at_epoch_ms: i64,
+    pub level: Option<String>,
+    pub category: Option<String>,
+    pub action: Option<String>,
+    pub outcome: Option<String>,
+    pub actor_type: Option<String>,
+    pub source_id: Option<String>,
+    pub summary: Option<String>,
+    pub connection_id: Option<String>,
+    pub database_name: Option<String>,
+    pub driver_id: Option<String>,
+    pub object_type: Option<String>,
+    pub object_id: Option<String>,
+    pub details_json: Option<String>,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    pub session_id: Option<String>,
+    pub correlation_id: Option<String>,
+}
+
+impl OwnedAuditEventExtended {
+    /// Projects an `EventRecord` exactly as the audit writer does: legacy
+    /// `tool_id`/`decision` values for MCP decisions, and the rejection
+    /// `error_message` as the legacy `reason`.
+    pub fn from_event(event: &EventRecord) -> Self {
+        let tool_id = AuditEventDto::project_legacy_tool_id(Some(event.action.as_str()), None);
+        let decision = AuditEventDto::project_legacy_decision(
+            Some(event.action.as_str()),
+            Some(event.outcome.as_str()),
+            None,
+        );
+
+        Self {
+            actor_id: event
+                .actor_id
+                .clone()
+                .unwrap_or_else(|| "system".to_string()),
+            tool_id,
+            decision,
+            reason: event
+                .error_message
+                .clone()
+                .filter(|_| event.action == "mcp_reject_execution"),
+            profile_id: None,
+            classification: None,
+            duration_ms: event.duration_ms,
+            created_at_epoch_ms: event.ts_ms,
+            level: Some(event.level.as_str().to_string()),
+            category: Some(event.category.as_str().to_string()),
+            action: Some(event.action.clone()),
+            outcome: Some(event.outcome.as_str().to_string()),
+            actor_type: Some(event.actor_type.as_str().to_string()),
+            source_id: Some(event.source_id.as_str().to_string()),
+            summary: Some(event.summary.clone()),
+            connection_id: event.connection_id.clone(),
+            database_name: event.database_name.clone(),
+            driver_id: event.driver_id.clone(),
+            object_type: event.object_type.clone(),
+            object_id: event.object_id.clone(),
+            details_json: event.details_json.clone(),
+            error_code: event.error_code.clone(),
+            error_message: event.error_message.clone(),
+            session_id: event.session_id.clone(),
+            correlation_id: event.correlation_id.clone(),
+        }
+    }
+
+    pub fn as_append(&self) -> AppendAuditEventExtended<'_> {
+        AppendAuditEventExtended {
+            actor_id: &self.actor_id,
+            tool_id: &self.tool_id,
+            decision: &self.decision,
+            reason: self.reason.as_deref(),
+            profile_id: self.profile_id.as_deref(),
+            classification: self.classification.as_deref(),
+            duration_ms: self.duration_ms,
+            created_at_epoch_ms: self.created_at_epoch_ms,
+            level: self.level.as_deref(),
+            category: self.category.as_deref(),
+            action: self.action.as_deref(),
+            outcome: self.outcome.as_deref(),
+            actor_type: self.actor_type.as_deref(),
+            source_id: self.source_id.as_deref(),
+            summary: self.summary.as_deref(),
+            connection_id: self.connection_id.as_deref(),
+            database_name: self.database_name.as_deref(),
+            driver_id: self.driver_id.as_deref(),
+            object_type: self.object_type.as_deref(),
+            object_id: self.object_id.as_deref(),
+            details_json: self.details_json.as_deref(),
+            error_code: self.error_code.as_deref(),
+            error_message: self.error_message.as_deref(),
+            session_id: self.session_id.as_deref(),
+            correlation_id: self.correlation_id.as_deref(),
+        }
+    }
 }
 
 /// Filter for querying audit events.
@@ -417,51 +527,7 @@ impl AuditRepository {
             source: rusqlite::Error::InvalidParameterName(e.to_string()),
         })?;
 
-        conn.execute(
-            r#"
-            INSERT INTO aud_audit_events (
-                actor_id, tool_id, decision, reason,
-                profile_id, classification, duration_ms, created_at_epoch_ms,
-                level, category, action, outcome, actor_type, source_id, summary,
-                connection_id, database_name, driver_id, object_type, object_id,
-                details_json, error_code, error_message, session_id, correlation_id
-            ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-                ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                ?16, ?17, ?18, ?19, ?20,
-                ?21, ?22, ?23, ?24, ?25
-            )
-            "#,
-            params![
-                event.actor_id,
-                event.tool_id,
-                event.decision,
-                event.reason,
-                event.profile_id,
-                event.classification,
-                event.duration_ms,
-                event.created_at_epoch_ms,
-                event.level,
-                event.category,
-                event.action,
-                event.outcome,
-                event.actor_type,
-                event.source_id,
-                event.summary,
-                event.connection_id,
-                event.database_name,
-                event.driver_id,
-                event.object_type,
-                event.object_id,
-                event.details_json,
-                event.error_code,
-                event.error_message,
-                event.session_id,
-                event.correlation_id,
-            ],
-        )?;
-
-        let id = conn.last_insert_rowid();
+        let id = Self::append_extended_on(&conn, &event)?;
 
         Ok(AuditEventDto {
             id,
@@ -492,6 +558,76 @@ impl AuditRepository {
             session_id: event.session_id.map(ToOwned::to_owned),
             correlation_id: event.correlation_id.map(ToOwned::to_owned),
         })
+    }
+
+    /// Inserts an owned audit event on the repository's connection and returns
+    /// the new row id.
+    pub fn append_extended_owned(
+        &self,
+        event: OwnedAuditEventExtended,
+    ) -> Result<i64, RepositoryError> {
+        let conn = self.conn.lock().map_err(|e| RepositoryError::Sqlite {
+            source: rusqlite::Error::InvalidParameterName(e.to_string()),
+        })?;
+
+        Self::append_extended_on(&conn, &event.as_append())
+    }
+
+    /// Inserts one audit event on a caller-supplied connection or transaction.
+    ///
+    /// `INSERT ... RETURNING id` proves the row was inserted: a trigger that
+    /// skips the insert returns no row and becomes an error, never a stale
+    /// `last_insert_rowid`.
+    pub fn append_extended_on(
+        conn: &Connection,
+        event: &AppendAuditEventExtended<'_>,
+    ) -> Result<i64, RepositoryError> {
+        conn.query_one(
+            r#"
+            INSERT INTO aud_audit_events (
+                actor_id, tool_id, decision, reason,
+                profile_id, classification, duration_ms, created_at_epoch_ms,
+                level, category, action, outcome, actor_type, source_id, summary,
+                connection_id, database_name, driver_id, object_type, object_id,
+                details_json, error_code, error_message, session_id, correlation_id
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+                ?16, ?17, ?18, ?19, ?20,
+                ?21, ?22, ?23, ?24, ?25
+            )
+            RETURNING id
+            "#,
+            params![
+                event.actor_id,
+                event.tool_id,
+                event.decision,
+                event.reason,
+                event.profile_id,
+                event.classification,
+                event.duration_ms,
+                event.created_at_epoch_ms,
+                event.level,
+                event.category,
+                event.action,
+                event.outcome,
+                event.actor_type,
+                event.source_id,
+                event.summary,
+                event.connection_id,
+                event.database_name,
+                event.driver_id,
+                event.object_type,
+                event.object_id,
+                event.details_json,
+                event.error_code,
+                event.error_message,
+                event.session_id,
+                event.correlation_id,
+            ],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(|source| RepositoryError::Sqlite { source })
     }
 
     /// Queries audit events with the given filter.

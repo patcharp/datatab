@@ -36,6 +36,13 @@ bitflags::bitflags! {
         /// query builder can compose find and aggregate queries. Gates the
         /// Builder button of the document query bar.
         const VISUAL_BUILDER = 1 << 3;
+
+        /// The insert path reads the extended JSON number objects
+        /// `{"$numberInt": "..."}`, `{"$numberLong": "..."}` and
+        /// `{"$numberDecimal": "..."}` as that BSON type. Gates the typed
+        /// new-row and Add Document encoding; a driver without this flag
+        /// receives the plain JSON it always did.
+        const TYPED_INSERT_NUMBERS = 1 << 4;
     }
 }
 

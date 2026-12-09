@@ -421,6 +421,19 @@ impl KeybindingsSection {
         cx.emit(SectionFocusEvent::RequestFocusReturn);
     }
 
+    /// The predicate editor's typed text is a draft `is_dirty` does not
+    /// report; the close guard must ask before it is dropped. A shortcut
+    /// recording is deliberately not part of the close check: closing during
+    /// a recording behaves exactly as before the guard.
+    pub(super) fn has_unsaved_draft(&self, cx: &App) -> bool {
+        let Some(editing) = &self.predicate_editing else {
+            return false;
+        };
+
+        editing.input.read(cx).value().trim()
+            != self.overrides.effective_predicate(&editing.slot).trim()
+    }
+
     /// Removes the shortcut of `slot`.
     pub(super) fn remove_shortcut(&mut self, slot: BindingSlot, cx: &mut Context<Self>) {
         self.recorder.cancel();

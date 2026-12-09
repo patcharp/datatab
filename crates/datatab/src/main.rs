@@ -454,13 +454,15 @@ fn run_gui() {
 
         let mut app_state_inner = match AppStateEntity::new() {
             Ok(state) => state,
-            Err(e) => {
-                eprintln!(
-                    "DataTab: failed to initialize storage — cannot open database: {e}\n\
-                     Check that ~/.local/share/datatab is accessible and not corrupted."
-                );
-                cx.quit();
-                return;
+            Err(error) => {
+                let failure = datatab_app::startup_failure::report_startup_failure(&error);
+                rfd::MessageDialog::new()
+                    .set_level(rfd::MessageLevel::Error)
+                    .set_title(failure.title)
+                    .set_description(failure.message)
+                    .set_buttons(rfd::MessageButtons::Ok)
+                    .show();
+                std::process::exit(1);
             }
         };
         // The two organization sources of the off switch are read once here,

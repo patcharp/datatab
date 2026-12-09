@@ -114,8 +114,7 @@ pub(crate) fn decode_pg_numeric_binary(bytes: &[u8]) -> Option<String> {
     let digits_region = bytes.get(8..8usize.checked_add(ndigits.checked_mul(2)?)?)?;
 
     let mut groups = Vec::with_capacity(ndigits);
-    for chunk in digits_region.chunks_exact(2) {
-        let pair: [u8; 2] = chunk.try_into().ok()?;
+    for &pair in digits_region.as_chunks::<2>().0 {
         let group = i16::from_be_bytes(pair);
         if !(0..10_000).contains(&group) {
             return None;

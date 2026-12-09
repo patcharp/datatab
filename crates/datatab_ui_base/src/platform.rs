@@ -168,10 +168,14 @@ pub fn render_csd_title_bar_with_crumbs(
 }
 
 /// The title row for Settings and Connection Manager.
+///
+/// `on_close` replaces the CSD close button's action; `None` removes the
+/// window. A window whose close has to ask first passes the handler that asks.
 pub fn render_shell_title_bar(
     window: &mut Window,
     cx: &mut App,
     title: &str,
+    on_close: Option<TitleBarHandler>,
 ) -> Option<Stateful<gpui::Div>> {
     let client_decorated = prepare_client_decorations(window);
     if cfg!(target_os = "linux") && !client_decorated {
@@ -179,7 +183,7 @@ pub fn render_shell_title_bar(
     }
     let draw_controls =
         (client_decorated || cfg!(target_os = "windows")) && !window.is_fullscreen();
-    let controls = draw_controls.then(|| render_csd_window_controls(window, cx, None));
+    let controls = draw_controls.then(|| render_csd_window_controls(window, cx, on_close));
     let reserve = if cfg!(target_os = "macos") && !window.is_fullscreen() {
         ShellMetrics::MAC_TRAFFIC_LIGHT_RESERVE
     } else {

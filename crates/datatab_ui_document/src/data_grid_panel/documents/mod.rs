@@ -25,7 +25,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use datatab_components::components::data_table::model::{
-    CellValue, ColumnKind, ColumnSpec, RowData,
+    CellValue, ColumnKind, ColumnSpec, KeyedPendingEdits, RowData,
 };
 use datatab_components::components::data_table::{
     ColumnGroupHeader, DocumentColumnHeader, DocumentPresentation, TableModel,
@@ -45,8 +45,8 @@ use datatab_ui_base::user_error::{ErrorKind, UserFacingError, report_error, repo
 use gpui::*;
 use gpui_component::input::EditorState;
 
-use self::columns::{FlatCell, FlatView, StepTarget};
-use super::{DataGridPanel, DataSource, QueryInput};
+use self::columns::{FlatCell, FlatColumn, FlatView, StepTarget};
+use super::{DataGridEvent, DataGridPanel, DataSource, QueryInput};
 use crate::data_view::DataViewMode;
 
 /// Documents a fresh schema sample reads.
@@ -212,13 +212,19 @@ pub(super) struct CollectionViewState {
     pub count: Option<CollectionCountEstimate>,
     /// Filter the count belongs to, so a new filter recounts.
     pub counted_filter: Option<Option<serde_json::Value>>,
+    /// A landed document write needs its count asked again when its reload
+    /// lands, even under the filter `counted_filter` already holds.
+    pub recount_after_reload: bool,
     /// Documents the builder skipped before the page shown. The page count
     /// and the match count leave them out.
     pub applied_skip: u64,
     pub conflict: Option<PendingConflict>,
     queue: VecDeque<DocumentCommit>,
     pub committing: bool,
-    committed: usize,
+    /// An Add Document insert is on its way to the database.
+    pub insert_in_flight: bool,
+    /// Writes of the save in progress that landed, for its success toast.
+    pub committed: usize,
     /// A landed commit needs the page reloaded to show it.
     reload_after_commit: bool,
     pub json_editor: Entity<EditorState>,
@@ -227,6 +233,9 @@ pub(super) struct CollectionViewState {
     pub json_draft: JsonDraft,
     /// JSON text the editor was last loaded with.
     json_baseline: String,
+    /// Documents whose JSON writes landed, so the next reload replaces their
+    /// typed text with the server copy instead of keeping it as unsent.
+    json_landed_documents: Vec<DocumentIdentity>,
     /// The Aggregate view, held apart from the Documents page.
     pub aggregate: aggregate::AggregateViewState,
     /// The visual query builder rail.
@@ -373,16 +382,19 @@ impl CollectionViewState {
             history_selected: 0,
             count: None,
             counted_filter: None,
+            recount_after_reload: false,
             applied_skip: 0,
             conflict: None,
             queue: VecDeque::new(),
             committing: false,
+            insert_in_flight: false,
             committed: 0,
             reload_after_commit: false,
             json_editor,
             json_vim,
             json_draft: JsonDraft::default(),
             json_baseline: String::new(),
+            json_landed_documents: Vec::new(),
             aggregate: aggregate::AggregateViewState::new(window, cx),
             builder: builder::DocumentBuilderState::default(),
             inspector_edits_observation: None,
@@ -445,7 +457,7 @@ pub(super) fn flat_table_model(flat: &FlatView) -> TableModel {
         .columns
         .iter()
         .map(|column| ColumnSpec {
-            id: column.dotted().into(),
+            id: columns::column_id(&column.path).into(),
             title: column.label.as_str().into(),
             kind: match column.type_label.as_str() {
                 "int" => ColumnKind::Integer,
@@ -561,6 +573,14 @@ impl DataGridPanel {
             return;
         }
 
+        // Tree and JSON show whole documents, and their commands read the grid
+        // rows by position: rows of a nested value would name other documents.
+        if self.is_stepped_into() {
+            self.collection.steps.clear();
+            self.collection.expanded.clear();
+            self.reflatten_documents(cx);
+        }
+
         self.view_config.mode = mode;
         if mode == DataViewMode::Json {
             self.load_json_editor(cx);
@@ -622,6 +642,15 @@ impl DataGridPanel {
             return false;
         }
 
+        // A save reload while JSON changes are unsent keeps them: the page
+        // below them is replaced, their typed text is not. A reload the user
+        // asks for while they are unsent is refused before it starts (#769).
+        let kept_json = (self.view_config.mode == DataViewMode::Json
+            && self.grid_table.keep_edits_on_reload)
+            .then(|| self.pending_json_replacements(cx))
+            .flatten();
+        self.collection.json_landed_documents.clear();
+
         self.collection.documents = columns::documents_from_result(result);
         self.collection.top_order = result
             .columns
@@ -640,11 +669,15 @@ impl DataGridPanel {
         self.collection.conflict = None;
         self.collection.queue.clear();
         self.collection.committing = false;
+        self.close_after_document_save = false;
 
         self.result = self.flattened_document_result();
 
         if self.view_config.mode == DataViewMode::Json {
             self.load_json_editor(cx);
+            if let Some(replacements) = kept_json {
+                self.restore_json_replacements(replacements, cx);
+            }
         }
 
         if self.has_document_query_slots(cx)
@@ -718,6 +751,56 @@ impl DataGridPanel {
     pub(super) fn document_table_model(&self) -> Option<TableModel> {
         self.collection.raw.as_ref()?;
         Some(flat_table_model(&self.collection.flat))
+    }
+
+    /// Keeps a flattened column that carries an unsent value when the
+    /// reloaded page no longer holds the field. Without it the value would
+    /// vanish with the column it was typed into.
+    pub(super) fn keep_pending_edit_columns(&mut self, edits: &KeyedPendingEdits) {
+        if self.collection.raw.is_none() {
+            return;
+        }
+
+        let mut added = false;
+        for column in edits.referenced_columns() {
+            let path = columns::column_path(&column.id);
+            if path.is_empty()
+                || self
+                    .collection
+                    .flat
+                    .columns
+                    .iter()
+                    .any(|existing| existing.path == path)
+            {
+                continue;
+            }
+
+            let group = path
+                .split_last()
+                .and_then(|(_, parent)| (!parent.is_empty()).then(|| field_path_to_dotted(parent)));
+
+            self.collection.flat.columns.push(FlatColumn {
+                path,
+                label: column.title.to_string(),
+                type_label: column.type_name.to_string(),
+                group,
+            });
+            for row in &mut self.collection.flat.rows {
+                row.cells.push(FlatCell::Missing);
+            }
+            added = true;
+        }
+
+        if added {
+            let identity = if self.collection.steps.is_empty() {
+                self.identity_columns()
+            } else {
+                Vec::new()
+            };
+            if let Some(raw) = self.collection.raw.as_ref() {
+                self.result = self.collection.flat.to_query_result(raw, &identity);
+            }
+        }
     }
 
     /// Header extras for the document grid: groups and presence from the
@@ -874,6 +957,10 @@ impl DataGridPanel {
 
     /// Runs the query in the slots (Find, Ctrl+Enter) and records it.
     pub(super) fn find_documents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.document_save_running(cx) {
+            return;
+        }
+
         if self.reload_blocked_by_pending_edits(cx) {
             return;
         }
@@ -1112,16 +1199,29 @@ impl DataGridPanel {
     // === Count ===
 
     /// Asks for a (possibly estimated) count when the filter differs from the
-    /// one last counted. Paging keeps the count.
+    /// one last counted, or always when `force` is set (the reload after a
+    /// document write). Paging keeps the count.
     pub(super) fn refresh_document_count(
         &mut self,
         filter: Option<serde_json::Value>,
+        force: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.collection.counted_filter.as_ref() == Some(&filter) {
+        if !force && self.collection.counted_filter.as_ref() == Some(&filter) {
             return;
         }
 
+        self.request_document_count(filter, true, cx);
+    }
+
+    /// Issues one count request. A failed one is sent once more, under the
+    /// filter it was asked for, when `retry` is set.
+    fn request_document_count(
+        &mut self,
+        filter: Option<serde_json::Value>,
+        retry: bool,
+        cx: &mut Context<Self>,
+    ) {
         let DataSource::Collection {
             profile_id,
             collection,
@@ -1145,7 +1245,7 @@ impl DataGridPanel {
         self.collection.count = None;
 
         let mut request = datatab_core::CollectionCountRequest::new(collection.clone());
-        if let Some(filter) = filter {
+        if let Some(filter) = filter.clone() {
             request = request.with_filter(filter);
         }
 
@@ -1170,6 +1270,11 @@ impl DataGridPanel {
                     }
                     Err(error) => {
                         log::warn!("Collection count failed: {error}");
+                        // One more try, unless a newer filter's count has
+                        // taken over the header since this one failed.
+                        if retry && panel.collection.counted_filter.as_ref() == Some(&filter) {
+                            panel.request_document_count(filter.clone(), false, cx);
+                        }
                     }
                 });
             });
@@ -1298,6 +1403,23 @@ impl DataGridPanel {
             .unwrap_or(0)
     }
 
+    /// Summary of the JSON view's unsent edits, for the tab's dirty dot and the
+    /// unsaved-changes dialog. `None` when the text equals the loaded page, or
+    /// differs only in formatting and changes no document.
+    pub(super) fn json_draft_summary(&self) -> Option<String> {
+        self.has_unsent_json_edits().then(|| {
+            let draft = &self.collection.json_draft;
+            crate::labels::collection_json_unsaved_summary(draft.changed, draft.error.is_some())
+        })
+    }
+
+    /// Whether the JSON view holds edits a save has not sent. Unreadable text
+    /// counts: it is the user's work, even though no document can be read out
+    /// of it.
+    pub(super) fn has_unsent_json_edits(&self) -> bool {
+        self.collection.json_draft.changed > 0 || self.collection.json_draft.error.is_some()
+    }
+
     /// The dotted path of the only staged edit, for the "Pending:" label.
     pub(super) fn single_pending_document_path(&self, cx: &App) -> Option<String> {
         if self.view_config.mode == DataViewMode::Json {
@@ -1322,8 +1444,11 @@ impl DataGridPanel {
         Some(field_path_to_dotted(&path))
     }
 
+    /// Whether the current view holds work a switch would drop: staged cells,
+    /// pending row operations, or JSON text (readable or not) a save has not
+    /// sent.
     fn has_uncommitted_document_edits(&self, cx: &App) -> bool {
-        self.pending_document_edit_count(cx) > 0 || self.has_pending_edits(cx)
+        self.pending_document_edit_count(cx) > 0 || self.has_edits_a_reload_would_drop(cx)
     }
 
     /// Whether commits go through the field-patch path instead of the
@@ -1344,8 +1469,26 @@ impl DataGridPanel {
 
     /// Drops every staged edit of the current view.
     pub(super) fn revert_document_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.document_save_running(cx) {
+            return;
+        }
+
         if self.view_config.mode == DataViewMode::Json {
             self.load_json_editor_with_window(window, cx);
+            return;
+        }
+
+        if let Some(table_state) = &self.grid_table.table_state {
+            table_state.update(cx, |state, cx| state.revert_all(cx));
+        }
+        cx.notify();
+    }
+
+    /// Drops every staged edit of the current view for a confirmed quit; the
+    /// deferred JSON reload need not render before shutdown.
+    pub fn discard_for_quit(&mut self, cx: &mut Context<Self>) {
+        if self.view_config.mode == DataViewMode::Json {
+            self.load_json_editor(cx);
             return;
         }
 
@@ -1403,9 +1546,28 @@ impl DataGridPanel {
     /// Commit (Ctrl+S): turns the staged edits into one write per document and
     /// sends them one after another.
     pub(super) fn commit_document_edits(&mut self, cx: &mut Context<Self>) {
-        if self.collection.committing || self.collection.conflict.is_some() {
+        if self.collection.conflict.is_some() {
+            // The user resolves the conflict first.
             return;
         }
+
+        if self.document_save_running(cx) {
+            // One save runs from its first press until its reload lands. A
+            // second press hits this and does nothing.
+            return;
+        }
+
+        // A value still in the open cell editor becomes a staged change the
+        // way Enter makes it, and the cell editor dialog's value is written,
+        // before the lists below read the buffer (#790). A dialog value that
+        // does not parse stays there with its error, so nothing is saved.
+        if !self.commit_pending_input(cx) {
+            return;
+        }
+
+        // A new save starts with nothing landed; its row steps read this to
+        // know whether a failure has server state to show.
+        self.batch_landed_write = false;
 
         let commits = if self.view_config.mode == DataViewMode::Json {
             self.json_commits(cx)
@@ -1422,6 +1584,7 @@ impl DataGridPanel {
             return;
         }
 
+        self.suspend_document_editing(cx);
         self.collection.queue.extend(commits);
         self.collection.committing = true;
         self.collection.committed = 0;
@@ -1429,27 +1592,68 @@ impl DataGridPanel {
     }
 
     /// Writes staged row deletes after the field edits, through the generic
-    /// save path.
-    fn commit_pending_row_operations(&mut self, cx: &mut Context<Self>) {
+    /// save path. Returns whether it started a row write.
+    fn commit_pending_row_operations(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(table_state) = &self.grid_table.table_state else {
-            return;
+            return false;
         };
 
         let (deletes, inserts) = {
             let buffer = table_state.read(cx).edit_buffer();
             (
                 buffer.pending_delete_rows(),
-                buffer
-                    .pending_insert_rows()
-                    .into_iter()
-                    .map(|(index, _)| index)
-                    .collect::<Vec<_>>(),
+                // `pending_insert_rows` yields virtual row indices; the commit
+                // path indexes the pending-insert array, so use its positions.
+                (0..buffer.pending_insert_rows().len()).collect::<Vec<_>>(),
             )
         };
 
         if !deletes.is_empty() || !inserts.is_empty() {
             self.handle_save_all(deletes, inserts, Vec::new(), cx);
+            return true;
         }
+
+        false
+    }
+
+    /// Stops new edits from starting while a document save runs.
+    pub(super) fn suspend_document_editing(&mut self, cx: &mut Context<Self>) {
+        if let Some(table_state) = &self.grid_table.table_state {
+            table_state.update(cx, |state, cx| {
+                if !state.is_editing_suspended() {
+                    state.set_editing_suspended(true);
+                    cx.notify();
+                }
+            });
+        }
+    }
+
+    /// Enables editing again after the save's reload landed, or after a
+    /// failure or conflict left nothing to reload.
+    pub(super) fn enable_document_editing(&mut self, cx: &mut Context<Self>) {
+        if let Some(table_state) = &self.grid_table.table_state {
+            table_state.update(cx, |state, cx| {
+                if state.is_editing_suspended() {
+                    state.set_editing_suspended(false);
+                    cx.notify();
+                }
+            });
+        }
+    }
+
+    /// Whether a document commit or an Add Document insert is still writing.
+    /// Row edits keep their own close flow, so they are not counted here.
+    pub(crate) fn document_commit_running(&self) -> bool {
+        self.collection.committing || self.collection.insert_in_flight
+    }
+
+    /// Whether a document save is running: from its first press until its
+    /// reload has landed, or until it failed or hit a conflict.
+    pub(super) fn document_save_running(&self, cx: &App) -> bool {
+        self.grid_table
+            .table_state
+            .as_ref()
+            .is_some_and(|table_state| table_state.read(cx).is_editing_suspended())
     }
 
     /// One commit per document from the grid's staged cells. `None` when an
@@ -1597,6 +1801,7 @@ impl DataGridPanel {
         };
         commit.tree_edit = Some((document, node_id.clone(), value));
 
+        self.suspend_document_editing(cx);
         self.collection.queue.push_back(commit);
         self.collection.committing = true;
         self.collection.committed = 0;
@@ -1616,6 +1821,10 @@ impl DataGridPanel {
         } = &self.source
         else {
             self.collection.committing = false;
+            if std::mem::take(&mut self.close_after_document_save) {
+                cx.emit(DataGridEvent::MutationFinished { landed: false });
+            }
+            self.enable_document_editing(cx);
             return;
         };
 
@@ -1628,6 +1837,10 @@ impl DataGridPanel {
         else {
             self.collection.committing = false;
             self.collection.queue.clear();
+            if std::mem::take(&mut self.close_after_document_save) {
+                cx.emit(DataGridEvent::MutationFinished { landed: false });
+            }
+            self.enable_document_editing(cx);
             report_error(
                 UserFacingError::new(
                     ErrorKind::Network,
@@ -1715,6 +1928,8 @@ impl DataGridPanel {
                     document_label(&commit.loaded, &self.collection.top_order, &commit.identity);
                 let preview = self.document_commit_preview(&commit, cx);
 
+                // The user gets editing back to resolve the conflict.
+                self.enable_document_editing(cx);
                 self.collection.conflict = Some(PendingConflict {
                     label,
                     change,
@@ -1767,6 +1982,7 @@ impl DataGridPanel {
             return;
         };
 
+        self.suspend_document_editing(cx);
         self.write_document_commit(conflict.commit, cx);
     }
 
@@ -1781,8 +1997,15 @@ impl DataGridPanel {
             return;
         };
 
+        // The save this conflict came from is abandoned here, so a write of it
+        // that landed is not reported when this reload finishes.
         self.collection.queue.clear();
         self.collection.committing = false;
+        self.collection.committed = 0;
+        self.collection.reload_after_commit = false;
+        if std::mem::take(&mut self.close_after_document_save) {
+            cx.emit(DataGridEvent::MutationFinished { landed: false });
+        }
 
         if let Some(table_state) = &self.grid_table.table_state {
             table_state.update(cx, |state, cx| {
@@ -1794,9 +2017,12 @@ impl DataGridPanel {
         }
 
         if self.view_config.mode == DataViewMode::Json {
-            self.collection.json_draft = JsonDraft::default();
+            self.revert_conflicting_json_document(&conflict.commit.identity, window, cx);
         }
 
+        // The reload replaces the page, so the grid stays gated until it lands
+        // (or fails), as after a landed write.
+        self.suspend_document_editing(cx);
         self.refresh_keeping_edits(window, cx);
     }
 
@@ -1882,6 +2108,13 @@ impl DataGridPanel {
                         panel.runner.complete_mutation(task_id, cx);
                         panel.collection.committed += 1;
 
+                        if panel.view_config.mode == DataViewMode::Json {
+                            panel
+                                .collection
+                                .json_landed_documents
+                                .push(commit.identity.clone());
+                        }
+
                         match &commit.tree_edit {
                             Some((document, node_id, value)) => {
                                 panel.apply_tree_edit_locally(*document, node_id, value, cx);
@@ -1926,10 +2159,20 @@ impl DataGridPanel {
     fn abort_document_commits(&mut self, cx: &mut Context<Self>) {
         self.collection.queue.clear();
         self.collection.committing = false;
+        // The write did not land, so a close waiting on it keeps the tab open
+        // with its error.
+        if std::mem::take(&mut self.close_after_document_save) {
+            cx.emit(DataGridEvent::MutationFinished { landed: false });
+        }
         self.collection.committed = 0;
 
-        if std::mem::take(&mut self.collection.reload_after_commit) {
-            self.queue_reload_after_mutation(cx);
+        // A save whose earlier write landed has a reload queued to show it,
+        // and that reload owns the gate until it lands or fails. A save that
+        // landed nothing has no reload to wait for, so editing comes back now.
+        if !std::mem::take(&mut self.collection.reload_after_commit)
+            || !self.queue_reload_after_mutation(cx)
+        {
+            self.enable_document_editing(cx);
         }
 
         cx.notify();
@@ -2009,13 +2252,32 @@ impl DataGridPanel {
                 .push(cx);
         }
 
-        self.commit_pending_row_operations(cx);
-
-        if std::mem::take(&mut self.collection.reload_after_commit) {
+        // A field patch that landed counts for the row steps that follow, and
+        // for their reload or a later step's failure. Taken before they start
+        // so a step that fails at once still sees it.
+        let field_patch_landed = std::mem::take(&mut self.collection.reload_after_commit);
+        self.batch_landed_write = field_patch_landed;
+        if field_patch_landed {
             self.collection.json_draft = JsonDraft::default();
-            self.queue_reload_after_mutation(cx);
         }
 
+        if self.commit_pending_row_operations(cx) {
+            // The row writes own the reload: it comes from their tail after
+            // the last one lands, not from this field commit.
+            self.finish_close_after_document_save(cx);
+            cx.notify();
+            return;
+        }
+
+        if field_patch_landed {
+            self.queue_reload_after_mutation(cx);
+        } else {
+            // Nothing landed that needs a reload, so there is nothing to wait
+            // for before editing again.
+            self.enable_document_editing(cx);
+        }
+
+        self.finish_close_after_document_save(cx);
         cx.notify();
     }
 
@@ -2305,6 +2567,7 @@ impl DataGridPanel {
             return;
         };
 
+        self.suspend_document_editing(cx);
         self.collection.queue.push_back(commit);
         self.collection.committing = true;
         self.collection.committed = 0;
@@ -2312,6 +2575,109 @@ impl DataGridPanel {
     }
 
     // === JSON view ===
+
+    /// The JSON changes still unsent, keyed by the document they belong to.
+    /// `None` when the draft cannot be read as the page (the reload then
+    /// replaces it as before).
+    fn pending_json_replacements(&self, cx: &App) -> Option<Vec<(DocumentIdentity, Value)>> {
+        let text = self.collection.json_editor.read(cx).value().to_string();
+        let changed = self.parse_json_draft(&text).ok()?;
+
+        let mut replacements = Vec::new();
+        for (document, edited) in changed {
+            let identity = self.document_identity(document)?;
+            if self.collection.json_landed_documents.contains(&identity) {
+                continue;
+            }
+            replacements.push((identity, edited));
+        }
+
+        Some(replacements)
+    }
+
+    fn document_index_by_identity(&self, identity: &DocumentIdentity) -> Option<usize> {
+        self.collection.documents.iter().position(|document| {
+            let Value::Document(fields) = document else {
+                return false;
+            };
+            identity
+                .iter()
+                .all(|(column, value)| fields.get(column) == Some(value))
+        })
+    }
+
+    /// Lays the unsent JSON text back onto the reloaded page, so only the
+    /// documents that landed or conflicted take the server copy.
+    fn restore_json_replacements(
+        &mut self,
+        replacements: Vec<(DocumentIdentity, Value)>,
+        cx: &mut Context<Self>,
+    ) {
+        if replacements.is_empty() {
+            return;
+        }
+
+        let Ok(serde_json::Value::Array(mut items)) =
+            serde_json::from_str::<serde_json::Value>(&self.collection.json_baseline)
+        else {
+            return;
+        };
+
+        let mut restored = false;
+        for (identity, edited) in replacements {
+            let Some(index) = self.document_index_by_identity(&identity) else {
+                continue;
+            };
+            let Some(slot) = items.get_mut(index) else {
+                continue;
+            };
+            *slot = value_to_document_json(&without_top_level_nulls(&edited));
+            restored = true;
+        }
+
+        if restored && let Ok(text) = serde_json::to_string_pretty(&serde_json::Value::Array(items))
+        {
+            self.pending.json_reload_text = Some(text);
+            cx.notify();
+        }
+    }
+
+    /// Drops the conflicting document's typed text from the JSON draft and
+    /// leaves every other document's text alone.
+    fn revert_conflicting_json_document(
+        &mut self,
+        identity: &DocumentIdentity,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.document_index_by_identity(identity) else {
+            return;
+        };
+
+        let text = self.collection.json_editor.read(cx).value().to_string();
+        let Ok(serde_json::Value::Array(mut items)) =
+            serde_json::from_str::<serde_json::Value>(&text)
+        else {
+            return;
+        };
+        let Ok(serde_json::Value::Array(baseline)) =
+            serde_json::from_str::<serde_json::Value>(&self.collection.json_baseline)
+        else {
+            return;
+        };
+
+        let (Some(slot), Some(base)) = (items.get_mut(index), baseline.get(index)) else {
+            return;
+        };
+        *slot = base.clone();
+
+        if let Ok(text) = serde_json::to_string_pretty(&serde_json::Value::Array(items)) {
+            self.collection
+                .json_editor
+                .update(cx, |editor, cx| editor.set_value(text, window, cx));
+            self.refresh_json_draft(cx);
+        }
+    }
 
     fn page_json_text(&self) -> String {
         let documents: Vec<serde_json::Value> = self
@@ -2330,6 +2696,7 @@ impl DataGridPanel {
         self.collection.json_baseline = self.page_json_text();
         self.collection.json_draft = JsonDraft::default();
         self.pending.json_reload = true;
+        self.pending.json_reload_text = None;
         cx.notify();
     }
 
@@ -2346,8 +2713,44 @@ impl DataGridPanel {
     /// Applies a deferred JSON reload from the render pass.
     pub(super) fn flush_json_reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.pending.json_reload) {
-            self.load_json_editor_with_window(window, cx);
+            if let Some(text) = self.pending.json_reload_text.take() {
+                self.collection
+                    .json_editor
+                    .update(cx, |editor, cx| editor.set_value(text, window, cx));
+                self.refresh_json_draft(cx);
+            } else {
+                self.load_json_editor_with_window(window, cx);
+            }
         }
+    }
+
+    /// Opens the JSON view with its editor loaded from the page, for a test in
+    /// another crate that follows a real close route.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn open_json_view_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_document_view_mode(DataViewMode::Json, cx);
+        self.flush_json_reload(window, cx);
+    }
+
+    /// Replaces the JSON view's text as typing would, refreshing the draft the
+    /// close gate reads.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_json_text_for_test(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.collection.json_editor.update(cx, |editor, cx| {
+            editor.set_value(text.to_string(), window, cx)
+        });
+        self.refresh_json_draft(cx);
+    }
+
+    /// The JSON view's current text.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn json_text_for_test(&self, cx: &App) -> String {
+        self.collection.json_editor.read(cx).value().to_string()
     }
 
     /// Parses the JSON view against the loaded page: which documents

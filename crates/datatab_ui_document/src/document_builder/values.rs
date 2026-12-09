@@ -1,23 +1,59 @@
 //! Typed operands: which editor a condition shows for its operator and field
 //! type, and how the text typed into it reads as a [`DocumentValue`].
 
+use std::sync::Arc;
+
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Timelike, Utc};
 use datatab_core::{DocumentFieldType, DocumentOperator, DocumentQueryCodec, DocumentValue};
+
+/// The codec's own decision whether text at a field path runs as an object
+/// identifier. It is kept as a closure because the builder stores the syntax
+/// without borrowing the connection's codec.
+type ObjectIdTextRule = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
 /// How the connection's driver writes the values the builder types, taken
 /// from its codec. The default has no object identifier literal and no
 /// text that would run as another type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ValueSyntax {
     object_id_wrapper: Option<(&'static str, &'static str)>,
     object_id_hex_digits: Option<usize>,
+    text_runs_as_object_id: Option<ObjectIdTextRule>,
 }
 
+impl std::fmt::Debug for ValueSyntax {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ValueSyntax")
+            .field("object_id_wrapper", &self.object_id_wrapper)
+            .field("object_id_hex_digits", &self.object_id_hex_digits)
+            .field(
+                "text_runs_as_object_id",
+                &self.text_runs_as_object_id.is_some(),
+            )
+            .finish()
+    }
+}
+
+impl PartialEq for ValueSyntax {
+    fn eq(&self, other: &Self) -> bool {
+        self.object_id_wrapper == other.object_id_wrapper
+            && self.object_id_hex_digits == other.object_id_hex_digits
+            && self.text_runs_as_object_id.is_some() == other.text_runs_as_object_id.is_some()
+    }
+}
+
+impl Eq for ValueSyntax {}
+
 impl ValueSyntax {
-    pub(crate) fn of(codec: &dyn DocumentQueryCodec) -> Self {
+    pub(crate) fn of(
+        codec: &dyn DocumentQueryCodec,
+        text_runs_as_object_id: impl Fn(&str, &str) -> bool + Send + Sync + 'static,
+    ) -> Self {
         Self {
             object_id_wrapper: codec.object_id_wrapper(),
             object_id_hex_digits: codec.object_id_hex_digits(),
+            text_runs_as_object_id: Some(Arc::new(text_runs_as_object_id)),
         }
     }
 
@@ -59,10 +95,12 @@ impl ValueSyntax {
         digits && length
     }
 
-    /// Whether `text` would not survive as a string: the driver would run
-    /// it as an object identifier.
-    fn text_changes_type(&self, text: &str) -> bool {
-        self.object_id_hex_digits.is_some() && self.is_object_id(text)
+    /// Whether `text` would not survive as a string at `field_path`: the
+    /// driver would run it as an object identifier.
+    fn text_changes_type(&self, field_path: &str, text: &str) -> bool {
+        self.text_runs_as_object_id
+            .as_ref()
+            .is_some_and(|rule| rule(field_path, text))
     }
 }
 
@@ -165,14 +203,15 @@ pub(crate) enum ValueProblem {
     LooksLikeObjectId,
 }
 
-/// Reads `text` as a single value of `kind`.
+/// Reads `text` as a single value of `kind` at `field_path`.
 pub(crate) fn parse_scalar(
     kind: ScalarKind,
     text: &str,
-    syntax: ValueSyntax,
+    syntax: &ValueSyntax,
+    field_path: &str,
 ) -> Result<DocumentValue, ValueProblem> {
     match kind {
-        ScalarKind::Text => parse_text(text, syntax),
+        ScalarKind::Text => parse_text(text, syntax, field_path),
         ScalarKind::Number => parse_number(text),
         ScalarKind::Date => parse_date(text).map(DocumentValue::Date),
         ScalarKind::ObjectId => parse_object_id(text, syntax),
@@ -182,7 +221,7 @@ pub(crate) fn parse_scalar(
             "" => Err(ValueProblem::Empty),
             _ => Err(ValueProblem::NotABool),
         },
-        ScalarKind::Auto => parse_auto(text, syntax),
+        ScalarKind::Auto => parse_auto(text, syntax, field_path),
     }
 }
 
@@ -221,14 +260,19 @@ pub(crate) fn parse_pattern(text: &str) -> Result<DocumentValue, ValueProblem> {
     })
 }
 
-/// Text that reads back as `value` through [`parse_scalar`] with `kind`, or
-/// through [`parse_pattern`] for a regular expression.
-pub(crate) fn format_value(value: &DocumentValue, kind: ScalarKind, syntax: ValueSyntax) -> String {
+/// Text that reads back as `value` through [`parse_scalar`] with `kind` at
+/// `field_path`, or through [`parse_pattern`] for a regular expression.
+pub(crate) fn format_value(
+    value: &DocumentValue,
+    kind: ScalarKind,
+    syntax: &ValueSyntax,
+    field_path: &str,
+) -> String {
     match value {
         DocumentValue::String(text) => {
             let plain_reads_back = match kind {
                 ScalarKind::Text => !is_quoted(text) && !text.is_empty(),
-                _ => parse_auto(text, syntax).as_ref() == Ok(value),
+                _ => parse_auto(text, syntax, field_path).as_ref() == Ok(value),
             };
             if plain_reads_back {
                 text.clone()
@@ -255,7 +299,7 @@ pub(crate) fn format_value(value: &DocumentValue, kind: ScalarKind, syntax: Valu
         DocumentValue::List(items) => {
             let parts: Vec<String> = items
                 .iter()
-                .map(|item| format_value(item, kind, syntax))
+                .map(|item| format_value(item, kind, syntax, field_path))
                 .collect();
             format!("[{}]", parts.join(", "))
         }
@@ -288,13 +332,17 @@ fn unwrap_between(text: &str, quote: char) -> Option<&str> {
         .and_then(|inner| inner.strip_suffix(quote))
 }
 
-fn parse_text(text: &str, syntax: ValueSyntax) -> Result<DocumentValue, ValueProblem> {
+fn parse_text(
+    text: &str,
+    syntax: &ValueSyntax,
+    field_path: &str,
+) -> Result<DocumentValue, ValueProblem> {
     if text.is_empty() {
         return Err(ValueProblem::Empty);
     }
 
     let content = unquote(text).unwrap_or(text);
-    if syntax.text_changes_type(content) {
+    if syntax.text_changes_type(field_path, content) {
         return Err(ValueProblem::LooksLikeObjectId);
     }
 
@@ -351,7 +399,7 @@ fn parse_date(text: &str) -> Result<DateTime<Utc>, ValueProblem> {
 
 /// Reads an object identifier's hexadecimal digits, bare, quoted or inside
 /// the driver's wrapper.
-fn parse_object_id(text: &str, syntax: ValueSyntax) -> Result<DocumentValue, ValueProblem> {
+fn parse_object_id(text: &str, syntax: &ValueSyntax) -> Result<DocumentValue, ValueProblem> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err(ValueProblem::Empty);
@@ -369,14 +417,18 @@ fn parse_object_id(text: &str, syntax: ValueSyntax) -> Result<DocumentValue, Val
     }
 }
 
-fn parse_auto(text: &str, syntax: ValueSyntax) -> Result<DocumentValue, ValueProblem> {
+fn parse_auto(
+    text: &str,
+    syntax: &ValueSyntax,
+    field_path: &str,
+) -> Result<DocumentValue, ValueProblem> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err(ValueProblem::Empty);
     }
 
     if let Some(content) = unquote(trimmed) {
-        return parse_text(content, syntax).or_else(|problem| match problem {
+        return parse_text(content, syntax, field_path).or_else(|problem| match problem {
             ValueProblem::Empty => Ok(DocumentValue::String(String::new())),
             other => Err(other),
         });
@@ -397,7 +449,7 @@ fn parse_auto(text: &str, syntax: ValueSyntax) -> Result<DocumentValue, ValuePro
         return Ok(number);
     }
 
-    parse_text(trimmed, syntax)
+    parse_text(trimmed, syntax, field_path)
 }
 
 /// Byte ranges of the `$operator` tokens in preview text, for highlighting.

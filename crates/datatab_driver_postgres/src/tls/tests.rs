@@ -1,8 +1,8 @@
 use crate::PostgresDriver;
 use datatab_core::{ConnectionProfile, DbConfig, DbDriver, DbError};
 
-/// A self-signed EC certificate (P-256) that `native_tls` accepts as a root
-/// CA and, with [`TEST_CLIENT_KEY_PEM`], as a client identity. It never
+/// A self-signed EC certificate (P-256) that rustls accepts as a root CA
+/// and, with [`TEST_CLIENT_KEY_PEM`], as a client identity. It never
 /// completes a handshake in these tests.
 const TEST_CA_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIBhzCCAS2gAwIBAgIUfDqUB953evSPLrRZKIAd1X3MCjYwCgYIKoZIzj0EAwIw\nGTEXMBUGA1UEAwwOREJGbHV4IFRlc3QgQ0EwHhcNMjYwNzE0MDA1MjIyWhcNMzYw\nNzExMDA1MjIyWjAZMRcwFQYDVQQDDA5EQkZsdXggVGVzdCBDQTBZMBMGByqGSM49\nAgEGCCqGSM49AwEHA0IABOFT5ZRd/rfnrUqTlNwrr9re7uketQQVH75KLhtCI+20\nw/mw4zpxD6qN0stYTUGGgBIlEHLqiCst1FRYEW/SCcGjUzBRMB0GA1UdDgQWBBRE\nfkCdgdaJ5XNuMH8foiUchEXQSzAfBgNVHSMEGDAWgBREfkCdgdaJ5XNuMH8foiUc\nhEXQSzAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0gAMEUCIQD7tjjn6DCZ\nns9mSa35tCapkZPLQOL3lwhXI/9yZDr7WQIgejmcfurHGyGi88nkFtU3kvppcPU6\niDUm/dkd5PZo3ck=\n-----END CERTIFICATE-----\n";
 
@@ -361,4 +361,350 @@ fn take_uri_tls_files_last_occurrence_wins_and_keeps_unrelated_keys() {
     assert_eq!(uri, "postgresql://h/d?x=1&flag&sslrootcertx=/z");
     assert_eq!(files.root_cert_path.as_deref(), Some("/b/c.pem"));
     assert_eq!(files.client_key_path.as_deref(), Some("a+b"));
+}
+
+#[test]
+fn ca_file_with_cr_only_line_endings_loads_every_certificate() {
+    let scratch = Scratch::new("cr_only");
+    let bundle = format!("{TEST_CA_PEM}{TEST_CA_PEM}").replace('\n', "\r");
+    let root = scratch.write("ca.pem", &bundle);
+
+    let certs = super::load_root_certificates(&root).expect("a CR-only bundle should load");
+    assert_eq!(
+        certs.len(),
+        2,
+        "both certificates must reach the trust store"
+    );
+}
+
+#[test]
+fn a_bundle_loads_every_certificate() {
+    let scratch = Scratch::new("bundle_two");
+    let root = scratch.write("ca.pem", &format!("{TEST_CA_PEM}{TEST_CA_PEM}"));
+
+    let certificates = super::load_root_certificates(&root).expect("bundle should parse");
+
+    assert_eq!(certificates.len(), 2);
+}
+
+#[test]
+fn a_trusted_certificate_only_file_is_rejected() {
+    let scratch = Scratch::new("trusted_only");
+    let trusted = TEST_CA_PEM
+        .replace("BEGIN CERTIFICATE", "BEGIN TRUSTED CERTIFICATE")
+        .replace("END CERTIFICATE", "END TRUSTED CERTIFICATE");
+    let root = scratch.write("ca.pem", &trusted);
+
+    let Err(DbError::ConnectionFailed(error)) = super::load_root_certificates(&root) else {
+        panic!("a file with only a TRUSTED CERTIFICATE block has no certificate");
+    };
+    assert!(error.to_string().contains("no PEM certificates found"));
+}
+
+#[test]
+fn a_trusted_certificate_beside_a_normal_one_is_skipped() {
+    let scratch = Scratch::new("trusted_beside");
+    let trusted = TEST_CA_PEM
+        .replace("BEGIN CERTIFICATE", "BEGIN TRUSTED CERTIFICATE")
+        .replace("END CERTIFICATE", "END TRUSTED CERTIFICATE");
+    let root = scratch.write("ca.pem", &format!("{trusted}{TEST_CA_PEM}"));
+
+    let certificates = super::load_root_certificates(&root).expect("the normal certificate loads");
+
+    assert_eq!(certificates.len(), 1);
+}
+
+#[test]
+fn a_combined_certificate_and_private_key_bundle_loads_the_certificate() {
+    for bundle in [
+        format!("{TEST_CA_PEM}{TEST_CLIENT_KEY_PEM}"),
+        format!("{TEST_CLIENT_KEY_PEM}{TEST_CA_PEM}"),
+    ] {
+        let scratch = Scratch::new("combined");
+        let root = scratch.write("ca.pem", &bundle);
+
+        let certificates = super::load_root_certificates(&root).expect("certificate beside a key");
+
+        assert_eq!(certificates.len(), 1);
+    }
+}
+
+#[test]
+fn rfc7468_banners_comments_crlf_and_trailing_whitespace_load() {
+    let scratch = Scratch::new("banners");
+    let crlf = TEST_CA_PEM
+        .replace('\n', "\r\n")
+        .replace(
+            "-----BEGIN CERTIFICATE-----",
+            "-----BEGIN CERTIFICATE-----  \t\r\n",
+        )
+        .replace(
+            "-----END CERTIFICATE-----",
+            "-----END CERTIFICATE----- # end of the bundle",
+        );
+    let bundle = format!(
+        "\u{feff}Bag Attributes\r\n    localKeyID: 01\r\n\
+         # The next CA signs the cluster\r\n{crlf}"
+    );
+    let root = scratch.write("ca.pem", &bundle);
+
+    let certificates = super::load_root_certificates(&root).expect("banners and CRLF load");
+
+    assert_eq!(certificates.len(), 1);
+}
+
+#[test]
+fn a_certificate_without_a_final_newline_loads() {
+    let scratch = Scratch::new("no_final_newline");
+    let root = scratch.write("ca.pem", TEST_CA_PEM.trim_end_matches('\n'));
+
+    let certificates = super::load_root_certificates(&root).expect("last END without newline");
+
+    assert_eq!(certificates.len(), 1);
+}
+
+#[test]
+fn the_old_x509_certificate_label_loads() {
+    let scratch = Scratch::new("old_label");
+    let old_label = TEST_CA_PEM
+        .replace("BEGIN CERTIFICATE", "BEGIN X509 CERTIFICATE")
+        .replace("END CERTIFICATE", "END X509 CERTIFICATE");
+    let root = scratch.write("ca.pem", &old_label);
+
+    let certificates = super::load_root_certificates(&root).expect("the old label loads");
+
+    assert_eq!(certificates.len(), 1);
+}
+
+#[test]
+fn a_broken_certificate_block_is_rejected() {
+    for broken in [
+        format!("{TEST_CA_PEM}-----BEGIN CERTIFICATE-----\nZm9v\n-----END CERTIFICATE-----\n"),
+        format!(
+            "{TEST_CA_PEM}-----BEGIN CERTIFICATE-----\nMIIBhzCCAS2gAwIBAgIUfDqUB953evSPLrRZKIAd\n"
+        ),
+        format!(
+            "{TEST_CA_PEM}-----BEGIN CERTIFICATE-----\nMIIBhzCCAS2gAwIBAgIU\n-----END RSA PRIVATE KEY-----\n"
+        ),
+    ] {
+        let scratch = Scratch::new("broken");
+        let root = scratch.write("ca.pem", &broken);
+
+        let Err(DbError::ConnectionFailed(error)) = super::load_root_certificates(&root) else {
+            panic!("a broken certificate block must reject the file");
+        };
+        assert!(error.to_string().contains("Invalid TLS root certificate"));
+        assert!(
+            error
+                .to_string()
+                .contains("malformed PEM or X.509 certificate")
+        );
+    }
+}
+
+#[test]
+fn a_malformed_private_key_block_is_skipped() {
+    let scratch = Scratch::new("bad_key_block");
+    let bundle =
+        format!("{TEST_CA_PEM}-----BEGIN RSA PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n");
+    let root = scratch.write("ca.pem", &bundle);
+
+    let certificates = super::load_root_certificates(&root).expect("the certificate should load");
+
+    assert_eq!(certificates.len(), 1);
+}
+
+#[test]
+fn a_begin_marker_without_closing_hyphens_is_rejected() {
+    let scratch = Scratch::new("bad_begin");
+    let root = scratch.write(
+        "ca.pem",
+        "-----BEGIN CERTIFICATE\nMIIB\n-----END CERTIFICATE-----\n",
+    );
+
+    let Err(DbError::ConnectionFailed(error)) = super::load_root_certificates(&root) else {
+        panic!("a malformed BEGIN line must reject the file");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("malformed PEM or X.509 certificate")
+    );
+}
+
+#[test]
+fn an_indented_end_marker_loads() {
+    let scratch = Scratch::new("indented_end");
+    let bundle = TEST_CA_PEM.replace("-----END CERTIFICATE-----", "  -----END CERTIFICATE-----");
+    let root = scratch.write("ca.pem", &bundle);
+
+    let certificates = super::load_root_certificates(&root).expect("the indented END should load");
+
+    assert_eq!(certificates.len(), 1);
+}
+
+#[test]
+fn tls13_rejects_rsa_pkcs1_and_sha1_schemes() {
+    use rustls::SignatureScheme;
+
+    for scheme in [
+        SignatureScheme::RSA_PKCS1_SHA1,
+        SignatureScheme::RSA_PKCS1_SHA256,
+        SignatureScheme::RSA_PKCS1_SHA384,
+        SignatureScheme::RSA_PKCS1_SHA512,
+    ] {
+        assert!(!super::tls13_scheme_allowed(scheme), "{scheme:?}");
+    }
+    for scheme in [
+        SignatureScheme::RSA_PSS_SHA256,
+        SignatureScheme::RSA_PSS_SHA384,
+        SignatureScheme::RSA_PSS_SHA512,
+        SignatureScheme::ECDSA_NISTP256_SHA256,
+        SignatureScheme::ED25519,
+    ] {
+        assert!(super::tls13_scheme_allowed(scheme), "{scheme:?}");
+    }
+}
+
+#[test]
+fn pinned_dns_names_reject_short_wildcards_and_handle_trailing_dots() {
+    assert!(!super::dns_name_matches("*.com", "evil.com"));
+    assert!(!super::dns_name_matches("*.a", "evil.a"));
+    assert!(!super::dns_name_matches("*.com.", "a.com."));
+    assert!(super::dns_name_matches("db.example.com", "db.example.com."));
+    assert!(super::dns_name_matches("*.example.com", "db.example.com."));
+    assert!(!super::dns_name_matches(
+        "localhost",
+        "localhost\0.evil.com"
+    ));
+    assert!(!super::dns_name_matches(
+        "localhost\0.evil.com",
+        "localhost"
+    ));
+}
+
+#[test]
+#[ignore = "requires the openssl command"]
+fn a_root_certificate_with_trailing_der_bytes_is_rejected() {
+    let scratch = Scratch::new("trailing_der");
+    let pem_path = scratch.write("ca.pem", TEST_CA_PEM);
+    let der_path = scratch.0.join("ca.der");
+    let b64_path = scratch.0.join("ca.b64");
+
+    let status = std::process::Command::new("openssl")
+        .args(["x509", "-in", &pem_path, "-outform", "DER", "-out"])
+        .arg(&der_path)
+        .status()
+        .expect("run openssl x509");
+    assert!(status.success());
+    {
+        use std::io::Write;
+        let mut der = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&der_path)
+            .expect("open DER file");
+        der.write_all(&[0]).expect("append a trailing byte");
+    }
+    let status = std::process::Command::new("openssl")
+        .args(["base64", "-in"])
+        .arg(&der_path)
+        .arg("-out")
+        .arg(&b64_path)
+        .status()
+        .expect("run openssl base64");
+    assert!(status.success());
+    let body = std::fs::read_to_string(&b64_path).expect("read base64 body");
+    let root = scratch.write(
+        "trailing.pem",
+        &format!("-----BEGIN CERTIFICATE-----\n{body}\n-----END CERTIFICATE-----\n"),
+    );
+
+    let result = super::load_root_certificates(&root);
+
+    assert!(
+        matches!(result, Err(DbError::ConnectionFailed(_))),
+        "trailing DER bytes must reject the certificate: {result:?}"
+    );
+}
+
+#[test]
+fn a_public_key_with_unused_bits_is_refused() {
+    use std::borrow::Cow;
+    use x509_parser::asn1_rs::{BitString, Oid};
+    use x509_parser::x509::{AlgorithmIdentifier, SubjectPublicKeyInfo};
+
+    let oid = Oid::from(&[1, 2, 840, 113549, 1, 1, 1]).expect("rsaEncryption OID");
+    let spki = SubjectPublicKeyInfo {
+        algorithm: AlgorithmIdentifier::new(oid, None),
+        subject_public_key: BitString {
+            unused_bits: 1,
+            data: Cow::Borrowed(&[0x01]),
+        },
+        raw: &[],
+    };
+
+    assert!(super::pinned_public_key(&spki).is_none());
+}
+
+#[test]
+fn a_client_certificate_with_the_old_x509_label_loads() {
+    let scratch = Scratch::new("client_x509_label");
+    let old_label = TEST_CA_PEM
+        .replace("BEGIN CERTIFICATE", "BEGIN X509 CERTIFICATE")
+        .replace("END CERTIFICATE", "END X509 CERTIFICATE");
+    let cert_path = scratch.write("client.pem", &old_label);
+    let key_path = scratch.write("client.key", TEST_CLIENT_KEY_PEM);
+    let files = super::PgTlsFiles {
+        client_cert_path: Some(cert_path),
+        client_key_path: Some(key_path),
+        ..Default::default()
+    };
+
+    let identity = super::load_client_identity(&files).expect("the old label should load");
+
+    assert!(identity.is_some());
+}
+
+#[test]
+fn a_client_certificate_without_a_certificate_block_is_rejected() {
+    let scratch = Scratch::new("client_no_cert");
+    let cert_path = scratch.write("client.pem", TEST_CLIENT_KEY_PEM);
+    let key_path = scratch.write("client.key", TEST_CLIENT_KEY_PEM);
+    let files = super::PgTlsFiles {
+        client_cert_path: Some(cert_path),
+        client_key_path: Some(key_path),
+        ..Default::default()
+    };
+
+    let Err(DbError::ConnectionFailed(error)) = super::load_client_identity(&files) else {
+        panic!("a file without a certificate must be rejected");
+    };
+
+    assert!(
+        error.to_string().contains("no PEM certificates found"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_client_certificate_with_a_broken_block_is_rejected() {
+    let scratch = Scratch::new("client_broken_cert");
+    let broken =
+        format!("{TEST_CA_PEM}-----BEGIN CERTIFICATE-----\nZm9v\n-----END CERTIFICATE-----\n");
+    let cert_path = scratch.write("client.pem", &broken);
+    let key_path = scratch.write("client.key", TEST_CLIENT_KEY_PEM);
+    let files = super::PgTlsFiles {
+        client_cert_path: Some(cert_path),
+        client_key_path: Some(key_path),
+        ..Default::default()
+    };
+
+    let Err(DbError::ConnectionFailed(error)) = super::load_client_identity(&files) else {
+        panic!("a broken certificate block must be rejected");
+    };
+
+    assert!(
+        error.to_string().contains("malformed PEM certificate"),
+        "{error}"
+    );
 }

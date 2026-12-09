@@ -117,7 +117,7 @@ pub(crate) fn render_filters_for_target(
                                 .ghost()
                                 .inline()
                                 .on_click(cx.listener(
-                                    move |this, _event, _window, cx| {
+                                    move |this, _event, window, cx| {
                                         this.add_predicate_for(
                                             target,
                                             vec![],
@@ -125,6 +125,9 @@ pub(crate) fn render_filters_for_target(
                                             "",
                                             cx,
                                         );
+                                        if !this.text_input_has_focus() {
+                                            this.focus_rail(window, cx);
+                                        }
                                     },
                                 )),
                             ),
@@ -140,8 +143,11 @@ pub(crate) fn render_filters_for_target(
                                 .ghost()
                                 .inline()
                                 .on_click(cx.listener(
-                                    move |this, _event, _window, cx| {
+                                    move |this, _event, window, cx| {
                                         this.add_group_for(target, vec![], cx);
+                                        if !this.text_input_has_focus() {
+                                            this.focus_rail(window, cx);
+                                        }
                                     },
                                 )),
                             ),
@@ -278,9 +284,10 @@ fn render_filter_group(
         },
     );
 
-    let link = |id: ElementId, label: String, enabled: bool| {
+    let link = |id: ElementId, debug: String, label: String, enabled: bool| {
         div()
             .id(id)
+            .debug_selector(move || debug.clone())
             .text_size(BuilderMetrics::LINK_FONT)
             .text_color(tint)
             .when(!enabled, |link| link.opacity(Fields::DISABLED_OPACITY))
@@ -298,11 +305,12 @@ fn render_filter_group(
                 "add-filter",
                 link(
                     path_id(&format!("{}-add-pred", prefix), &path_for_add_pred),
+                    path_debug(&format!("{}-add-pred", prefix), &path_for_add_pred),
                     datatab_i18n::t!("document.query_builder.filters.add_filter_link"),
                     !at_depth_cap,
                 )
                 .when(!at_depth_cap, |link| {
-                    link.on_click(cx.listener(move |this, _event, _window, cx| {
+                    link.on_click(cx.listener(move |this, _event, window, cx| {
                         this.add_predicate_for(
                             target,
                             path_for_add_pred.clone(),
@@ -310,6 +318,9 @@ fn render_filter_group(
                             "",
                             cx,
                         );
+                        if !this.text_input_has_focus() {
+                            this.focus_rail(window, cx);
+                        }
                     }))
                 }),
             ),
@@ -321,12 +332,16 @@ fn render_filter_group(
                 "add-group",
                 link(
                     path_id(&format!("{}-add-grp", prefix), &path_for_add_group),
+                    path_debug(&format!("{}-add-grp", prefix), &path_for_add_group),
                     datatab_i18n::t!("document.query_builder.filters.add_group_link"),
                     !at_depth_cap,
                 )
                 .when(!at_depth_cap, |link| {
-                    link.on_click(cx.listener(move |this, _event, _window, cx| {
+                    link.on_click(cx.listener(move |this, _event, window, cx| {
                         this.add_group_for(target, path_for_add_group.clone(), cx);
+                        if !this.text_input_has_focus() {
+                            this.focus_rail(window, cx);
+                        }
                     }))
                 }),
             ),
@@ -497,6 +512,13 @@ fn comparator_chip(dropdown: Entity<Dropdown>, _cx: &mut Context<QueryBuilderPan
         .w(BuilderMetrics::FILTER_COMPARATOR_WIDTH)
         .flex_shrink_0()
         .child(dropdown)
+}
+
+fn path_debug(prefix: &str, path: &[usize]) -> String {
+    std::iter::once(prefix.to_string())
+        .chain(path.iter().map(usize::to_string))
+        .collect::<Vec<_>>()
+        .join("-")
 }
 
 fn path_id(prefix: &str, path: &[usize]) -> ElementId {

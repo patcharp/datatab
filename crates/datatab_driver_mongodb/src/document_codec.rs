@@ -39,7 +39,7 @@ impl DocumentQueryCodec for MongoDocumentCodec {
         ensure_valid(spec)?;
 
         Ok(DocumentFindSlots {
-            filter: filter_document(&spec.filter)?.to_text(),
+            filter: filter_document(&spec.filter, false)?.to_text(),
             projection: projection_document(&spec.projection).to_text(),
             sort: sort_document(&spec.sort).to_text(),
             limit: spec.limit,
@@ -54,7 +54,7 @@ impl DocumentQueryCodec for MongoDocumentCodec {
         let mut stages = Vec::new();
 
         if !spec.filter.is_empty() {
-            stages.push(stage("$match", filter_document(&spec.filter)?));
+            stages.push(stage("$match", filter_document(&spec.filter, false)?));
         }
 
         if let Some(group) = &spec.group {
@@ -160,9 +160,12 @@ impl DocumentQueryCodec for MongoDocumentCodec {
         Some(("ObjectId(", ")"))
     }
 
-    /// The driver runs every 24-digit hexadecimal string as an ObjectId.
     fn object_id_hex_digits(&self) -> Option<usize> {
         Some(OBJECT_ID_HEX_DIGITS)
+    }
+
+    fn text_runs_as_object_id(&self, field_path: &str, text: &str) -> bool {
+        crate::driver::is_id_path(field_path) && is_object_id(text)
     }
 }
 
@@ -363,33 +366,33 @@ fn operator_of(key: &str) -> Option<DocumentOperator> {
 
 /// The filter document of a whole group: the find filter, a `$match` body or
 /// an `$elemMatch` body.
-fn filter_document(group: &DocumentFilterGroup) -> Result<Json, DbError> {
+fn filter_document(group: &DocumentFilterGroup, under_id: bool) -> Result<Json, DbError> {
     if group.is_empty() {
         return Ok(Json::Object(Vec::new()));
     }
 
     if group.combinator == DocumentCombinator::Or {
-        return Ok(Json::Object(vec![group_entry(group)?]));
+        return Ok(Json::Object(vec![group_entry(group, under_id)?]));
     }
 
     let mut entries = Vec::new();
     for child in &group.children {
-        entries.extend(node_entries(child)?);
+        entries.extend(node_entries(child, under_id)?);
     }
 
     let mut keys = HashSet::new();
     if entries.iter().all(|(key, _)| keys.insert(key.as_str())) {
         Ok(Json::Object(entries))
     } else {
-        Ok(Json::Object(vec![group_entry(group)?]))
+        Ok(Json::Object(vec![group_entry(group, under_id)?]))
     }
 }
 
-fn group_entry(group: &DocumentFilterGroup) -> Result<(String, Json), DbError> {
+fn group_entry(group: &DocumentFilterGroup, under_id: bool) -> Result<(String, Json), DbError> {
     let elements = group
         .children
         .iter()
-        .map(|child| node_entries(child).map(Json::Object))
+        .map(|child| node_entries(child, under_id).map(Json::Object))
         .collect::<Result<Vec<_>, _>>()?;
 
     Ok((
@@ -398,17 +401,25 @@ fn group_entry(group: &DocumentFilterGroup) -> Result<(String, Json), DbError> {
     ))
 }
 
-fn node_entries(node: &DocumentFilterNode) -> Result<Vec<(String, Json)>, DbError> {
+fn node_entries(node: &DocumentFilterNode, under_id: bool) -> Result<Vec<(String, Json)>, DbError> {
     match node {
-        DocumentFilterNode::Condition(condition) => condition_entries(condition),
-        DocumentFilterNode::Group(group) => Ok(vec![group_entry(group)?]),
+        DocumentFilterNode::Condition(condition) => condition_entries(condition, under_id),
+        DocumentFilterNode::Group(group) => Ok(vec![group_entry(group, under_id)?]),
     }
 }
 
 /// A condition on a field is one `path: test` entry. A condition without a
 /// path (inside `$elemMatch`) contributes its operator entries directly.
-fn condition_entries(condition: &DocumentCondition) -> Result<Vec<(String, Json)>, DbError> {
-    let operand = value_json(&condition.value)?;
+fn condition_entries(
+    condition: &DocumentCondition,
+    parent_under_id: bool,
+) -> Result<Vec<(String, Json)>, DbError> {
+    let under_id = if condition.path.is_empty() {
+        parent_under_id
+    } else {
+        crate::driver::is_id_path(&condition.path)
+    };
+    let operand = value_json(&condition.value, under_id)?;
     let operator = condition.operator;
 
     if condition.path.is_empty() {
@@ -426,10 +437,10 @@ fn condition_entries(condition: &DocumentCondition) -> Result<Vec<(String, Json)
     Ok(vec![(condition.path.clone(), test)])
 }
 
-fn value_json(value: &DocumentValue) -> Result<Json, DbError> {
+fn value_json(value: &DocumentValue, under_id: bool) -> Result<Json, DbError> {
     match value {
         DocumentValue::String(text) => {
-            ensure_not_object_id_text(text)?;
+            ensure_not_object_id_text(text, under_id)?;
             Ok(Json::string(text.clone()))
         }
         DocumentValue::Integer(number) => Ok(Json::Number((*number).into())),
@@ -451,7 +462,8 @@ fn value_json(value: &DocumentValue) -> Result<Json, DbError> {
             Ok(Json::object("$oid", Json::string(hex.clone())))
         }
         DocumentValue::Regex { pattern, options } => {
-            ensure_not_object_id_text(pattern)?;
+            ensure_not_object_id_text(pattern, under_id)?;
+            ensure_not_object_id_text(options, under_id)?;
             let mut entries = vec![("$regex".to_string(), Json::string(pattern.clone()))];
             if !options.is_empty() {
                 entries.push(("$options".to_string(), Json::string(options.clone())));
@@ -460,10 +472,10 @@ fn value_json(value: &DocumentValue) -> Result<Json, DbError> {
         }
         DocumentValue::List(items) => items
             .iter()
-            .map(value_json)
+            .map(|item| value_json(item, under_id))
             .collect::<Result<Vec<_>, _>>()
             .map(Json::Array),
-        DocumentValue::Nested(group) => filter_document(group),
+        DocumentValue::Nested(group) => filter_document(group, under_id),
     }
 }
 
@@ -471,10 +483,9 @@ fn is_object_id(hex: &str) -> bool {
     hex.len() == OBJECT_ID_HEX_DIGITS && hex.chars().all(|character| character.is_ascii_hexdigit())
 }
 
-/// The driver runs every 24-digit hexadecimal JSON string as an ObjectId, so
-/// such a string cannot be sent as text.
-fn ensure_not_object_id_text(text: &str) -> Result<(), DbError> {
-    if is_object_id(text) {
+fn ensure_not_object_id_text(text: &str, under_id: bool) -> Result<(), DbError> {
+    let path = if under_id { "_id" } else { "" };
+    if MongoDocumentCodec.text_runs_as_object_id(path, text) {
         return Err(DbError::query_failed(format!(
             "`{text}` would run as an ObjectId, not as text; use an ObjectId value instead"
         )));
@@ -636,7 +647,7 @@ fn parse_filter_slot(text: &str, clauses: &mut Vec<UnrepresentableClause>) -> Do
             DocumentFilterGroup::default()
         }
         SlotDocument::Entries(entries) => {
-            let (group, rejected) = parse_filter_entries(&entries, PathScope::Document);
+            let (group, rejected) = parse_filter_entries(&entries, PathScope::Document, false);
             clauses.extend(
                 rejected
                     .into_iter()
@@ -662,6 +673,7 @@ enum PathScope {
 fn parse_filter_entries(
     entries: &[(String, Json)],
     scope: PathScope,
+    under_id: bool,
 ) -> (DocumentFilterGroup, Vec<Json>) {
     if let [(key, Json::Array(elements))] = entries
         && let Some(combinator) = combinator_of(key)
@@ -670,7 +682,7 @@ fn parse_filter_entries(
         let mut rejected = Vec::new();
 
         for element in elements {
-            match parse_element(element, scope) {
+            match parse_element(element, scope, under_id) {
                 Ok(node) => children.push(node),
                 Err(()) => rejected.push(element.clone()),
             }
@@ -690,7 +702,7 @@ fn parse_filter_entries(
     let mut rejected = Vec::new();
 
     for (key, value) in entries {
-        match parse_entry(key, value, entries, scope) {
+        match parse_entry(key, value, entries, scope, under_id) {
             Ok(nodes) => children.extend(nodes),
             Err(()) => rejected.push(Json::object(key, value.clone())),
         }
@@ -703,7 +715,11 @@ fn parse_filter_entries(
 }
 
 /// One element of an `$and` / `$or` array, read completely or not at all.
-fn parse_element(element: &Json, scope: PathScope) -> Result<DocumentFilterNode, ()> {
+fn parse_element(
+    element: &Json,
+    scope: PathScope,
+    under_id: bool,
+) -> Result<DocumentFilterNode, ()> {
     let Json::Object(entries) = element else {
         return Err(());
     };
@@ -711,13 +727,13 @@ fn parse_element(element: &Json, scope: PathScope) -> Result<DocumentFilterNode,
     if let [(key, value)] = entries.as_slice()
         && combinator_of(key).is_some()
     {
-        return parse_entry(key, value, entries, scope)?
+        return parse_entry(key, value, entries, scope, under_id)?
             .into_iter()
             .next()
             .ok_or(());
     }
 
-    let (mut group, rejected) = parse_filter_entries(entries, scope);
+    let (mut group, rejected) = parse_filter_entries(entries, scope, under_id);
     if !rejected.is_empty() || group.is_empty() {
         return Err(());
     }
@@ -734,6 +750,7 @@ fn parse_entry(
     value: &Json,
     siblings: &[(String, Json)],
     scope: PathScope,
+    under_id: bool,
 ) -> Result<Vec<DocumentFilterNode>, ()> {
     if let Some(combinator) = combinator_of(key) {
         let Json::Array(elements) = value else {
@@ -742,7 +759,7 @@ fn parse_entry(
 
         let children = elements
             .iter()
-            .map(|element| parse_element(element, scope))
+            .map(|element| parse_element(element, scope, under_id))
             .collect::<Result<Vec<_>, _>>()?;
         if children.is_empty() {
             return Err(());
@@ -758,7 +775,7 @@ fn parse_entry(
             return Err(());
         }
 
-        let condition = parse_operator("", key, value, siblings)?;
+        let condition = parse_operator("", key, value, siblings, under_id)?;
         return Ok(condition
             .map(DocumentFilterNode::Condition)
             .into_iter()
@@ -780,7 +797,9 @@ fn parse_field(path: &str, test: &Json) -> Result<Vec<DocumentFilterNode>, ()> {
 
         let mut nodes = Vec::new();
         for (key, operand) in entries {
-            if let Some(condition) = parse_operator(path, key, operand, entries)? {
+            if let Some(condition) =
+                parse_operator(path, key, operand, entries, crate::driver::is_id_path(path))?
+            {
                 nodes.push(DocumentFilterNode::Condition(condition));
             }
         }
@@ -792,7 +811,10 @@ fn parse_field(path: &str, test: &Json) -> Result<Vec<DocumentFilterNode>, ()> {
         return Ok(nodes);
     }
 
-    Ok(vec![equality(path, parse_value(test)?)?])
+    Ok(vec![equality(
+        path,
+        parse_value(test, crate::driver::is_id_path(path))?,
+    )?])
 }
 
 fn equality(path: &str, value: DocumentValue) -> Result<DocumentFilterNode, ()> {
@@ -814,6 +836,7 @@ fn parse_operator(
     key: &str,
     operand: &Json,
     siblings: &[(String, Json)],
+    under_id: bool,
 ) -> Result<Option<DocumentCondition>, ()> {
     let has_sibling = |name: &str| siblings.iter().any(|(sibling, _)| sibling == name);
 
@@ -832,7 +855,7 @@ fn parse_operator(
             let Json::String(pattern) = operand else {
                 return Err(());
             };
-            if is_object_id(pattern) {
+            if under_id && is_object_id(pattern) {
                 return Err(());
             }
 
@@ -841,6 +864,10 @@ fn parse_operator(
                 Some((_, Json::String(options))) => options.clone(),
                 Some(_) => return Err(()),
             };
+
+            if under_id && is_object_id(&options) {
+                return Err(());
+            }
 
             DocumentValue::Regex {
                 pattern: pattern.clone(),
@@ -852,14 +879,14 @@ fn parse_operator(
                 return Err(());
             };
 
-            let (group, rejected) = parse_filter_entries(body, PathScope::Element);
+            let (group, rejected) = parse_filter_entries(body, PathScope::Element, under_id);
             if !rejected.is_empty() || group.is_empty() {
                 return Err(());
             }
 
             DocumentValue::Nested(group)
         }
-        _ => parse_value(operand)?,
+        _ => parse_value(operand, under_id)?,
     };
 
     if !operator.accepts(&value) {
@@ -869,7 +896,7 @@ fn parse_operator(
     Ok(Some(DocumentCondition::new(path, operator, value)))
 }
 
-fn parse_value(json: &Json) -> Result<DocumentValue, ()> {
+fn parse_value(json: &Json, under_id: bool) -> Result<DocumentValue, ()> {
     match json {
         Json::Null => Ok(DocumentValue::Null),
         Json::Bool(value) => Ok(DocumentValue::Bool(*value)),
@@ -877,11 +904,13 @@ fn parse_value(json: &Json) -> Result<DocumentValue, ()> {
             Some(integer) => Ok(DocumentValue::Integer(integer)),
             None => number.as_f64().map(DocumentValue::Decimal).ok_or(()),
         },
-        Json::String(text) if is_object_id(text) => Ok(DocumentValue::ObjectId(text.clone())),
+        Json::String(text) if under_id && is_object_id(text) => {
+            Ok(DocumentValue::ObjectId(text.clone()))
+        }
         Json::String(text) => Ok(DocumentValue::String(text.clone())),
         Json::Array(items) => items
             .iter()
-            .map(parse_value)
+            .map(|item| parse_value(item, under_id))
             .collect::<Result<Vec<_>, _>>()
             .map(DocumentValue::List),
         Json::Object(entries) => extended_value(entries)?.ok_or(()),
@@ -1640,67 +1669,135 @@ mod tests {
     }
 
     #[test]
-    fn hexadecimal_strings_read_as_the_object_ids_the_driver_runs() {
-        let parsed = MongoDocumentCodec.parse_find(&slots(
-            &format!(
-                r#"{{"owner": "{OBJECT_ID}", "tags": {{"$in": ["{OBJECT_ID}", "x"]}}, "refs": {{"$all": ["{OBJECT_ID}"]}}, "n": {{"$nin": ["{OBJECT_ID}"]}}}}"#
-            ),
-            "",
-            "",
-        ));
-        let object_id = || DocumentValue::ObjectId(OBJECT_ID.to_string());
+    fn hexadecimal_strings_follow_id_paths_when_read_and_written() {
+        let codec = MongoDocumentCodec;
+        assert!(codec.text_runs_as_object_id("author._id", OBJECT_ID));
+        assert!(!codec.text_runs_as_object_id("author.id", OBJECT_ID));
+        assert!(!codec.text_runs_as_object_id("_id", "not-hex"));
 
+        let filter = format!(
+            r#"{{"owner": "{OBJECT_ID}", "_id": {{"$in": ["{OBJECT_ID}"]}}, "code": {{"$regex": "{OBJECT_ID}"}}}}"#
+        );
+        let parsed = codec.parse_find(&slots(&filter, "", ""));
         assert!(parsed.is_complete(), "{:?}", parsed.unrepresentable);
         assert_eq!(
             parsed.spec.filter,
             group(
                 DocumentCombinator::And,
                 vec![
-                    condition("owner", Eq, object_id()),
+                    condition("owner", Eq, text(OBJECT_ID)),
                     condition(
-                        "tags",
+                        "_id",
                         In,
-                        DocumentValue::List(vec![object_id(), text("x")])
+                        DocumentValue::List(vec![DocumentValue::ObjectId(OBJECT_ID.to_string())])
                     ),
-                    condition("refs", All, DocumentValue::List(vec![object_id()])),
-                    condition("n", Nin, DocumentValue::List(vec![object_id()])),
+                    condition(
+                        "code",
+                        Regex,
+                        DocumentValue::Regex {
+                            pattern: OBJECT_ID.to_string(),
+                            options: String::new()
+                        }
+                    ),
                 ]
             )
         );
+        assert!(codec.render_find(&parsed.spec).is_ok());
 
-        let filter = format!(r#"{{"code": {{"$regex": "{OBJECT_ID}"}}}}"#);
-        let parsed = MongoDocumentCodec.parse_find(&slots(&filter, "", ""));
-        assert!(parsed.spec.filter.is_empty());
-        assert_eq!(
-            parsed.unrepresentable,
-            vec![clause(DocumentSlot::Filter, &filter)]
-        );
+        for path in ["_id", "author._id"] {
+            for value in [
+                text(OBJECT_ID),
+                DocumentValue::List(vec![text(OBJECT_ID)]),
+                DocumentValue::Regex {
+                    pattern: OBJECT_ID.to_string(),
+                    options: String::new(),
+                },
+            ] {
+                let operator = match value {
+                    DocumentValue::List(_) => In,
+                    DocumentValue::Regex { .. } => Regex,
+                    _ => Eq,
+                };
+                let error = codec
+                    .render_find(&find_all(vec![condition(path, operator, value)]))
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains("would run as an ObjectId"), "{error}");
+            }
+        }
+        let parsed = codec.parse_find(&slots(
+            &format!(r#"{{"_id": {{"$regex": "{OBJECT_ID}"}}}}"#),
+            "",
+            "",
+        ));
+        assert!(!parsed.is_complete());
     }
 
     #[test]
-    fn hexadecimal_strings_cannot_be_rendered_as_strings() {
-        let codec = MongoDocumentCodec;
+    fn codec_and_bridge_agree_for_nested_groups_and_lists() {
+        let nested = DocumentValue::Nested(group(
+            DocumentCombinator::Or,
+            vec![
+                condition("note", In, DocumentValue::List(vec![text(OBJECT_ID)])),
+                condition("_id", Eq, DocumentValue::ObjectId(OBJECT_ID.to_string())),
+            ],
+        ));
+        let spec = find_all(vec![condition("items", ElemMatch, nested)]);
+        let rendered = assert_round_trip(&spec);
+        let json = datatab_core::parse_relaxed_json(&rendered.filter).unwrap();
+        let bson = crate::driver::json_to_bson_doc(&json).unwrap();
+        let branches = bson
+            .get_document("items")
+            .unwrap()
+            .get_document("$elemMatch")
+            .unwrap()
+            .get_array("$or")
+            .unwrap();
+        let list = branches[0]
+            .as_document()
+            .unwrap()
+            .get_document("note")
+            .unwrap()
+            .get_array("$in")
+            .unwrap();
+        assert_eq!(list[0], bson::Bson::String(OBJECT_ID.to_string()));
+        assert_eq!(
+            branches[1].as_document().unwrap().get("_id"),
+            Some(&bson::Bson::ObjectId(
+                bson::oid::ObjectId::parse_str(OBJECT_ID).unwrap()
+            ))
+        );
 
-        let as_string = find_all(vec![condition("code", Eq, text(OBJECT_ID))]);
-        let error = codec.render_find(&as_string).unwrap_err().to_string();
-        assert!(error.contains("ObjectId"), "{error}");
-
-        let in_list = find_all(vec![condition(
-            "code",
-            In,
-            DocumentValue::List(vec![text(OBJECT_ID)]),
-        )]);
-        assert!(codec.render_find(&in_list).is_err());
-
-        let as_pattern = find_all(vec![condition(
-            "code",
-            Regex,
-            DocumentValue::Regex {
-                pattern: OBJECT_ID.to_string(),
-                options: String::new(),
-            },
-        )]);
-        assert!(codec.render_find(&as_pattern).is_err());
+        let nested = DocumentValue::Nested(group(
+            DocumentCombinator::And,
+            vec![condition(
+                "",
+                In,
+                DocumentValue::List(vec![text(OBJECT_ID)]),
+            )],
+        ));
+        assert!(
+            MongoDocumentCodec
+                .render_find(&find_all(vec![condition("_id", ElemMatch, nested)]))
+                .is_err()
+        );
+        let parsed = MongoDocumentCodec.parse_find(&slots(
+            &format!(r#"{{"_id": {{"$elemMatch": {{"$in": ["{OBJECT_ID}"]}}}}}}"#),
+            "",
+            "",
+        ));
+        assert!(parsed.is_complete());
+        let rendered = MongoDocumentCodec.render_find(&parsed.spec).unwrap();
+        let json = datatab_core::parse_relaxed_json(&rendered.filter).unwrap();
+        let bson = crate::driver::json_to_bson_doc(&json).unwrap();
+        let list = bson
+            .get_document("_id")
+            .unwrap()
+            .get_document("$elemMatch")
+            .unwrap()
+            .get_array("$in")
+            .unwrap();
+        assert!(matches!(list[0], bson::Bson::ObjectId(_)));
     }
 
     #[test]

@@ -20,8 +20,10 @@ Every script below:
 Prerequisites on Ubuntu 24.04 or Debian 13:
 
 ```bash
-sudo apt-get install -y mold cmake pkg-config libssl-dev libdbus-1-dev libxkbcommon-dev libxkbcommon-x11-dev libpipewire-0.3-dev libgbm-dev libegl-dev libxcb-randr0-dev libclang-dev libfontconfig1-dev libvulkan-dev
+sudo apt-get install -y mold cmake pkg-config libssl-dev libdbus-1-dev libxkbcommon-dev libxkbcommon-x11-dev libpipewire-0.3-dev libgbm-dev libegl-dev libxcb-randr0-dev libclang-dev libfontconfig1-dev libvulkan-dev libwayland-dev libx11-xcb-dev libxcb-shape0-dev libxcb-xfixes0-dev xvfb xdotool
 ```
+
+`xvfb` and `xdotool` are for UI checks (UI automation); the build does not need them. The list was checked on Ubuntu 26.04 by compiling the UI crates. The Wayland and XCB packages at the end of the list have not been checked on Ubuntu 24.04 or Debian 13.
 
 Other distributions need the same libraries under their own package names. `mold` is required: `.cargo/config.toml` links every Linux build with it. For the `.deb` you also need `readelf` (`sudo apt-get install -y binutils`), `envsubst` (`sudo apt-get install -y gettext-base`) and Docker for the pinned nfpm container used by default. Install Docker with `sudo apt-get install -y docker.io` and add yourself to the `docker` group. To use a local `nfpm` instead, install it from [nfpm.goreleaser.com/install](https://nfpm.goreleaser.com/install/) and set `DATATAB_NFPM_LOCAL=1`. The package is amd64 only, so `--deb` fails on a binary that is not x86_64.
 

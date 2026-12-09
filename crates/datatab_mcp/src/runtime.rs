@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 
-use datatab_approval::{ApprovalService, ExecutionPlan, PendingExecutionStore};
+use datatab_approval::{
+    ApprovalDecision, ApprovalService, ExecutionPlan, PendingExecution, PendingExecutionStore,
+};
 use datatab_audit::AuditService;
 use datatab_core::observability::{
     EventCategory, EventOrigin, EventOutcome, EventRecord, EventSeverity,
@@ -399,44 +401,27 @@ impl McpRuntime {
         approver_actor_id: &str,
         origin: EventOrigin,
     ) -> Result<ApprovalOutcome, GovernanceError> {
+        // Keep the runtime's pre-read answer (#621): a request that is already
+        // decided or expired is reported as absent. The transaction below still
+        // makes the actual decision and supplies the entry its audit row describes.
         let pending = approval_handler::get_pending_execution(&self.approval_service, pending_id)
             .map_err(|error| GovernanceError::Operation(error.to_string()))?;
-        let replay_plan = &pending.plan;
+        let id = pending.id;
 
-        let ts_ms = now_epoch_ms();
-        let event = EventRecord::new(
-            ts_ms,
-            EventSeverity::Info,
-            EventCategory::Mcp,
-            EventOutcome::Success,
-        )
-        .with_typed_action(MCP_APPROVE_EXECUTION)
-        .with_origin(origin)
-        .with_summary(format!(
-            "MCP execution approved: tool={} requester={} approver={}",
-            replay_plan.tool_id, replay_plan.actor_id, approver_actor_id
-        ))
-        .with_actor_id(approver_actor_id)
-        .with_object_ref("pending_execution", pending_id)
-        .with_connection_context(
-            &replay_plan.connection_id,
-            "", // database_name not available
-            "", // driver_id not available
-        )
-        .with_details_json(
-            serde_json::json!({
-                "requested_by": replay_plan.actor_id,
-                "approved_by": approver_actor_id,
-                "tool_id": replay_plan.tool_id,
-            })
-            .to_string(),
-        );
-
-        approval_handler::approve_execution(&mut self.approval_service, pending_id)
+        let (_, recorded) = self
+            .audit_service
+            .decide_and_record(
+                &mut self.approval_service,
+                id,
+                ApprovalDecision::Approve,
+                None,
+                |decided| build_approval_event(decided, pending_id, approver_actor_id, origin),
+            )
             .map_err(|error| GovernanceError::Operation(error.to_string()))?;
 
-        let recorded = self.record_audit_event(event)?;
-
+        if recorded.id.is_some() {
+            self.push_event(McpRuntimeEvent::AuditAppended);
+        }
         self.push_event(McpRuntimeEvent::PendingExecutionsUpdated);
 
         Ok(self.approval_outcome_from_recorded(recorded, "approved"))
@@ -470,52 +455,36 @@ impl McpRuntime {
         reason: Option<&str>,
         origin: EventOrigin,
     ) -> Result<ApprovalOutcome, GovernanceError> {
+        // Keep the runtime's pre-read answer (#621); the decision transaction
+        // below still decides and supplies the entry the audit row describes.
         let pending = approval_handler::get_pending_execution(&self.approval_service, pending_id)
             .map_err(|error| GovernanceError::Operation(error.to_string()))?;
-        let pending_plan = &pending.plan;
+        let id = pending.id;
         let given_reason = datatab_approval::normalize_rejection_reason(reason);
         let rejection_reason = given_reason.as_deref().unwrap_or("rejected by approver");
 
-        let ts_ms = now_epoch_ms();
-        let event = EventRecord::new(
-            ts_ms,
-            EventSeverity::Warn,
-            EventCategory::Mcp,
-            EventOutcome::Failure,
-        )
-        .with_typed_action(MCP_REJECT_EXECUTION)
-        .with_origin(origin)
-        .with_summary(format!(
-            "MCP execution rejected: tool={} requester={} rejector={}",
-            pending_plan.tool_id, pending_plan.actor_id, rejector_actor_id
-        ))
-        .with_actor_id(rejector_actor_id)
-        .with_object_ref("pending_execution", pending_id)
-        .with_connection_context(
-            &pending_plan.connection_id,
-            "", // database_name not available
-            "", // driver_id not available
-        )
-        .with_error("rejected", rejection_reason)
-        .with_details_json(
-            serde_json::json!({
-                "requested_by": pending_plan.actor_id,
-                "rejected_by": rejector_actor_id,
-                "tool_id": pending_plan.tool_id,
-                "reason": rejection_reason,
-            })
-            .to_string(),
-        );
+        let (_, recorded) = self
+            .audit_service
+            .decide_and_record(
+                &mut self.approval_service,
+                id,
+                ApprovalDecision::Reject,
+                given_reason.as_deref(),
+                |decided| {
+                    build_rejection_event(
+                        decided,
+                        pending_id,
+                        rejector_actor_id,
+                        rejection_reason,
+                        origin,
+                    )
+                },
+            )
+            .map_err(|error| GovernanceError::Operation(error.to_string()))?;
 
-        let recorded = self.record_audit_event(event)?;
-
-        approval_handler::reject_execution(
-            &mut self.approval_service,
-            pending_id,
-            given_reason.as_deref(),
-        )
-        .map_err(|error| GovernanceError::Operation(error.to_string()))?;
-
+        if recorded.id.is_some() {
+            self.push_event(McpRuntimeEvent::AuditAppended);
+        }
         self.push_event(McpRuntimeEvent::PendingExecutionsUpdated);
 
         Ok(self.approval_outcome_from_recorded(recorded, "rejected"))
@@ -636,19 +605,6 @@ impl McpRuntime {
         }
     }
 
-    fn record_audit_event(&mut self, event: EventRecord) -> Result<EventRecord, GovernanceError> {
-        let recorded = self
-            .audit_service
-            .record(event)
-            .map_err(|error| GovernanceError::Operation(error.to_string()))?;
-
-        if recorded.id.is_some() {
-            self.push_event(McpRuntimeEvent::AuditAppended);
-        }
-
-        Ok(recorded)
-    }
-
     fn approval_outcome_from_recorded(
         &self,
         recorded: EventRecord,
@@ -661,6 +617,83 @@ impl McpRuntime {
             timestamp_ms: recorded.ts_ms,
         }
     }
+}
+
+fn build_approval_event(
+    decided: &PendingExecution,
+    pending_id: &str,
+    approver_actor_id: &str,
+    origin: EventOrigin,
+) -> EventRecord {
+    let plan = &decided.plan;
+    let ts_ms = now_epoch_ms();
+    EventRecord::new(
+        ts_ms,
+        EventSeverity::Info,
+        EventCategory::Mcp,
+        EventOutcome::Success,
+    )
+    .with_typed_action(MCP_APPROVE_EXECUTION)
+    .with_origin(origin)
+    .with_summary(format!(
+        "MCP execution approved: tool={} requester={} approver={}",
+        plan.tool_id, plan.actor_id, approver_actor_id
+    ))
+    .with_actor_id(approver_actor_id)
+    .with_object_ref("pending_execution", pending_id)
+    .with_connection_context(
+        &plan.connection_id,
+        "", // database_name not available
+        "", // driver_id not available
+    )
+    .with_details_json(
+        serde_json::json!({
+            "requested_by": plan.actor_id,
+            "approved_by": approver_actor_id,
+            "tool_id": plan.tool_id,
+        })
+        .to_string(),
+    )
+}
+
+fn build_rejection_event(
+    decided: &PendingExecution,
+    pending_id: &str,
+    rejector_actor_id: &str,
+    rejection_reason: &str,
+    origin: EventOrigin,
+) -> EventRecord {
+    let plan = &decided.plan;
+    let ts_ms = now_epoch_ms();
+    EventRecord::new(
+        ts_ms,
+        EventSeverity::Warn,
+        EventCategory::Mcp,
+        EventOutcome::Failure,
+    )
+    .with_typed_action(MCP_REJECT_EXECUTION)
+    .with_origin(origin)
+    .with_summary(format!(
+        "MCP execution rejected: tool={} requester={} rejector={}",
+        plan.tool_id, plan.actor_id, rejector_actor_id
+    ))
+    .with_actor_id(rejector_actor_id)
+    .with_object_ref("pending_execution", pending_id)
+    .with_connection_context(
+        &plan.connection_id,
+        "", // database_name not available
+        "", // driver_id not available
+    )
+    .with_error("rejected", rejection_reason)
+    .with_details_json(
+        serde_json::json!({
+            "requested_by": plan.actor_id,
+            "rejected_by": rejector_actor_id,
+            "tool_id": plan.tool_id,
+            "reason": rejection_reason,
+        })
+        .to_string(),
+    )
 }
 
 /// Approval gate backed by the runtime's pending execution queue.
@@ -720,6 +753,8 @@ fn now_epoch_ms() -> i64 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use datatab_core::observability::{
         EventCategory,
         actions::{MCP_APPROVE_EXECUTION, MCP_REJECT_EXECUTION},
@@ -733,17 +768,167 @@ mod tests {
         ConnectionPolicyAssignmentDto, McpGovernanceService, ToolPolicyDto, TrustedClientDto,
     };
 
-    use datatab_approval::InMemoryPendingExecutionStore;
+    use datatab_approval::{
+        ApprovalDecision, ExecutionPlan, InMemoryPendingExecutionStore, PendingExecution,
+        PendingExecutionStore, PendingStoreError,
+    };
+    use uuid::Uuid;
 
     use super::{GovernanceError, McpRuntime, McpRuntimeEvent};
 
-    fn runtime_for_tests(file_name: &str) -> McpRuntime {
+    fn audit_path_for_tests(file_name: &str) -> std::path::PathBuf {
         let path = datatab_audit::temp_sqlite_path(file_name);
         let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    fn runtime_for_tests(file_name: &str) -> McpRuntime {
+        let path = audit_path_for_tests(file_name);
         let audit = datatab_audit::AuditService::new_sqlite(&path)
             .expect("audit service should initialize for runtime tests");
 
         McpRuntime::new(audit, Box::new(InMemoryPendingExecutionStore::default()))
+    }
+
+    fn sqlite_runtime_for_tests(rt: &datatab_storage::StorageRuntime) -> McpRuntime {
+        let (repo, store, writer) = rt
+            .audit_and_pending_executions()
+            .expect("the unified audit and pending store should open");
+        let audit =
+            datatab_audit::AuditService::from_repository(repo, rt.datatab_db_path().to_path_buf())
+                .with_decision_writer(writer);
+
+        McpRuntime::new(audit, Box::new(store))
+    }
+
+    const FAIL_AUDIT_INSERT_TRIGGER: &str = "CREATE TRIGGER fail_audit_insert
+         BEFORE INSERT ON aud_audit_events
+         BEGIN
+             SELECT RAISE(ABORT, 'audit write failed');
+         END;";
+
+    fn fail_audit_inserts(rt: &datatab_storage::StorageRuntime) {
+        rt.datatab_db()
+            .execute_batch(FAIL_AUDIT_INSERT_TRIGGER)
+            .expect("fail-audit trigger should be created");
+    }
+
+    fn fail_audit_inserts_at(path: &std::path::Path) {
+        let conn = datatab_storage::sqlite::open_database(path)
+            .expect("audit database should open for the trigger");
+        conn.execute_batch(FAIL_AUDIT_INSERT_TRIGGER)
+            .expect("fail-audit trigger should be created");
+    }
+
+    fn drop_fail_audit_trigger(rt: &datatab_storage::StorageRuntime) {
+        rt.datatab_db()
+            .execute_batch("DROP TRIGGER fail_audit_insert")
+            .expect("fail-audit trigger should be dropped");
+    }
+
+    fn pending_plan() -> ExecutionPlan {
+        ExecutionPlan {
+            connection_id: "conn-a".to_string(),
+            actor_id: "agent-a".to_string(),
+            tool_id: "delete_rows".to_string(),
+            classification: ExecutionClassification::Write,
+            payload: serde_json::json!({ "sql": "DELETE FROM users" }),
+        }
+    }
+
+    /// Serves the queue as it was before another process decided the row, so
+    /// a rejection can pass its pre-read and still lose the decision.
+    struct StaleListPendingStore {
+        inner: Arc<Mutex<Box<dyn PendingExecutionStore>>>,
+        stale_list: Mutex<Option<Vec<PendingExecution>>>,
+    }
+
+    impl StaleListPendingStore {
+        fn new(
+            inner: Arc<Mutex<Box<dyn PendingExecutionStore>>>,
+            stale_list: Vec<PendingExecution>,
+        ) -> Self {
+            Self {
+                inner,
+                stale_list: Mutex::new(Some(stale_list)),
+            }
+        }
+
+        fn lock_inner(
+            &self,
+        ) -> Result<std::sync::MutexGuard<'_, Box<dyn PendingExecutionStore>>, PendingStoreError>
+        {
+            self.inner
+                .lock()
+                .map_err(|error| PendingStoreError::Backend(error.to_string()))
+        }
+
+        fn lock_stale_list(
+            &self,
+        ) -> Result<std::sync::MutexGuard<'_, Option<Vec<PendingExecution>>>, PendingStoreError>
+        {
+            self.stale_list
+                .lock()
+                .map_err(|error| PendingStoreError::Backend(error.to_string()))
+        }
+    }
+
+    impl PendingExecutionStore for StaleListPendingStore {
+        fn create_pending(
+            &mut self,
+            plan: &ExecutionPlan,
+            expires_at: Option<i64>,
+        ) -> Result<PendingExecution, PendingStoreError> {
+            self.lock_inner()?.create_pending(plan, expires_at)
+        }
+
+        fn get_pending(&self, id: Uuid) -> Result<Option<PendingExecution>, PendingStoreError> {
+            self.lock_inner()?.get_pending(id)
+        }
+
+        fn get_execution(&self, id: Uuid) -> Result<Option<PendingExecution>, PendingStoreError> {
+            self.lock_inner()?.get_execution(id)
+        }
+
+        fn decide(
+            &mut self,
+            id: Uuid,
+            decision: ApprovalDecision,
+            rejection_reason: Option<&str>,
+        ) -> Result<Option<PendingExecution>, PendingStoreError> {
+            self.lock_inner()?.decide(id, decision, rejection_reason)
+        }
+
+        fn decide_atomic(
+            &mut self,
+            id: Uuid,
+            decision: ApprovalDecision,
+            rejection_reason: Option<&str>,
+            before_commit: &mut dyn FnMut(&PendingExecution) -> Result<(), PendingStoreError>,
+        ) -> Result<Option<PendingExecution>, PendingStoreError> {
+            self.lock_inner()?
+                .decide_atomic(id, decision, rejection_reason, before_commit)
+        }
+
+        fn list_pending(&self) -> Result<Vec<PendingExecution>, PendingStoreError> {
+            let mut stale = self.lock_stale_list()?;
+            if let Some(list) = stale.take() {
+                return Ok(list);
+            }
+            drop(stale);
+            self.lock_inner()?.list_pending()
+        }
+
+        fn consume_approved(
+            &mut self,
+            plan: &ExecutionPlan,
+        ) -> Result<Option<PendingExecution>, PendingStoreError> {
+            self.lock_inner()?.consume_approved(plan)
+        }
+
+        fn purge_terminal_and_expired(&mut self, now_ms: i64) -> Result<usize, PendingStoreError> {
+            self.lock_inner()?.purge_terminal_and_expired(now_ms)
+        }
     }
 
     #[test]
@@ -988,6 +1173,75 @@ mod tests {
         assert!(rejected.rejection_reason.is_none());
     }
 
+    /// A rejection whose pre-read saw the row pending, but whose decision lost
+    /// to another process, must not leave an audit row for a rejection that
+    /// never happened.
+    #[test]
+    fn a_losing_rejection_is_not_audited() {
+        let inner: Arc<Mutex<Box<dyn PendingExecutionStore>>> = Arc::new(Mutex::new(Box::new(
+            InMemoryPendingExecutionStore::default(),
+        )));
+        let pending = inner
+            .lock()
+            .expect("store lock")
+            .create_pending(&pending_plan(), Some(i64::MAX))
+            .expect("create_pending should succeed");
+
+        let store = StaleListPendingStore::new(inner.clone(), vec![pending.clone()]);
+        let path = datatab_audit::temp_sqlite_path("datatab-mcp-runtime-losing-rejection.sqlite");
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("failed to remove {}: {error}", path.display()),
+        }
+        let audit = datatab_audit::AuditService::new_sqlite(&path)
+            .expect("audit service should initialize for runtime tests");
+        let mut runtime = McpRuntime::new(audit, Box::new(store));
+
+        // The other process decides the row after this runtime read the queue.
+        inner
+            .lock()
+            .expect("store lock")
+            .decide(
+                pending.id,
+                ApprovalDecision::Reject,
+                Some("decided elsewhere"),
+            )
+            .expect("the other process rejects the row")
+            .expect("the row is still pending for the other process");
+
+        let result = runtime.reject_pending_execution_with_origin_mut(
+            &pending.id.to_string(),
+            "local",
+            Some("late reject"),
+            datatab_core::observability::EventOrigin::local(),
+        );
+
+        assert!(result.is_err(), "the rejection that lost must fail");
+
+        let stored = runtime
+            .audit_service()
+            .query_extended(&datatab_audit::query::AuditQueryFilter {
+                action: Some(MCP_REJECT_EXECUTION.as_str().to_string()),
+                ..Default::default()
+            })
+            .expect("audit query should succeed");
+        assert!(
+            stored.is_empty(),
+            "a rejection that did not happen must not leave an audit row"
+        );
+
+        drop(runtime);
+        for suffix in ["", "-wal", "-shm"] {
+            let file = std::path::PathBuf::from(format!("{}{suffix}", path.display()));
+            match std::fs::remove_file(&file) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => panic!("failed to remove {}: {error}", file.display()),
+            }
+        }
+    }
+
     #[test]
     fn approval_audit_events_use_local_and_mcp_origins_when_requested() {
         let mut runtime = runtime_for_tests("datatab-mcp-runtime-origin-audit.sqlite");
@@ -1090,50 +1344,392 @@ mod tests {
 
     #[test]
     fn approval_state_is_not_mutated_when_audit_persistence_fails() {
-        // Open the audit service against a directory path (not a file). SQLite
-        // will fail to INSERT rows into a directory, triggering the audit write
-        // error path without any test-only mocking seam.
-        let dir_path = {
-            let p = datatab_audit::temp_sqlite_path("datatab-mcp-runtime-audit-failure-dir");
-            let _ = std::fs::create_dir_all(&p);
-            p
-        };
-        let audit = match datatab_audit::AuditService::new_sqlite(&dir_path) {
-            Ok(svc) => svc,
-            Err(_) => {
-                // Some platforms/SQLite builds refuse to open a directory.
-                // In that case we cannot run the test — skip it gracefully.
-                return;
-            }
-        };
-        let mut runtime =
-            McpRuntime::new(audit, Box::new(InMemoryPendingExecutionStore::default()));
+        let rt = datatab_storage::StorageRuntime::in_memory()
+            .expect("in-memory storage runtime should succeed");
+        let mut runtime = sqlite_runtime_for_tests(&rt);
+        runtime.drain_events();
+
+        let plan = pending_plan();
+        let pending = runtime
+            .request_execution_mut(plan.clone())
+            .expect("request_execution_mut should succeed");
+        runtime.drain_events();
+
+        fail_audit_inserts(&rt);
+
+        let result = runtime.approve_pending_execution_as_mut(&pending.id, "reviewer-a");
+
+        assert!(
+            result.is_err(),
+            "a failed audit insert must fail the approval"
+        );
+        assert!(
+            runtime.drain_events().is_empty(),
+            "a failed approval must emit no runtime events"
+        );
+
+        let id = Uuid::parse_str(&pending.id).expect("pending id is a uuid");
+        let mut observer = rt
+            .pending_executions()
+            .expect("a second connection to the pending queue should open");
+        let stored = observer
+            .get_execution(id)
+            .expect("get_execution should succeed")
+            .expect("the request stays in the table");
+        assert_eq!(
+            stored.status,
+            datatab_approval::PendingStatus::Pending,
+            "a failed approval must leave the request pending"
+        );
+        assert_eq!(
+            observer
+                .list_pending()
+                .expect("list_pending should succeed")
+                .len(),
+            1,
+            "the request must still be pending on a second connection"
+        );
+        assert!(
+            observer
+                .consume_approved(&plan)
+                .expect("consume_approved should not error")
+                .is_none(),
+            "nothing may execute after a failed approval"
+        );
+
+        let stored_events = runtime
+            .audit_service()
+            .query_extended(&datatab_audit::query::AuditQueryFilter::default())
+            .expect("audit query should succeed");
+        assert!(
+            stored_events.is_empty(),
+            "a failed approval must write no audit row"
+        );
+    }
+
+    #[test]
+    fn rejection_state_is_not_mutated_when_audit_persistence_fails() {
+        let rt = datatab_storage::StorageRuntime::in_memory()
+            .expect("in-memory storage runtime should succeed");
+        let mut runtime = sqlite_runtime_for_tests(&rt);
+        runtime.drain_events();
 
         let pending = runtime
-            .request_execution_mut(runtime.classify_plan(
-                datatab_policy::ExecutionClassification::Write,
-                serde_json::json!({ "sql": "DELETE FROM users" }),
-                "agent-a".to_string(),
-                "conn-a".to_string(),
-                "delete_rows".to_string(),
-            ))
+            .request_execution_mut(pending_plan())
             .expect("request_execution_mut should succeed");
+        runtime.drain_events();
 
-        let outcome = runtime.approve_pending_execution_as_mut(&pending.id, "reviewer-a");
+        fail_audit_inserts(&rt);
 
-        if outcome.is_ok() {
-            // Platform allowed write to directory (unusual but valid). Verify
-            // the approval DID complete — the invariant holds in the other direction.
-            return;
-        }
+        let result =
+            runtime.reject_pending_execution_as_mut(&pending.id, "reviewer-b", Some("unsafe"));
 
-        // Audit persistence failed: approval must NOT have been committed.
-        let still_pending = runtime
+        assert!(
+            result.is_err(),
+            "a failed audit insert must fail the rejection"
+        );
+        assert!(
+            runtime.drain_events().is_empty(),
+            "a failed rejection must emit no runtime events"
+        );
+
+        let id = Uuid::parse_str(&pending.id).expect("pending id is a uuid");
+        let observer = rt
+            .pending_executions()
+            .expect("a second connection to the pending queue should open");
+        let stored = observer
+            .get_execution(id)
+            .expect("get_execution should succeed")
+            .expect("the request stays in the table");
+        assert_eq!(
+            stored.status,
+            datatab_approval::PendingStatus::Pending,
+            "a failed rejection must leave the request pending"
+        );
+        assert!(
+            stored.rejection_reason.is_none(),
+            "a failed rejection must not store its reason"
+        );
+        assert_eq!(
+            observer
+                .list_pending()
+                .expect("list_pending should succeed")
+                .len(),
+            1,
+            "the request must still be listed as pending"
+        );
+
+        drop_fail_audit_trigger(&rt);
+
+        let outcome = runtime
+            .reject_pending_execution_as_mut(&pending.id, "reviewer-b", Some("unsafe"))
+            .expect("the retry should succeed once the audit insert works");
+        assert!(
+            !outcome.id.is_empty(),
+            "the retry must record its audit row"
+        );
+
+        let stored = observer
+            .get_execution(id)
+            .expect("get_execution should succeed")
+            .expect("the request stays in the table");
+        assert_eq!(stored.status, datatab_approval::PendingStatus::Rejected);
+        assert_eq!(stored.rejection_reason.as_deref(), Some("unsafe"));
+
+        let stored_events = runtime
+            .audit_service()
+            .query_extended(&datatab_audit::query::AuditQueryFilter {
+                action: Some(MCP_REJECT_EXECUTION.as_str().to_string()),
+                ..Default::default()
+            })
+            .expect("audit query should succeed");
+        assert_eq!(stored_events.len(), 1);
+    }
+
+    #[test]
+    fn in_memory_pending_store_is_not_mutated_when_audit_persistence_fails() {
+        let path = audit_path_for_tests("datatab-mcp-runtime-audit-failure-in-memory-store.sqlite");
+        let audit = datatab_audit::AuditService::new_sqlite(&path)
+            .expect("audit service should initialize for runtime tests");
+        let mut runtime =
+            McpRuntime::new(audit, Box::new(InMemoryPendingExecutionStore::default()));
+        runtime.drain_events();
+
+        fail_audit_inserts_at(&path);
+
+        let approve_pending = runtime
+            .request_execution_mut(pending_plan())
+            .expect("request_execution_mut should succeed");
+        runtime.drain_events();
+        let approve_result =
+            runtime.approve_pending_execution_as_mut(&approve_pending.id, "reviewer-a");
+        assert!(
+            approve_result.is_err(),
+            "a failed audit insert must fail the approval"
+        );
+        assert!(
+            runtime.drain_events().is_empty(),
+            "a failed approval must emit no runtime events"
+        );
+        let approve_id = Uuid::parse_str(&approve_pending.id).expect("pending id is a uuid");
+        let stored = runtime
             .approval_service()
-            .list_pending()
-            .expect("list_pending should succeed");
-        assert_eq!(still_pending.len(), 1);
-        assert_eq!(still_pending[0].id.to_string(), pending.id);
+            .get_execution(approve_id)
+            .expect("get_execution should succeed")
+            .expect("the request stays in the store");
+        assert_eq!(
+            stored.status,
+            datatab_approval::PendingStatus::Pending,
+            "the in-memory request must stay pending"
+        );
+
+        let reject_pending = runtime
+            .request_execution_mut(pending_plan())
+            .expect("request_execution_mut should succeed");
+        runtime.drain_events();
+        let reject_result =
+            runtime.reject_pending_execution_as_mut(&reject_pending.id, "reviewer-b", Some("no"));
+        assert!(
+            reject_result.is_err(),
+            "a failed audit insert must fail the rejection"
+        );
+        assert!(
+            runtime.drain_events().is_empty(),
+            "a failed rejection must emit no runtime events"
+        );
+        let reject_id = Uuid::parse_str(&reject_pending.id).expect("pending id is a uuid");
+        let stored = runtime
+            .approval_service()
+            .get_execution(reject_id)
+            .expect("get_execution should succeed")
+            .expect("the request stays in the store");
+        assert_eq!(stored.status, datatab_approval::PendingStatus::Pending);
+        assert!(stored.rejection_reason.is_none());
+    }
+
+    #[test]
+    fn approval_state_is_not_mutated_when_audit_validation_fails() {
+        let rt = datatab_storage::StorageRuntime::in_memory()
+            .expect("in-memory storage runtime should succeed");
+        let mut runtime = sqlite_runtime_for_tests(&rt);
+        runtime.drain_events();
+
+        let pending = runtime
+            .request_execution_mut(pending_plan())
+            .expect("request_execution_mut should succeed");
+        runtime.drain_events();
+
+        let result = runtime.approve_pending_execution_as_mut(&pending.id, "   ");
+
+        assert!(result.is_err(), "a blank approver must fail the approval");
+        assert!(
+            runtime.drain_events().is_empty(),
+            "a rejected audit event must emit no runtime events"
+        );
+
+        let id = Uuid::parse_str(&pending.id).expect("pending id is a uuid");
+        let observer = rt
+            .pending_executions()
+            .expect("a second connection to the pending queue should open");
+        let stored = observer
+            .get_execution(id)
+            .expect("get_execution should succeed")
+            .expect("the request stays in the table");
+        assert_eq!(
+            stored.status,
+            datatab_approval::PendingStatus::Pending,
+            "an invalid audit event must leave the request pending"
+        );
+
+        let stored_events = runtime
+            .audit_service()
+            .query_extended(&datatab_audit::query::AuditQueryFilter::default())
+            .expect("audit query should succeed");
+        assert!(
+            stored_events.is_empty(),
+            "an invalid audit event must write no audit row"
+        );
+    }
+
+    #[test]
+    fn unified_decision_writes_the_same_audit_fields_as_the_old_writer() {
+        let rt = datatab_storage::StorageRuntime::in_memory()
+            .expect("in-memory storage runtime should succeed");
+        let mut runtime = sqlite_runtime_for_tests(&rt);
+        runtime.drain_events();
+
+        let approved = runtime
+            .request_execution_mut(pending_plan())
+            .expect("request_execution_mut should succeed");
+        runtime
+            .approve_pending_execution_with_origin_mut(
+                &approved.id,
+                "reviewer-a",
+                datatab_core::observability::EventOrigin::local(),
+            )
+            .expect("approval should record its audit row");
+
+        let stored = runtime
+            .audit_service()
+            .query_extended(&datatab_audit::query::AuditQueryFilter {
+                action: Some(MCP_APPROVE_EXECUTION.as_str().to_string()),
+                ..Default::default()
+            })
+            .expect("audit query should succeed");
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].actor_id, "reviewer-a");
+        assert_eq!(stored[0].tool_id, "approve_execution");
+        assert_eq!(stored[0].decision, "allow");
+        assert_eq!(stored[0].outcome.as_deref(), Some("success"));
+        assert_eq!(stored[0].actor_type.as_deref(), Some("user"));
+        assert_eq!(stored[0].source_id.as_deref(), Some("local"));
+        assert_eq!(stored[0].object_type.as_deref(), Some("pending_execution"));
+        assert_eq!(stored[0].object_id.as_deref(), Some(approved.id.as_str()));
+
+        let rejected = runtime
+            .request_execution_mut(pending_plan())
+            .expect("request_execution_mut should succeed");
+        runtime
+            .reject_pending_execution_as_mut(&rejected.id, "reviewer-b", Some("unsafe"))
+            .expect("rejection should record its audit row");
+
+        let stored = runtime
+            .audit_service()
+            .query_extended(&datatab_audit::query::AuditQueryFilter {
+                action: Some(MCP_REJECT_EXECUTION.as_str().to_string()),
+                ..Default::default()
+            })
+            .expect("audit query should succeed");
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].tool_id, "reject_execution");
+        assert_eq!(stored[0].decision, "deny");
+        assert_eq!(stored[0].outcome.as_deref(), Some("failure"));
+        assert_eq!(stored[0].error_code.as_deref(), Some("rejected"));
+        assert_eq!(stored[0].error_message.as_deref(), Some("unsafe"));
+        assert_eq!(stored[0].reason.as_deref(), Some("unsafe"));
+    }
+
+    #[test]
+    fn unified_disabled_audit_still_decides_without_an_audit_row() {
+        let rt = datatab_storage::StorageRuntime::in_memory()
+            .expect("in-memory storage runtime should succeed");
+        let mut runtime = sqlite_runtime_for_tests(&rt);
+        runtime.audit_service().set_enabled(false);
+        runtime.drain_events();
+
+        let pending = runtime
+            .request_execution_mut(pending_plan())
+            .expect("request_execution_mut should succeed");
+        runtime.drain_events();
+
+        let outcome = runtime
+            .approve_pending_execution_as_mut(&pending.id, "reviewer-a")
+            .expect("approval should succeed with auditing disabled");
+        assert!(outcome.id.is_empty(), "no audit row means no audit id");
+
+        let events = runtime.drain_events();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, McpRuntimeEvent::PendingExecutionsUpdated))
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, McpRuntimeEvent::AuditAppended))
+        );
+
+        let id = Uuid::parse_str(&pending.id).expect("pending id is a uuid");
+        let observer = rt
+            .pending_executions()
+            .expect("a second connection to the pending queue should open");
+        let stored = observer
+            .get_execution(id)
+            .expect("get_execution should succeed")
+            .expect("the request stays in the table");
+        assert_eq!(stored.status, datatab_approval::PendingStatus::Approved);
+
+        let stored_events = runtime
+            .audit_service()
+            .query_extended(&datatab_audit::query::AuditQueryFilter::default())
+            .expect("audit query should succeed");
+        assert!(stored_events.is_empty());
+    }
+
+    #[test]
+    fn second_decision_on_runtime_reports_not_found_and_writes_one_audit_row() {
+        let rt = datatab_storage::StorageRuntime::in_memory()
+            .expect("in-memory storage runtime should succeed");
+        let mut runtime = sqlite_runtime_for_tests(&rt);
+        runtime.drain_events();
+
+        let pending = runtime
+            .request_execution_mut(pending_plan())
+            .expect("request_execution_mut should succeed");
+        runtime.drain_events();
+
+        runtime
+            .approve_pending_execution_as_mut(&pending.id, "reviewer-a")
+            .expect("the first approval should succeed");
+
+        let second =
+            runtime.reject_pending_execution_as_mut(&pending.id, "reviewer-b", Some("too late"));
+
+        let error = second.expect_err("the second decision must fail");
+        assert!(
+            error.to_string().contains("pending execution not found"),
+            "the runtime keeps #621's not-found answer, got: {error}"
+        );
+
+        let stored_events = runtime
+            .audit_service()
+            .query_extended(&datatab_audit::query::AuditQueryFilter::default())
+            .expect("audit query should succeed");
+        assert_eq!(
+            stored_events.len(),
+            1,
+            "only the first decision may write an audit row"
+        );
     }
 
     /// A row in storage can still carry the incoherent shape that the save path

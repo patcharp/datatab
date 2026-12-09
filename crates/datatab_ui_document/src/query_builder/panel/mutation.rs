@@ -23,6 +23,9 @@ impl QueryBuilderPanel {
             return;
         }
 
+        // The fields of the old mode are hidden without a blur.
+        self.clear_input_focus();
+
         match mode {
             BuilderMode::Select => {
                 self.mutation_state = None;
@@ -138,6 +141,7 @@ impl QueryBuilderPanel {
     ///
     /// Called from the render cycle when `pending_assign_rebuild` is `true`.
     pub fn rebuild_assign_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_input_focus();
         self._assign_input_subs.clear();
         self.assign_col_inputs.clear();
         self.assign_val_inputs.clear();
@@ -183,6 +187,7 @@ impl QueryBuilderPanel {
                 &col_state,
                 window,
                 move |this, entity, event: &InputEvent, _window, cx| {
+                    this.track_input_event(entity, event, cx);
                     if matches!(event, InputEvent::Change) {
                         let text = entity.read(cx).value().to_string();
                         this.set_assignment_column(i, text, cx);
@@ -194,6 +199,7 @@ impl QueryBuilderPanel {
                 &val_state,
                 window,
                 move |this, entity, event: &InputEvent, _window, cx| {
+                    this.track_input_event(entity, event, cx);
                     if matches!(event, InputEvent::Change) {
                         let text = entity.read(cx).value().to_string();
                         this.set_assignment_raw_text(i, text, cx);

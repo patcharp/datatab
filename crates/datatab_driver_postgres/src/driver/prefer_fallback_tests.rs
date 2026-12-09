@@ -153,3 +153,13 @@ fn cancel_stays_in_plaintext_after_the_prefer_retry() {
     assert!(matches!(cancel_tls, CancelTls::Plain));
     assert_eq!(connections.load(Ordering::SeqCst), 2);
 }
+
+#[test]
+fn a_rustls_error_is_found_inside_a_wrapped_io_error() {
+    let error = std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        rustls::Error::General("handshake failed".to_string()),
+    );
+
+    assert!(super::find_rustls_error(&error).is_some());
+}

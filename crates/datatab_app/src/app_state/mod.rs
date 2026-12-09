@@ -42,6 +42,7 @@ use std::sync::RwLock;
 use uuid::Uuid;
 
 mod bootstrap;
+mod deleted_access;
 mod external_secrets;
 
 pub use crate::config_loader::ProfileSaveError;
@@ -145,6 +146,13 @@ pub struct AppState {
     value_ref_diagnostics: crate::config_loader::ProfileValueRefDiagnostics,
     #[cfg(feature = "mcp")]
     mcp_runtime: McpRuntime,
+    /// The pending MCP executions the status bar and notifications draw from.
+    #[cfg(feature = "mcp")]
+    pending_approvals: crate::pending_approvals::PendingApprovalsCache,
+    /// Counts store reads made by [`AppState::list_mcp_pending_executions`],
+    /// so a test can prove that drawing takes none.
+    #[cfg(all(feature = "mcp", feature = "test-support"))]
+    mcp_pending_list_reads: std::sync::atomic::AtomicUsize,
 
     /// Repository for `viz_saved_charts` and its child tables.
     pub saved_charts_repo: Arc<SavedChartsRepository>,
@@ -1494,14 +1502,12 @@ impl AppState {
 
     #[allow(dead_code)]
     pub fn remove_ssh_tunnel(&mut self, idx: usize) -> Option<SshTunnelProfile> {
-        let removed = self.facade.remove_ssh_tunnel(idx)?;
+        let removed = self.facade.ssh_tunnels.items.get(idx)?.clone();
         let tunnel_name = removed.name.clone();
         let tunnel_id = removed.id.to_string();
 
-        let save_result = crate::config_loader::save_ssh_tunnels(
-            &self.storage_runtime,
-            &self.facade.ssh_tunnels.items,
-        );
+        let save_result =
+            self.delete_access_profile(deleted_access::RemovedAccess::Ssh(removed.id));
 
         let (outcome, error_msg) = match &save_result {
             Ok(()) => (EventOutcome::Success, None),
@@ -1519,8 +1525,9 @@ impl AppState {
 
         if let Err(e) = save_result {
             log::error!("Failed to save SSH tunnel profiles after remove: {}", e);
+            return None;
         }
-        Some(removed)
+        self.facade.remove_ssh_tunnel(idx)
     }
 
     #[allow(dead_code)]
@@ -1591,14 +1598,12 @@ impl AppState {
     }
 
     pub fn remove_proxy(&mut self, idx: usize) -> Option<datatab_core::ProxyProfile> {
-        let removed = self.facade.remove_proxy(idx)?;
+        let removed = self.facade.proxies.items.get(idx)?.clone();
         let proxy_name = removed.name.clone();
         let proxy_id = removed.id.to_string();
 
-        let save_result = crate::config_loader::save_proxy_profiles(
-            &self.storage_runtime,
-            &self.facade.proxies.items,
-        );
+        let save_result =
+            self.delete_access_profile(deleted_access::RemovedAccess::Proxy(removed.id));
 
         let (outcome, error_msg) = match &save_result {
             Ok(()) => (EventOutcome::Success, None),
@@ -1616,8 +1621,9 @@ impl AppState {
 
         if let Err(e) = save_result {
             log::error!("Failed to save proxy profiles after remove: {}", e);
+            return None;
         }
-        Some(removed)
+        self.facade.remove_proxy(idx)
     }
 
     pub fn update_proxy(&mut self, proxy: datatab_core::ProxyProfile) {
@@ -2830,8 +2836,25 @@ impl AppState {
     }
 
     pub fn list_mcp_pending_executions(&self) -> Result<Vec<PendingExecutionSummary>, String> {
+        #[cfg(feature = "test-support")]
+        self.mcp_pending_list_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
         datatab_mcp::McpGovernanceService::list_pending_executions(&self.mcp_runtime)
             .map_err(|error| error.to_string())
+    }
+
+    /// The snapshot the status bar and notifications draw from.
+    pub fn pending_approvals_cache(&self) -> &crate::pending_approvals::PendingApprovalsCache {
+        &self.pending_approvals
+    }
+
+    /// Counts calls to [`Self::list_mcp_pending_executions`] so a UI test can
+    /// show that drawing takes none.
+    #[cfg(feature = "test-support")]
+    pub fn mcp_pending_list_read_count(&self) -> usize {
+        self.mcp_pending_list_reads
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn get_mcp_pending_execution(
@@ -3317,6 +3340,7 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     mod access_secrets;
+    mod deleted_access;
     mod external_secrets;
     mod managed_access;
     #[cfg(feature = "mcp")]
@@ -3523,6 +3547,34 @@ mod tests {
             .expect("create script");
         assert!(created.starts_with(&runtime_root));
         assert!(created.is_file());
+    }
+
+    /// A runtime reopened from a database path, as tests do when they reload
+    /// the app state, owns no temporary directory of its own. Its scripts must
+    /// still stay beside that database instead of resolving the user's data
+    /// directory.
+    #[test]
+    fn a_reopened_temporary_runtime_keeps_scripts_beside_its_database() {
+        let runtime =
+            datatab_storage::bootstrap::StorageRuntime::in_memory().expect("storage runtime");
+        let temp_root = runtime
+            .datatab_db_path()
+            .parent()
+            .map(|root| std::fs::canonicalize(root).expect("canonical runtime root"))
+            .expect("runtime root");
+        let reopened = datatab_storage::bootstrap::StorageRuntime::for_path(
+            runtime.datatab_db_path().to_path_buf(),
+        )
+        .expect("reopened storage runtime");
+        let mut state = AppState::new_with_storage_runtime(reopened).expect("test storage setup");
+
+        let directory = state.scripts_directory_mut().expect("scripts directory");
+        assert!(
+            directory.root_path().starts_with(&temp_root),
+            "scripts root {} is outside the temporary runtime {}",
+            directory.root_path().display(),
+            temp_root.display()
+        );
     }
 
     #[test]

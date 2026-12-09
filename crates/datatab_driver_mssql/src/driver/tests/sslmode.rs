@@ -56,7 +56,7 @@ fn sslmode_saved_value_policy_table() {
                 failures.push(format!("{value} form disables certificate verification"));
             }
             let debug = super::tiberius_debug(value, true, None);
-            if !debug.contains("trust: Default") {
+            if !debug.contains("source: Native, extra_cas: [], bypass: false") {
                 failures.push(format!(
                     "{value} connection disables certificate verification: {debug}"
                 ));
@@ -98,15 +98,15 @@ fn sslmode_unknown_url_encrypt_is_refused() {
 fn sslmode_url_encrypt_values_ignore_case() {
     let mut failures = Vec::new();
     for (value, expected, trust) in [
-        ("True", EncryptionLevel::On, "TrustAll"),
-        ("TRUE", EncryptionLevel::On, "TrustAll"),
-        ("YES", EncryptionLevel::On, "TrustAll"),
-        ("ON", EncryptionLevel::On, "TrustAll"),
-        ("FALSE", EncryptionLevel::Off, "TrustAll"),
-        ("NO", EncryptionLevel::Off, "TrustAll"),
-        ("OFF", EncryptionLevel::Off, "TrustAll"),
-        ("STRICT", EncryptionLevel::Required, "Default"),
-        ("REQUIRED", EncryptionLevel::Required, "Default"),
+        ("True", EncryptionLevel::On, true),
+        ("TRUE", EncryptionLevel::On, true),
+        ("YES", EncryptionLevel::On, true),
+        ("ON", EncryptionLevel::On, true),
+        ("FALSE", EncryptionLevel::Off, true),
+        ("NO", EncryptionLevel::Off, true),
+        ("OFF", EncryptionLevel::Off, true),
+        ("STRICT", EncryptionLevel::Required, false),
+        ("REQUIRED", EncryptionLevel::Required, false),
     ] {
         match parse_uri_query_params(&format!("encrypt={value}")).map(|parsed| parsed.encryption) {
             Ok(actual) if actual == expected => {}
@@ -117,8 +117,10 @@ fn sslmode_url_encrypt_values_ignore_case() {
         match parse_mssql_url(&format!("sqlserver://localhost/db?encrypt={value}")) {
             Ok(config) => {
                 let debug = format!("{config:?}");
-                if !debug.contains(&format!("trust: {trust}")) {
-                    failures.push(format!("encrypt={value}: expected {trust}, got {debug}"));
+                if !debug.contains(&format!("bypass: {trust}")) {
+                    failures.push(format!(
+                        "encrypt={value}: expected trust bypass {trust}, got {debug}"
+                    ));
                 }
             }
             Err(error) => failures.push(format!("encrypt={value}: {error}")),
@@ -181,7 +183,9 @@ fn sslmode_verify_modes_use_root_cert_even_when_trust_is_set() {
         let debug = super::tiberius_debug(mode, true, Some("/etc/ssl/corp-ca.pem"));
         assert!(debug.contains("encryption: Required"), "{debug}");
         assert!(
-            debug.contains("trust: CaCertificateLocation(\"/etc/ssl/corp-ca.pem\")"),
+            debug.contains(
+                "source: Native, extra_cas: [File(\"/etc/ssl/corp-ca.pem\")], bypass: false"
+            ),
             "{debug}"
         );
     }

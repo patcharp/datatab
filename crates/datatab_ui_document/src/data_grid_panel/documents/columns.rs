@@ -31,6 +31,41 @@ impl FlatColumn {
     }
 }
 
+/// Marker an encoded column id starts with. A document field name cannot
+/// contain it, so an encoded id never equals a plain dotted one.
+const COLUMN_ID_MARKER: char = '\u{0}';
+
+/// Identity of a flattened column in the grid's `ColumnSpec::id`.
+///
+/// It is the dotted path while every segment is non-empty and holds no dot,
+/// so ordinary fields keep exactly the id they always had. A segment with a
+/// dot (or an empty segment) would lose its boundary in the dotted join, so
+/// the full segment list is serialized after a marker instead. `["a.b"]` and
+/// `["a", "b"]` therefore get different ids.
+pub(crate) fn column_id(path: &[String]) -> String {
+    if path
+        .iter()
+        .all(|segment| !segment.is_empty() && !segment.contains('.'))
+    {
+        return field_path_to_dotted(path);
+    }
+
+    let segments = serde_json::to_string(path).unwrap_or_else(|_| "[]".to_string());
+    format!("{COLUMN_ID_MARKER}{segments}")
+}
+
+/// The field path a [`column_id`] was built from.
+pub(crate) fn column_path(id: &str) -> Vec<String> {
+    if let Some(segments) = id.strip_prefix(COLUMN_ID_MARKER) {
+        return serde_json::from_str(segments).unwrap_or_default();
+    }
+
+    id.split('.')
+        .filter(|segment| !segment.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 /// One cell of the flattened grid.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum FlatCell {

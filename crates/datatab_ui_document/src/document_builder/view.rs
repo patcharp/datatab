@@ -37,7 +37,9 @@ use super::model::{
 };
 use super::panel::{DocumentBuilderPanel, PickTarget, is_valid_typed_path};
 use super::values::{ScalarKind, ValueEditor, ValueProblem, format_value, operator_ranges};
-use datatab_components::composites::{RailOwner, rail_scroll_area, render_rail_menu};
+use datatab_components::composites::{
+    RailOwner, RailPlaceHandler, rail_scroll_area, render_rail_menu,
+};
 
 /// Keycap on the Find button: the rail runs on Cmd/Ctrl+Enter.
 #[cfg(target_os = "macos")]
@@ -85,9 +87,22 @@ pub(super) fn render_panel(
     let entity = cx.entity();
 
     let rows = panel.rail_rows(cx);
-    panel.rail_mark = panel
-        .rail
-        .mark(&rows, focus_handle.contains_focused(window, cx), cx);
+    let place: RailPlaceHandler = {
+        let weak = entity.downgrade();
+        std::rc::Rc::new(move |row: &str, field: Option<&str>, window, cx| {
+            if let Some(panel) = weak.upgrade() {
+                panel.update(cx, |panel, cx| {
+                    panel.focus_rail_cursor(row, field, window, cx);
+                });
+            }
+        })
+    };
+    panel.rail_mark = panel.rail.mark_with_place(
+        &rows,
+        focus_handle.contains_focused(window, cx),
+        Some(place),
+        cx,
+    );
 
     div()
         .id("doc-builder")
@@ -764,7 +779,10 @@ fn render_group(
                 format!("doc-builder-add-condition-{group_id}"),
                 datatab_i18n::t!("document.collection.builder.filter.add_condition"),
                 AppIcon::Plus,
-                cx.listener(move |this, _, _, cx| this.add_condition(group_id, cx)),
+                cx.listener(move |this, _, window, cx| {
+                    this.add_condition(group_id, cx);
+                    this.focus_rail(window, cx);
+                }),
             ),
         ))
         .child(mark.ring_element(
@@ -774,7 +792,10 @@ fn render_group(
                 format!("doc-builder-add-group-{group_id}"),
                 datatab_i18n::t!("document.collection.builder.filter.add_group"),
                 AppIcon::Plus,
-                cx.listener(move |this, _, _, cx| this.add_group(group_id, cx)),
+                cx.listener(move |this, _, window, cx| {
+                    this.add_group(group_id, cx);
+                    this.focus_rail(window, cx);
+                }),
             ),
         ));
 
@@ -1175,6 +1196,7 @@ fn render_value(
                         item,
                         kind,
                         panel.draft.value_syntax(),
+                        &condition.path,
                     )))
                     .child(
                         Button::new(
@@ -1778,7 +1800,14 @@ fn condition_summary(panel: &DocumentBuilderPanel, condition: &ConditionDraft) -
             "[{}]",
             items
                 .iter()
-                .map(|item| format_value(item, condition.kind, panel.draft.value_syntax()))
+                .map(|item| {
+                    format_value(
+                        item,
+                        condition.kind,
+                        panel.draft.value_syntax(),
+                        &condition.path,
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join(", ")
         ),

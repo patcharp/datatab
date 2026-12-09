@@ -2,7 +2,7 @@ use super::add_member_modal::AddMemberEvent;
 use super::new_key_modal::{NewKeyCreatedEvent, NewKeyType, NewKeyValue};
 use super::parsing::{MemberEntry, parse_database_name};
 use super::{KeyValueFocusMode, PendingKeyDelete, PendingMemberDelete};
-use datatab_components::controls::{InputEvent, InputState};
+use datatab_components::controls::{Dropdown, InputEvent, InputState};
 use datatab_core::{
     DbError, HashDeleteRequest, HashSetRequest, KeyDeleteRequest, KeyRenameRequest, KeySetRequest,
     KeyType, ListEnd, ListPushRequest, ListRemoveRequest, ListSetRequest, SetAddRequest,
@@ -299,7 +299,7 @@ impl super::KeyValueDocument {
                 InputEvent::PressEnter { .. } => this.commit_rename(window, cx),
                 InputEvent::Blur => {
                     this.cancel_rename(cx);
-                    this.focus_handle.focus(window, cx);
+                    Dropdown::focus_after_input_blur(&this.focus_handle, window, cx);
                 }
                 _ => {}
             },
@@ -442,7 +442,7 @@ impl super::KeyValueDocument {
                 InputEvent::PressEnter { .. } => this.commit_string_edit(window, cx),
                 InputEvent::Blur => {
                     this.cancel_string_edit(cx);
-                    this.focus_handle.focus(window, cx);
+                    Dropdown::focus_after_input_blur(&this.focus_handle, window, cx);
                 }
                 _ => {}
             },
@@ -550,7 +550,7 @@ impl super::KeyValueDocument {
                 InputEvent::PressEnter { .. } => this.commit_member_edit(window, cx),
                 InputEvent::Blur => {
                     this.cancel_member_edit(cx);
-                    this.focus_handle.focus(window, cx);
+                    Dropdown::focus_after_input_blur(&this.focus_handle, window, cx);
                 }
                 _ => {}
             },

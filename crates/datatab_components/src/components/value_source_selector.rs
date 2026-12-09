@@ -359,6 +359,14 @@ fn source_placeholder(kind: ValueSourceKind) -> Option<String> {
 }
 
 fn source_hint(kind: ValueSourceKind, primary_value: &str) -> Option<String> {
+    // An auth session field is resolved through the selected auth profile at
+    // connect time, whatever the typed field name, so its hint does not
+    // depend on the value. Every other source keeps its own hint, and only
+    // this source claims an auth profile.
+    if kind == ValueSourceKind::Auth {
+        return Some(datatab_i18n::t!("components.value_source.hint.auth"));
+    }
+
     let primary_value = primary_value.trim();
 
     if primary_value.is_empty() {
@@ -671,6 +679,7 @@ mod tests {
             "components.value_source.placeholder.dotenv",
             "components.value_source.placeholder.file",
             "components.value_source.hint.env",
+            "components.value_source.hint.auth",
             "components.value_source.hint.file",
             "components.value_source.hint.file_with_key",
             "components.value_source.hint.dotenv",

@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+use datatab_components::composites::RailOwner;
 use datatab_components::controls::{
     CompletionProvider, Dropdown, DropdownItem, DropdownSelectionChanged, InputEvent, InputState,
 };
@@ -14,8 +15,8 @@ use datatab_core::{
     render_filter_node_sql,
 };
 use gpui::{
-    App, AppContext, Context, Entity, EntityId, EventEmitter, FocusHandle, Render, Subscription,
-    Task, WeakEntity, Window,
+    AnyWeakEntity, App, AppContext, Context, Entity, EntityId, EventEmitter, FocusHandle, Render,
+    Subscription, Task, WeakEntity, Window,
 };
 use gpui_component::input::EditorState as GpuiEditorState;
 use uuid::Uuid;
@@ -179,6 +180,21 @@ impl ProjectionRow {
 pub enum FilterTarget {
     Where,
     Having,
+}
+
+/// Where the keyboard goes after the paint that draws a row a button or key
+/// just added.
+///
+/// The paint that draws the new row is also the one that creates its input
+/// states, so the focus waits for that paint instead of moving at the click.
+pub(crate) enum PendingBuilderFocus {
+    /// The column field of a filter predicate (#738).
+    FilterPredicate(FilterTarget, u64),
+    /// The left field of a join condition.
+    JoinCondition(u64),
+    /// A row with no field of its own, such as an empty group: the cursor
+    /// lands on the row and the rail takes the keyboard.
+    RailRow(String),
 }
 
 /// A single group-by entry as tracked by the builder panel.
@@ -533,6 +549,20 @@ pub struct QueryBuilderPanel {
 
     /// Where the cursor is drawn, taken at the start of each render.
     pub(crate) rail_mark: datatab_components::composites::RailMark,
+
+    /// Text inputs and editors inside the rail that hold the keyboard, by
+    /// weak handle. The grid reports the builder's key context while any of
+    /// them is focused, however the keyboard got there.
+    focused_inputs: HashSet<AnyWeakEntity>,
+
+    /// Whether the rail, or a control inside it, holds the keyboard. The grid
+    /// reports the builder's key context while this is true too, including
+    /// after a pointer clicked a rail button (#642, #701).
+    rail_focused: bool,
+
+    /// Where the keyboard goes after the next paint, once that paint has
+    /// created the row's entities, if a button or key just added a row.
+    pending_builder_focus: Option<PendingBuilderFocus>,
 }
 
 // ---------------------------------------------------------------------------
@@ -646,6 +676,22 @@ impl QueryBuilderPanel {
 
         let sql_preview = generate_preview(&spec);
         let focus_handle = Some(cx.focus_handle());
+        let focus_in = focus_handle.as_ref().map(|handle| {
+            cx.on_focus_in(handle, window, |this, _window, cx| {
+                if !this.rail_focused {
+                    this.rail_focused = true;
+                    cx.notify();
+                }
+            })
+        });
+        let focus_out = focus_handle.as_ref().map(|handle| {
+            cx.on_focus_out(handle, window, |this, _event, _window, cx| {
+                if this.rail_focused {
+                    this.rail_focused = false;
+                    cx.notify();
+                }
+            })
+        });
 
         let sql_preview_state = cx.new(|cx| GpuiEditorState::new(window, cx).language("sql"));
         let sql_preview_vim = VimBinding::new(sql_preview_state.clone(), window, cx);
@@ -733,10 +779,15 @@ impl QueryBuilderPanel {
             state.lsp_mut().completion_provider = Some(alias_or_column_provider.clone());
         });
 
+        let add_column_sub = cx.subscribe(&add_column_input_state, |this, entity, event, cx| {
+            this.track_input_event(&entity, event, cx);
+        });
+
         let limit_sub = cx.subscribe_in(
             &limit_input_state,
             window,
             |this, entity, event: &InputEvent, window, cx| {
+                this.track_input_event(entity, event, cx);
                 if matches!(event, InputEvent::Change) {
                     let text = entity.read(cx).value().to_string();
                     this.set_limit_text(&text.clone(), cx);
@@ -749,6 +800,7 @@ impl QueryBuilderPanel {
             &offset_input_state,
             window,
             |this, entity, event: &InputEvent, window, cx| {
+                this.track_input_event(entity, event, cx);
                 if matches!(event, InputEvent::Change) {
                     let text = entity.read(cx).value().to_string();
                     this.set_offset_text(&text.clone(), cx);
@@ -800,7 +852,11 @@ impl QueryBuilderPanel {
             limit_input_state: Some(limit_input_state),
             offset_input_state: Some(offset_input_state),
             join_input_states: Vec::new(),
-            _input_subs: vec![limit_sub, offset_sub],
+            _input_subs: vec![limit_sub, offset_sub, add_column_sub]
+                .into_iter()
+                .chain(focus_in)
+                .chain(focus_out)
+                .collect(),
             pending_join_rebuild: false,
             add_column_input_state: Some(add_column_input_state),
             sort_column_dropdowns: Vec::new(),
@@ -848,6 +904,9 @@ impl QueryBuilderPanel {
             incomplete_aggregate_row_count: 0,
             rail: Default::default(),
             rail_mark: Default::default(),
+            focused_inputs: HashSet::new(),
+            rail_focused: false,
+            pending_builder_focus: None,
         };
 
         VimBinding::follow_setting(&mut panel, sql_preview_input, cx);
@@ -857,6 +916,119 @@ impl QueryBuilderPanel {
     /// Returns the current SQL preview text.
     pub fn sql_preview(&self) -> &str {
         &self.sql_preview
+    }
+
+    /// Records a focus change on one of the rail's inputs. Change and Enter
+    /// stay with the field's own handler.
+    fn track_input_event<E: 'static>(
+        &mut self,
+        input: &Entity<E>,
+        event: &InputEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::Focus => {
+                self.focused_inputs.insert(input.downgrade().into());
+            }
+            InputEvent::Blur => {
+                self.focused_inputs.remove(&input.downgrade().into());
+            }
+            _ => return,
+        }
+        self.focused_inputs
+            .retain(|input| input.upgrade().is_some());
+        cx.notify();
+    }
+
+    /// Forgets which field held the keyboard after a mode switch or a card
+    /// collapse hides it without a blur.
+    fn clear_input_focus(&mut self) {
+        self.focused_inputs.clear();
+    }
+
+    /// Whether one of the rail's text fields holds the keyboard.
+    pub(crate) fn text_input_has_focus(&self) -> bool {
+        self.focused_inputs
+            .iter()
+            .any(|input| input.upgrade().is_some())
+    }
+
+    /// Whether the rail or any control inside it holds the keyboard, with no
+    /// text field focused.
+    pub(crate) fn rail_has_focus(&self) -> bool {
+        self.rail_focused
+    }
+
+    pub(crate) fn focus_rail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(handle) = &self.focus_handle {
+            handle.focus(window, cx);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remember_input_focus_for_test(&mut self, input: AnyWeakEntity) {
+        self.focused_inputs.insert(input);
+    }
+
+    /// Puts the rail cursor on the row and field a pointer clicked, so the
+    /// next key works the control the pointer chose (#642).
+    pub(crate) fn place_rail_cursor(
+        &mut self,
+        row: &str,
+        field: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let rows = self.rail_rows(cx);
+        self.rail.place_on(&rows, row, field);
+        cx.notify();
+    }
+
+    /// Moves the keyboard to the row a button or key just added (#738, #745).
+    ///
+    /// The paint that follows the add creates the row's input states, so this
+    /// runs after that creation. A new row with a text field takes the
+    /// keyboard in that first field; a row with no field of its own, such as
+    /// an empty group, gives it to the rail on that row instead.
+    pub(crate) fn apply_pending_builder_focus(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self.pending_builder_focus.take() else {
+            return;
+        };
+        use gpui::Focusable as _;
+
+        let state = match pending {
+            PendingBuilderFocus::FilterPredicate(target, node_id) => match target {
+                FilterTarget::Where => self.predicate_column_input_states.get(&node_id),
+                FilterTarget::Having => self.having_predicate_column_input_states.get(&node_id),
+            }
+            .cloned(),
+            PendingBuilderFocus::JoinCondition(node_id) => {
+                self.join_cond_left_inputs.get(&node_id).cloned()
+            }
+            PendingBuilderFocus::RailRow(row) => {
+                let rows = self.rail_rows(cx);
+                self.rail.place_on(&rows, &row, None);
+                self.focus_rail(window, cx);
+                return;
+            }
+        };
+
+        if let Some(state) = state {
+            state.read(cx).focus_handle(cx).focus(window, cx);
+        }
+    }
+
+    /// Opens or closes the column picker. Closing it hides the
+    /// "alias.column" entry, so it also forgets that entry's keyboard.
+    pub(crate) fn toggle_column_picker(&mut self, cx: &mut Context<Self>) {
+        self.column_picker_open = !self.column_picker_open;
+        if !self.column_picker_open {
+            self.clear_input_focus();
+        }
+        cx.notify();
     }
 
     /// Returns the current spec.
@@ -883,6 +1055,8 @@ impl QueryBuilderPanel {
     /// state, and recomputes the SQL preview. Exposed for unit tests; the
     /// public entry point calls this and then `cx.notify`.
     pub(crate) fn set_spec_pure(&mut self, spec: VisualQuerySpec) {
+        // A loaded or synced spec can drop or hide any field of the old one.
+        self.clear_input_focus();
         let (projection_mode, projection_rows) = match &spec.projection {
             Projection::All => (ProjectionMode::All, Vec::new()),
             Projection::Explicit(cols) => {

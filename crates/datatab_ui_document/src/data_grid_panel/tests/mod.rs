@@ -1,3 +1,4 @@
+mod builder_add_focus;
 mod coverage;
 pub(crate) mod rail_keys;
 
@@ -329,6 +330,111 @@ fn host_result_grid(
     window.run_until_parked();
 
     (host, panel, window)
+}
+
+#[gpui::test]
+fn grid_dropdown_accepts_keys_after_the_limit_input_blurs(cx: &mut TestAppContext) {
+    use crate::keyboard_test_support::{host_document, init_keyboard_runtime};
+    use datatab_core::RefreshPolicy;
+    use gpui::Focusable as _;
+
+    init_keyboard_runtime(cx);
+    let app_state = isolated_test_app_state(cx);
+    let (host, window) = host_document(
+        cx,
+        move |window, cx| {
+            cx.new(|cx| {
+                let source = DataSource::Table {
+                    profile_id: Uuid::nil(),
+                    database: None,
+                    table: TableRef::new("users"),
+                    pagination: Pagination::default(),
+                    order_by: Vec::new(),
+                    total_rows: Some(2),
+                };
+                let mut panel =
+                    DataGridPanel::new_internal(source, app_state, Vec::new(), window, cx);
+                panel.set_result(reload_result(&["id", "name"], 2), cx);
+                panel
+            })
+        },
+        |panel, cx| panel.active_context(cx),
+        DataGridPanel::dispatch_command,
+    );
+    let panel = window.update(|window, cx| {
+        window.activate_window();
+        let panel = host.read(cx).document.clone();
+        panel.update(cx, |panel, cx| {
+            panel.focus.edit_state = super::EditState::Editing;
+            panel.filter_bar.limit_input.update(cx, |input, cx| {
+                input.set_value("25", window, cx);
+                input.focus(window, cx);
+            });
+            panel
+                .filter_bar
+                .refresh_dropdown
+                .update(cx, |dropdown, cx| {
+                    dropdown.set_selected_index(Some(RefreshPolicy::Manual.index()), cx);
+                });
+            cx.notify();
+        });
+        panel
+    });
+    window.run_until_parked();
+    window.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        assert!(window.is_window_active());
+        assert!(
+            panel
+                .read(cx)
+                .filter_bar
+                .limit_input
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+    });
+    let trigger = window
+        .debug_bounds("data-grid-auto-refresh")
+        .expect("refresh trigger");
+    window.update(|window, cx| {
+        let position = trigger.center();
+        let modifiers = gpui::Modifiers::none();
+        let button = gpui::MouseButton::Left;
+        // Keep the press and release in one frame to exercise the blur that
+        // arrives after the dropdown takes focus.
+        window.dispatch_event(
+            gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                position,
+                modifiers,
+                button,
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                position,
+                modifiers,
+                button,
+                click_count: 1,
+            }),
+            cx,
+        );
+    });
+    window.run_until_parked();
+    window.update(|window, cx| window.draw(cx).clear(cx));
+    window.simulate_keystrokes("down enter");
+    window.run_until_parked();
+    window.update(|window, cx| {
+        let panel = panel.read(cx);
+        assert!(panel.focus.edit_state == super::EditState::Navigating);
+        assert_eq!(panel.filter_bar.limit_input.read(cx).value(), "25");
+        let dropdown = panel.filter_bar.refresh_dropdown.read(cx);
+        assert_ne!(dropdown.selected(), Some(RefreshPolicy::Manual.index()));
+        assert!(!dropdown.is_open());
+        assert!(dropdown.is_focused(window));
+    });
 }
 
 /// Stands in for the workspace around a grid: the root carries the key
@@ -730,6 +836,7 @@ mod bulk_delete_outcome;
 mod close_completion;
 mod collection_views;
 mod column_header_menu;
+mod document_mutations;
 mod export_all;
 mod facets;
 mod fk_label_identity;
@@ -740,6 +847,7 @@ mod reload_state;
 mod sort_rule;
 mod sources_and_keys;
 mod statement_outcome;
+mod table_mutations;
 
 fn reload_columns(names: &[&str]) -> Vec<ColumnMeta> {
     names

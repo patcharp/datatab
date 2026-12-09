@@ -740,6 +740,81 @@ fn broken_value_ref_password_placeholder_preserves_source_and_field_hints() {
 }
 
 #[::core::prelude::v1::test]
+fn password_help_follows_the_selected_source() {
+    let mut cx = TestAppContext::single();
+    init_form_test_runtime(&mut cx);
+    let app_state = test_app_state(
+        &mut cx,
+        SecretStoreFixture::new(PasswordSaveOutcome::Success),
+    );
+    let profile = postgres_profile("password hint profile");
+    app_state.update(&mut cx, |state, _| {
+        state.add_profile_in_folder(profile.clone(), None)
+    });
+    let window = open_untouched_edit_window(app_state, profile, &mut cx);
+    cx.run_until_parked();
+
+    window
+        .update(&mut cx, |manager, window, cx| {
+            let cases = [
+                // Literal: no auth profile claim and no driver help.
+                (None, "secret", None),
+                (
+                    Some(ValueRef::env("DB_PASSWORD")),
+                    "DB_PASSWORD",
+                    Some(datatab_i18n::t!(
+                        "components.value_source.hint.env",
+                        name = "DB_PASSWORD"
+                    )),
+                ),
+                (
+                    Some(ValueRef::dotenv("~/prod.env", "DB_PASSWORD")),
+                    "~/prod.env#DB_PASSWORD",
+                    Some(datatab_i18n::t!(
+                        "components.value_source.hint.dotenv",
+                        key = "DB_PASSWORD",
+                        path = "~/prod.env"
+                    )),
+                ),
+                (
+                    Some(ValueRef::file("/run/secrets/db_password", None)),
+                    "/run/secrets/db_password",
+                    Some(datatab_i18n::t!(
+                        "components.value_source.hint.file",
+                        path = "/run/secrets/db_password"
+                    )),
+                ),
+                // Only an auth session field claims an auth profile resolves it.
+                (
+                    Some(ValueRef::auth("password")),
+                    "password",
+                    Some(datatab_i18n::t!("components.value_source.hint.auth")),
+                ),
+            ];
+
+            for (source, value, expected) in cases {
+                manager
+                    .form
+                    .password_value_source_selector
+                    .update(cx, |selector, cx| {
+                        selector.set_value_ref(source.as_ref(), window, cx);
+                    });
+                manager
+                    .form
+                    .input_password
+                    .update(cx, |input, cx| input.set_value(value, window, cx));
+                assert_eq!(
+                    manager.password_help_text(cx),
+                    expected,
+                    "password help for {value:?}"
+                );
+            }
+            window.remove_window();
+        })
+        .expect("inspect password help");
+}
+
+#[::core::prelude::v1::test]
 fn edit_save_keeps_value_ref_of_field_without_selector_and_changes_selector_field() {
     let mut cx = TestAppContext::single();
     init_form_test_runtime(&mut cx);

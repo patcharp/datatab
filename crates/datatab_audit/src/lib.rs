@@ -11,10 +11,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
+use datatab_approval::{
+    ApprovalDecision, ApprovalError, ApprovalService, PendingExecution, PendingStoreError,
+};
 use datatab_core::observability::{
     EventActorType, EventRecord, EventSink as CoreEventSink, EventSinkError, EventSourceId,
 };
+use datatab_storage::OwnedAuditEventExtended;
 use datatab_storage::error::RepositoryError;
+use datatab_storage::pending_executions::{SqliteDecideAuditError, SqliteDecisionWriter};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -53,6 +58,17 @@ pub enum AuditError {
     NotFound(String),
     #[error("invalid parameter: {0}")]
     Validation(String),
+}
+
+/// Why a decision and its audit row could not be committed together.
+#[derive(Debug, thiserror::Error)]
+pub enum DecideAndAuditError {
+    #[error(transparent)]
+    Approval(#[from] ApprovalError),
+    #[error(transparent)]
+    Audit(#[from] AuditError),
+    #[error("{0}")]
+    Configuration(String),
 }
 
 impl From<AuditError> for EventSinkError {
@@ -107,6 +123,10 @@ impl PanicReport<'_> {
 #[derive(Clone)]
 pub struct AuditService {
     store: SqliteAuditStore,
+    /// The typed writer bound when the app and the `mcp` server open the
+    /// unified database. It shares the store's connection and commits a
+    /// decision with its audit row.
+    decision_writer: Option<SqliteDecisionWriter>,
     /// Whether to redact sensitive values in details_json and error_message.
     redact_sensitive: Arc<AtomicBool>,
     /// Whether audit is enabled.
@@ -135,6 +155,7 @@ impl AuditService {
     pub fn new(store: SqliteAuditStore) -> Self {
         Self {
             store,
+            decision_writer: None,
             redact_sensitive: Arc::new(AtomicBool::new(true)),
             enabled: Arc::new(AtomicBool::new(true)),
             capture_query_text: Arc::new(AtomicBool::new(false)),
@@ -143,6 +164,20 @@ impl AuditService {
             bridge_drop_counter: None,
             external_audit_dropped: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Wraps a repository whose connection is shared with the pending
+    /// execution store, and keeps the database path for display.
+    pub fn from_repository(repo: datatab_storage::AuditRepository, path: PathBuf) -> Self {
+        Self::new(SqliteAuditStore::from_repository(repo, path))
+    }
+
+    /// Binds the typed writer that commits decisions with their audit rows.
+    /// The app and the `mcp` server call this with the writer returned beside
+    /// the store by `StorageRuntime::audit_and_pending_executions`.
+    pub fn with_decision_writer(mut self, writer: SqliteDecisionWriter) -> Self {
+        self.decision_writer = Some(writer);
+        self
     }
 
     /// Returns a clone of the shared drop counter for the external-audit sink.
@@ -372,17 +407,175 @@ impl AuditService {
     /// - Category-specific required fields are missing
     /// - Storage operation fails
     pub fn record(&self, event: EventRecord) -> Result<EventRecord, AuditError> {
-        // Check if audit is enabled
         if !self.is_enabled() {
             return Ok(event);
         }
 
+        let (event, extended) = self.prepare_event(event)?;
+        self.store.record_prepared(event, extended)
+    }
+
+    /// Runs the in-memory audit pipeline once, for both `record()` and a
+    /// decision that must insert its row in the decision transaction.
+    fn prepare_event(
+        &self,
+        event: EventRecord,
+    ) -> Result<(EventRecord, OwnedAuditEventExtended), AuditError> {
         let event = Self::normalize_details_json(event)?;
 
         // Canonical validation — all validation happens here, before fingerprinting/redaction
         Self::validate_event(&event)?;
 
-        self.store.record(self.preprocess_event_for_storage(event)?)
+        let event = self.preprocess_event_for_storage(event)?;
+        let extended = OwnedAuditEventExtended::from_event(&event);
+
+        Ok((event, extended))
+    }
+
+    /// The shared preprocessing entry point. Returns `Ok(None)` when auditing
+    /// is disabled, so a decision commits without an audit row.
+    pub(crate) fn prepare_for_storage(
+        &self,
+        event: EventRecord,
+    ) -> Result<Option<(EventRecord, OwnedAuditEventExtended)>, AuditError> {
+        if !self.is_enabled() {
+            return Ok(None);
+        }
+
+        self.prepare_event(event).map(Some)
+    }
+
+    /// Atomically applies `decision` and records the event built from the
+    /// decided entry.
+    ///
+    /// With the writer bound, the decision, its audit row and the commit are
+    /// one transaction on the unified database. Without it, an in-memory store
+    /// records the audit row before changing its entry; a SQLite store fails
+    /// closed rather than committing an unaudited decision.
+    pub fn decide_and_record<F>(
+        &self,
+        approval_service: &mut ApprovalService,
+        pending_id: uuid::Uuid,
+        decision: ApprovalDecision,
+        normalized_rejection_reason: Option<&str>,
+        build_event: F,
+    ) -> Result<(PendingExecution, EventRecord), DecideAndAuditError>
+    where
+        F: FnOnce(&PendingExecution) -> EventRecord,
+    {
+        let mut build_event = Some(build_event);
+
+        if let Some(writer) = self.decision_writer.as_ref() {
+            let mut built_event = None;
+            let result = writer.decide_with_audit(
+                pending_id,
+                decision,
+                normalized_rejection_reason,
+                |decided| {
+                    let Some(build) = build_event.take() else {
+                        return Err(AuditError::Validation(
+                            "the decision callback ran more than once".to_string(),
+                        ));
+                    };
+                    let event = build(decided);
+                    match self.prepare_for_storage(event.clone()) {
+                        Ok(Some((prepared, extended))) => {
+                            built_event = Some(prepared);
+                            Ok(Some(extended))
+                        }
+                        Ok(None) => {
+                            built_event = Some(event);
+                            Ok(None)
+                        }
+                        Err(error) => Err(error),
+                    }
+                },
+            );
+
+            match result {
+                Ok((decided, audit_id)) => {
+                    let Some(mut event) = built_event else {
+                        return Err(DecideAndAuditError::Configuration(
+                            "the decision committed without building its audit event".to_string(),
+                        ));
+                    };
+                    event.id = audit_id;
+                    Ok((decided, event))
+                }
+                Err(SqliteDecideAuditError::Approval(error)) => Err(error.into()),
+                Err(SqliteDecideAuditError::Store(error)) => {
+                    Err(ApprovalError::Store(error).into())
+                }
+                Err(SqliteDecideAuditError::AuditRepository(error)) => {
+                    Err(AuditError::from(error).into())
+                }
+                Err(SqliteDecideAuditError::PrepareAudit(error)) => Err(error.into()),
+            }
+        } else if !self.is_enabled() {
+            let decided =
+                approval_service.decide(pending_id, decision, normalized_rejection_reason)?;
+            let Some(build) = build_event.take() else {
+                return Err(DecideAndAuditError::Configuration(
+                    "the decision callback ran more than once".to_string(),
+                ));
+            };
+            let event = build(&decided);
+            Ok((decided, event))
+        } else {
+            let mut built_event = None;
+            let mut audit_error = None;
+            let result = approval_service.decide_atomic(
+                pending_id,
+                decision,
+                normalized_rejection_reason,
+                &mut |decided| {
+                    let Some(build) = build_event.take() else {
+                        return Err(PendingStoreError::Backend(
+                            "the decision callback ran more than once".to_string(),
+                        ));
+                    };
+                    let event = build(decided);
+                    match self.prepare_for_storage(event.clone()) {
+                        Ok(Some((prepared, extended))) => {
+                            match self.store.record_prepared(prepared, extended) {
+                                Ok(recorded) => {
+                                    built_event = Some(recorded);
+                                    Ok(())
+                                }
+                                Err(error) => {
+                                    audit_error = Some(error);
+                                    Err(PendingStoreError::Backend(
+                                        "audit row could not be written".to_string(),
+                                    ))
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            built_event = Some(event);
+                            Ok(())
+                        }
+                        Err(error) => {
+                            audit_error = Some(error);
+                            Err(PendingStoreError::Backend(
+                                "audit event could not be prepared".to_string(),
+                            ))
+                        }
+                    }
+                },
+            );
+
+            if let Some(error) = audit_error {
+                return Err(error.into());
+            }
+
+            let decided = result?;
+            let event = built_event.ok_or_else(|| {
+                DecideAndAuditError::Configuration(
+                    "the decision committed without building its audit event".to_string(),
+                )
+            })?;
+            Ok((decided, event))
+        }
     }
 
     /// Validates an event's required fields based on its category.
@@ -1542,6 +1735,94 @@ mod tests {
             AuditService::build_truncated_envelope("hello world", 33).expect("should not error");
         let s = result.expect("33 bytes is exactly enough for minimal envelope");
         assert!(s.len() <= 33, "envelope length {} exceeds 33", s.len());
+    }
+
+    #[test]
+    fn decide_and_record_returns_the_prepared_event_it_stored() {
+        use datatab_core::observability::{
+            EventCategory, EventOutcome, EventRecord, EventSeverity, actions::MCP_REJECT_EXECUTION,
+        };
+
+        let rt = datatab_storage::StorageRuntime::in_memory()
+            .expect("in-memory storage runtime should succeed");
+        let (repo, store, writer) = rt
+            .audit_and_pending_executions()
+            .expect("the unified audit and pending store should open");
+        let service = AuditService::from_repository(repo, rt.datatab_db_path().to_path_buf())
+            .with_decision_writer(writer);
+        let mut approvals = datatab_approval::ApprovalService::new(Box::new(store));
+
+        let plan = datatab_approval::ExecutionPlan {
+            connection_id: "conn-a".to_string(),
+            actor_id: "agent-a".to_string(),
+            tool_id: "delete_rows".to_string(),
+            classification: serde_json::from_value(serde_json::json!("write"))
+                .expect("write classification"),
+            payload: serde_json::json!({"table": "users"}),
+        };
+        let pending = approvals
+            .request_execution(&plan)
+            .expect("request_execution should succeed");
+
+        let secret = "AKIAIOSFODNN7EXAMPLE";
+        let reason = format!("do not connect with the key {secret}");
+        let (_, event) = service
+            .decide_and_record(
+                &mut approvals,
+                pending.id,
+                datatab_approval::ApprovalDecision::Reject,
+                Some(&reason),
+                |_| {
+                    EventRecord::new(
+                        1,
+                        EventSeverity::Warn,
+                        EventCategory::Mcp,
+                        EventOutcome::Failure,
+                    )
+                    .with_typed_action(MCP_REJECT_EXECUTION)
+                    .with_summary("MCP execution rejected")
+                    .with_actor_id("reviewer")
+                    .with_object_ref("pending_execution", pending.id.to_string())
+                    .with_error("rejected", reason.as_str())
+                    .with_details_json(serde_json::json!({"reason": reason}).to_string())
+                },
+            )
+            .expect("the decision should commit with its audit row");
+
+        let returned_error = event
+            .error_message
+            .as_deref()
+            .expect("the rejection carries an error message");
+        assert!(
+            !returned_error.contains(secret),
+            "the returned event must be redacted, got: {returned_error}"
+        );
+        assert!(returned_error.contains("[REDACTED]"));
+
+        let returned_details = event
+            .details_json
+            .as_deref()
+            .expect("the rejection carries details");
+        assert!(
+            !returned_details.contains(secret),
+            "the returned details must be redacted, got: {returned_details}"
+        );
+
+        let stored = service
+            .query_extended(&crate::query::AuditQueryFilter::default())
+            .expect("audit query should succeed");
+        assert_eq!(stored.len(), 1);
+        assert_eq!(event.id, Some(stored[0].id));
+        assert_eq!(
+            Some(returned_error),
+            stored[0].error_message.as_deref(),
+            "the returned event must be the one that was stored"
+        );
+        assert_eq!(
+            Some(returned_details),
+            stored[0].details_json.as_deref(),
+            "the returned details must be the ones that were stored"
+        );
     }
 
     #[test]

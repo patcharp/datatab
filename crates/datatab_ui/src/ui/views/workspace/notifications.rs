@@ -166,6 +166,71 @@ impl Workspace {
             cx.notify();
         })
         .detach();
+
+        #[cfg(feature = "mcp")]
+        Self::spawn_pending_approvals_refresh(app_state, cx);
+    }
+
+    /// Starts the background read that keeps the pending approvals snapshot
+    /// current for the status bar and this window's notifications.
+    #[cfg(feature = "mcp")]
+    fn spawn_pending_approvals_refresh(app_state: &Entity<AppStateEntity>, cx: &mut Context<Self>) {
+        use datatab_app::pending_approvals::PENDING_APPROVALS_REFRESH_INTERVAL;
+
+        let cache = app_state.read(cx).pending_approvals_cache().clone();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                if this.upgrade().is_none() {
+                    break;
+                }
+
+                Self::refresh_pending_approvals_once(&cache, this.clone(), cx).await;
+
+                cx.background_executor()
+                    .timer(PENDING_APPROVALS_REFRESH_INTERVAL)
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    /// Reads the store off the UI thread now, after an in-app decision.
+    #[cfg(feature = "mcp")]
+    pub(super) fn refresh_pending_approvals_now(&mut self, cx: &mut Context<Self>) {
+        let cache = self.app_state.read(cx).pending_approvals_cache().clone();
+
+        cx.spawn(async move |this, cx| {
+            Self::refresh_pending_approvals_once(&cache, this, cx).await;
+        })
+        .detach();
+    }
+
+    /// Reads the pending store on the background executor and repaints this
+    /// window once the snapshot changed.
+    #[cfg(feature = "mcp")]
+    async fn refresh_pending_approvals_once(
+        cache: &datatab_app::pending_approvals::PendingApprovalsCache,
+        this: WeakEntity<Self>,
+        cx: &mut AsyncApp,
+    ) {
+        let cache = cache.clone();
+        let read = cx
+            .background_executor()
+            .spawn(async move { cache.refresh() });
+
+        if !read.await {
+            return;
+        }
+
+        let Some(workspace) = this.upgrade() else {
+            return;
+        };
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.status_bar.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        });
     }
 
     fn record_finished_tasks(&mut self, cx: &mut Context<Self>) {
@@ -178,31 +243,31 @@ impl Workspace {
         });
     }
 
-    /// MCP executions waiting for a decision; empty without MCP support or
-    /// when the governance service cannot list them.
+    /// MCP executions waiting for a decision, from the background-refreshed
+    /// snapshot; empty without MCP support, after a listing error, or before
+    /// the first refresh.
     #[cfg(feature = "mcp")]
     fn pending_approvals(&self, cx: &App) -> Vec<PendingApproval> {
         use crate::ui::document::McpApprovalsView;
 
-        let pending = match self.app_state.read(cx).list_mcp_pending_executions() {
-            Ok(pending) => pending,
-            Err(error) => {
-                log::debug!("Failed to list pending MCP approvals: {error}");
-                return Vec::new();
-            }
-        };
+        let snapshot = self.app_state.read(cx).pending_approvals_cache().snapshot();
 
-        pending
-            .into_iter()
+        if snapshot.error().is_some() {
+            return Vec::new();
+        }
+
+        snapshot
+            .entries()
+            .iter()
             .map(|pending| PendingApproval {
                 classification_label: McpApprovalsView::classification_display(
                     pending.classification,
                 ),
                 classification_tone: McpApprovalsView::classification_tone(pending.classification),
-                id: pending.id,
-                tool_id: pending.tool_id,
-                actor_id: pending.actor_id,
-                connection_id: pending.connection_id,
+                id: pending.id.clone(),
+                tool_id: pending.tool_id.clone(),
+                actor_id: pending.actor_id.clone(),
+                connection_id: pending.connection_id.clone(),
                 created_at_epoch_ms: pending.created_at_epoch_ms,
             })
             .collect()
@@ -882,7 +947,18 @@ mod tests {
     use crate::keymap::{Command, ContextId, FocusTarget};
     use crate::ui::document::DocumentIcon;
     use crate::ui::views::workspace::Workspace;
+    #[cfg(feature = "mcp")]
+    use datatab_app::pending_approvals::{
+        PENDING_APPROVALS_REFRESH_INTERVAL, PendingApprovalsCache, PendingApprovalsSnapshot,
+    };
+    #[cfg(feature = "mcp")]
+    use datatab_approval::{
+        ApprovalDecision, ExecutionPlan, InMemoryPendingExecutionStore, PendingExecution,
+        PendingExecutionStore, PendingStoreError,
+    };
     use datatab_components::composites::BellUrgency;
+    #[cfg(feature = "mcp")]
+    use datatab_ui_base::McpRuntimeEventRaised;
     use datatab_ui_base::notifications::{
         NotificationFilter, NotificationKey, NotificationUrgency,
     };
@@ -895,7 +971,13 @@ mod tests {
     };
     use std::cell::RefCell;
     use std::rc::Rc;
+    #[cfg(feature = "mcp")]
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+    #[cfg(feature = "mcp")]
+    use std::time::{SystemTime, UNIX_EPOCH};
+    #[cfg(feature = "mcp")]
+    use uuid::Uuid;
 
     /// Keeps the latest rendered accessibility frame of the window it observes.
     #[derive(Default)]
@@ -903,7 +985,108 @@ mod tests {
 
     impl FrameObserver for FrameCapture {
         fn accessibility_updated(&self, frame: &AccessibilityFrame) {
-            *self.0.lock().expect("frame capture lock") = Some(frame.clone());
+            *self
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(frame.clone());
+        }
+    }
+
+    /// A pending store that counts its reads, so a draw can be shown to take
+    /// none.
+    #[cfg(feature = "mcp")]
+    struct CountingStore {
+        inner: Mutex<InMemoryPendingExecutionStore>,
+        reads: AtomicUsize,
+    }
+
+    #[cfg(feature = "mcp")]
+    impl CountingStore {
+        fn reads(&self) -> usize {
+            self.reads.load(Ordering::Relaxed)
+        }
+
+        fn reset_reads(&self) {
+            self.reads.store(0, Ordering::Relaxed);
+        }
+
+        fn inner(&self) -> std::sync::MutexGuard<'_, InMemoryPendingExecutionStore> {
+            self.inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        }
+
+        fn inner_mut(&mut self) -> &mut InMemoryPendingExecutionStore {
+            self.inner
+                .get_mut()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        }
+    }
+
+    #[cfg(feature = "mcp")]
+    impl PendingExecutionStore for CountingStore {
+        fn create_pending(
+            &mut self,
+            plan: &ExecutionPlan,
+            expires_at: Option<i64>,
+        ) -> Result<PendingExecution, PendingStoreError> {
+            self.inner_mut().create_pending(plan, expires_at)
+        }
+
+        fn get_pending(&self, id: Uuid) -> Result<Option<PendingExecution>, PendingStoreError> {
+            self.inner().get_pending(id)
+        }
+
+        fn get_execution(&self, id: Uuid) -> Result<Option<PendingExecution>, PendingStoreError> {
+            self.inner().get_execution(id)
+        }
+
+        fn decide(
+            &mut self,
+            id: Uuid,
+            decision: ApprovalDecision,
+            rejection_reason: Option<&str>,
+        ) -> Result<Option<PendingExecution>, PendingStoreError> {
+            self.inner_mut().decide(id, decision, rejection_reason)
+        }
+
+        fn decide_atomic(
+            &mut self,
+            id: Uuid,
+            decision: ApprovalDecision,
+            rejection_reason: Option<&str>,
+            before_commit: &mut dyn FnMut(&PendingExecution) -> Result<(), PendingStoreError>,
+        ) -> Result<Option<PendingExecution>, PendingStoreError> {
+            self.inner_mut()
+                .decide_atomic(id, decision, rejection_reason, before_commit)
+        }
+
+        fn list_pending(&self) -> Result<Vec<PendingExecution>, PendingStoreError> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.inner().list_pending()
+        }
+
+        fn consume_approved(
+            &mut self,
+            plan: &ExecutionPlan,
+        ) -> Result<Option<PendingExecution>, PendingStoreError> {
+            self.inner_mut().consume_approved(plan)
+        }
+
+        fn purge_terminal_and_expired(&mut self, now_ms: i64) -> Result<usize, PendingStoreError> {
+            self.inner_mut().purge_terminal_and_expired(now_ms)
+        }
+    }
+
+    #[cfg(feature = "mcp")]
+    fn sample_plan(tool_id: &str) -> ExecutionPlan {
+        ExecutionPlan {
+            connection_id: "conn-a".to_string(),
+            actor_id: "agent-outside".to_string(),
+            tool_id: tool_id.to_string(),
+            classification: serde_json::from_value(serde_json::json!("write"))
+                .expect("write classification"),
+            payload: serde_json::json!({ "table": "orders" }),
         }
     }
 
@@ -963,20 +1146,12 @@ mod tests {
             self.window.update(|window, _| window.refresh());
             self.window.run_until_parked();
 
-            #[expect(
-                clippy::unwrap_in_result,
-                reason = "test harness: retains the existing \
-                          panic-on-poisoned-mutex policy for the frame-capture \
-                          lock, and panics when no frame has been drawn yet \
-                          instead of encoding that state in the `Option` return"
-            )]
             let frame = self
                 .frames
                 .0
                 .lock()
-                .expect("frame capture lock")
-                .clone()
-                .expect("the window rendered a frame");
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()?;
 
             frame
                 .nodes()
@@ -1016,6 +1191,70 @@ mod tests {
             let workspace = self.workspace.clone();
             self.window
                 .update(|_, cx| workspace.read(cx).notifications_snapshot(cx).urgency())
+        }
+
+        #[cfg(feature = "mcp")]
+        fn cache(&mut self) -> PendingApprovalsCache {
+            let app_state = self.app_state.clone();
+            self.window
+                .update(|_, cx| app_state.read(cx).pending_approvals_cache().clone())
+        }
+
+        #[cfg(feature = "mcp")]
+        fn snapshot(&mut self) -> PendingApprovalsSnapshot {
+            self.cache().snapshot()
+        }
+
+        /// How many times the app read the pending store through the
+        /// approvals list path.
+        #[cfg(feature = "mcp")]
+        fn pending_list_reads(&mut self) -> usize {
+            let app_state = self.app_state.clone();
+            self.window
+                .update(|_, cx| app_state.read(cx).mcp_pending_list_read_count())
+        }
+
+        /// Whether GPUI has a frame scheduled that has not been drawn yet.
+        #[cfg(feature = "mcp")]
+        fn frame_pending(&mut self) -> bool {
+            self.window.update(|window, _| window.frame_pending())
+        }
+
+        /// The status bar's approvals chip as the last drawn frame announces
+        /// it, without drawing another frame.
+        #[cfg(feature = "mcp")]
+        fn status_approvals_name(&mut self) -> Option<String> {
+            let frame = self
+                .frames
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()?;
+
+            datatab_components::accessibility::accessible_name(&frame, "status-bar-approvals")
+        }
+
+        /// The bell's unread badge as the last drawn frame announces it, or
+        /// `None` when the bell drew no badge.
+        #[cfg(feature = "mcp")]
+        fn bell_badge_name(&mut self) -> Option<String> {
+            let frame = self
+                .frames
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()?;
+
+            datatab_components::accessibility::accessible_name(&frame, "notifications-badge")
+        }
+
+        /// Lets one background refresh interval pass.
+        #[cfg(feature = "mcp")]
+        fn advance_refresh_interval(&mut self) {
+            self.window
+                .executor()
+                .advance_clock(PENDING_APPROVALS_REFRESH_INTERVAL);
+            self.window.run_until_parked();
         }
     }
 
@@ -1127,6 +1366,240 @@ mod tests {
         assert_eq!(active_icon, Some(DocumentIcon::Audit));
         assert!(!harness.is_open());
         assert_eq!(harness.urgency(), NotificationUrgency::None);
+    }
+
+    /// The status bar and the notification list draw from the snapshot: a
+    /// frame takes no read of the pending store, even when an approval is
+    /// waiting.
+    #[cfg(feature = "mcp")]
+    #[gpui::test]
+    fn drawing_reads_no_pending_store(cx: &mut TestAppContext) {
+        let mut harness = open_workspace(cx);
+
+        let mut seeded = InMemoryPendingExecutionStore::default();
+        let pending = seeded
+            .create_pending(&sample_plan("delete_records"), None)
+            .expect("seed a pending execution");
+        let store = Arc::new(CountingStore {
+            inner: Mutex::new(seeded),
+            reads: AtomicUsize::new(0),
+        });
+
+        let cache = harness.cache();
+        cache.set_store(store.clone());
+        assert!(cache.refresh(), "the seed changes the empty snapshot");
+        store.reset_reads();
+
+        let list_reads_before = harness.pending_list_reads();
+        harness.redraw();
+        harness.click("notifications-bell");
+        harness.redraw();
+
+        assert_eq!(
+            store.reads(),
+            0,
+            "drawing the status bar and the notification list must read no pending store"
+        );
+        assert_eq!(
+            harness.pending_list_reads(),
+            list_reads_before,
+            "drawing must not take the approvals list path"
+        );
+        assert!(
+            harness.is_rendered(&format!("notification-review-approval-{}", pending.id)),
+            "the notification list drew its approval from the snapshot"
+        );
+        let approvals = harness
+            .status_approvals_name()
+            .expect("the status bar drew the approvals chip from the snapshot");
+        assert!(
+            approvals.contains('1'),
+            "the chip shows the snapshot's count, got {approvals:?}"
+        );
+    }
+
+    /// A request written by another process appears on the next interval and
+    /// asks the window to repaint; a request that expires or is decided there
+    /// disappears the same way.
+    #[cfg(feature = "mcp")]
+    #[gpui::test]
+    fn an_external_request_appears_and_disappears_on_the_interval(cx: &mut TestAppContext) {
+        let mut harness = open_workspace(cx);
+        let app_state = harness.app_state.clone();
+        let mut store = harness.window.update(|_, cx| {
+            app_state
+                .read(cx)
+                .storage_runtime()
+                .pending_executions()
+                .expect("open a second pending store")
+        });
+        let plan = sample_plan("delete_records");
+
+        harness.redraw();
+        assert!(!harness.frame_pending(), "the drawn frame is clean");
+
+        let pending = store
+            .create_pending(&plan, None)
+            .expect("write a pending execution from outside");
+        harness.advance_refresh_interval();
+
+        assert_eq!(
+            harness.snapshot().entries().len(),
+            1,
+            "the external request appears within one interval"
+        );
+        let approvals = harness
+            .status_approvals_name()
+            .expect("the background read repaints the window with the external request");
+        assert!(approvals.contains('1'), "got {approvals:?}");
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        store
+            .create_pending(&plan, Some(now_ms - 1))
+            .expect("write an already expired request from outside");
+        harness.advance_refresh_interval();
+        assert_eq!(
+            harness.snapshot().entries().len(),
+            1,
+            "an expired request never reaches the snapshot"
+        );
+
+        store
+            .decide(pending.id, ApprovalDecision::Reject, None)
+            .expect("decide the request from outside");
+        harness.advance_refresh_interval();
+        assert!(
+            harness.snapshot().is_empty(),
+            "a request decided elsewhere disappears within one interval"
+        );
+        assert_eq!(
+            harness.status_approvals_name(),
+            None,
+            "the repainted status bar drops the decided request"
+        );
+    }
+
+    /// A request already drawn from the snapshot disappears when it expires.
+    #[cfg(feature = "mcp")]
+    #[gpui::test]
+    fn a_snapshot_request_disappears_when_it_expires(cx: &mut TestAppContext) {
+        let mut harness = open_workspace(cx);
+        let app_state = harness.app_state.clone();
+        let mut store = harness.window.update(|_, cx| {
+            app_state
+                .read(cx)
+                .storage_runtime()
+                .pending_executions()
+                .expect("open a second pending store")
+        });
+        let pending = store
+            .create_pending(&sample_plan("delete_records"), None)
+            .expect("write a pending execution from outside");
+
+        harness.advance_refresh_interval();
+        assert_eq!(
+            harness.snapshot().entries().len(),
+            1,
+            "the request reaches the snapshot"
+        );
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        let connection = harness.window.update(|_, cx| {
+            app_state
+                .read(cx)
+                .storage_runtime()
+                .open_datatab_db()
+                .expect("open the database")
+        });
+        let sql = format!(
+            "UPDATE app_pending_executions SET expires_at = {} WHERE id = '{}'",
+            now_ms - 1,
+            pending.id
+        );
+        connection
+            .execute(&sql, [])
+            .expect("expire the request from outside");
+
+        harness.advance_refresh_interval();
+        assert!(
+            harness.snapshot().is_empty(),
+            "a request already in the snapshot disappears when it expires"
+        );
+    }
+
+    /// An in-app request and decision show at once, without waiting for the
+    /// next interval: the snapshot holds the request and the status bar and
+    /// bell draw it.
+    #[cfg(feature = "mcp")]
+    #[gpui::test]
+    fn an_in_app_request_and_decision_refresh_the_snapshot_at_once(cx: &mut TestAppContext) {
+        let mut harness = open_workspace(cx);
+        let app_state = harness.app_state.clone();
+
+        let pending = harness.window.update(|_, cx| {
+            app_state.update(cx, |state, cx| {
+                state
+                    .request_mcp_execution_and_emit(
+                        "agent-a".to_string(),
+                        "conn-a".to_string(),
+                        "delete_records".to_string(),
+                        serde_json::from_value(serde_json::json!("destructive"))
+                            .expect("destructive classification"),
+                        serde_json::json!({ "table": "items" }),
+                        cx,
+                    )
+                    .expect("queue an in-app request")
+            })
+        });
+        harness.window.run_until_parked();
+
+        assert_eq!(
+            harness.snapshot().entries().len(),
+            1,
+            "the in-app request reaches the snapshot without an interval"
+        );
+        let approvals = harness
+            .status_approvals_name()
+            .expect("the in-app request repaints the status bar without an interval");
+        assert!(
+            approvals.contains('1'),
+            "the status bar chip shows the request, got {approvals:?}"
+        );
+        assert_eq!(
+            harness.bell_badge_name().as_deref(),
+            Some("1"),
+            "the bell repaints with the request without an interval"
+        );
+
+        harness.click("notifications-bell");
+        assert!(
+            harness.is_rendered(&format!("notification-review-approval-{}", pending.id)),
+            "the notification list drew its approval from the snapshot"
+        );
+
+        harness.window.update(|_, cx| {
+            app_state.update(cx, |state, cx| {
+                state
+                    .approve_mcp_pending_execution(&pending.id)
+                    .expect("approve in the app");
+
+                for event in state.drain_mcp_runtime_events() {
+                    cx.emit(McpRuntimeEventRaised { event });
+                }
+            });
+        });
+        harness.window.run_until_parked();
+
+        assert!(
+            harness.snapshot().is_empty(),
+            "the in-app decision reaches the snapshot without an interval"
+        );
     }
 
     /// The keys the default keymap gives `command` in the global layer, in
@@ -1576,6 +2049,10 @@ mod tests {
                     .expect("queue a pending execution")
             })
         });
+
+        // The notification list draws from the snapshot, which the
+        // background reader picks up on its interval.
+        harness.advance_refresh_interval();
         assert_eq!(harness.urgency(), NotificationUrgency::Approval);
 
         harness.click("notifications-bell");

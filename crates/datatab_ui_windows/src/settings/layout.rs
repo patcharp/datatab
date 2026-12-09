@@ -288,10 +288,13 @@ pub(super) fn master_list_toolbar(children: Vec<AnyElement>) -> Div {
 
 /// Master list column of a master-detail page: a fixed-width column with a
 /// line on its right edge, the toolbar on top and the scrolling rows.
+/// `on_press` runs for a press on the panel's background, so a press that is
+/// not a button or a row gives the list the keyboard.
 pub(super) fn master_list_panel(
     id: impl Into<ElementId>,
     toolbar: impl IntoElement,
     rows: impl IntoElement,
+    on_press: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     cx: &App,
 ) -> Div {
     div()
@@ -302,6 +305,7 @@ pub(super) fn master_list_panel(
         .flex_col()
         .border_r_1()
         .border_color(cx.theme().border)
+        .on_mouse_down(MouseButton::Left, on_press)
         .child(toolbar)
         .child(
             div()

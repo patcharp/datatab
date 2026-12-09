@@ -1,0 +1,140 @@
+diff --git a/src/resizable/mod.rs b/src/resizable/mod.rs
+index 029ecc7..cc5f219 100644
+--- a/src/resizable/mod.rs
++++ b/src/resizable/mod.rs
+@@ -1009,6 +1009,60 @@ mod tests {
+         );
+     }
+ 
++    struct OpeningHarness {
++        open: bool,
++        widths: Rc<std::cell::RefCell<Vec<Pixels>>>,
++    }
++
++    impl Render for OpeningHarness {
++        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
++            let widths = self.widths.clone();
++            let probe = gpui::canvas(
++                move |bounds, _, _| widths.borrow_mut().push(bounds.size.width),
++                |_, _, _, _| {},
++            )
++            .size_full();
++
++            div().w(px(1600.)).h(px(100.)).when(self.open, |this| {
++                this.child(
++                    h_resizable("opening")
++                        .child(resizable_panel().size(px(200.)).child(div().size_full()))
++                        .child(resizable_panel().size(px(200.)).child(probe)),
++                )
++            })
++        }
++    }
++
++    /// A group that appears with only sized panels, as a split does when its
++    /// second pane is shown, fills the container on its very first frame
++    /// instead of flashing at the raw initial sizes.
++    #[gpui::test]
++    fn sized_panels_fill_the_container_on_the_first_frame(cx: &mut TestAppContext) {
++        let widths = Rc::new(std::cell::RefCell::new(Vec::new()));
++        let (view, cx) = cx.add_window_view({
++            let widths = widths.clone();
++            move |_, _| OpeningHarness {
++                open: false,
++                widths,
++            }
++        });
++        cx.update(|window, cx| window.draw(cx).clear(cx));
++
++        view.update(cx, |view, cx| {
++            view.open = true;
++            cx.notify();
++        });
++        cx.run_until_parked();
++        cx.update(|window, cx| window.draw(cx).clear(cx));
++
++        let widths = widths.borrow();
++        assert!(!widths.is_empty());
++        assert!(
++            widths.iter().all(|width| *width == px(800.)),
++            "every frame must split the container evenly: {widths:?}"
++        );
++    }
++
+     struct SizedGroupHarness;
+ 
+     impl Render for SizedGroupHarness {
+diff --git a/src/resizable/panel.rs b/src/resizable/panel.rs
+index aa17631..25ce2ea 100644
+--- a/src/resizable/panel.rs
++++ b/src/resizable/panel.rs
+@@ -3,7 +3,7 @@ use std::{ops::Range, rc::Rc};
+ use gpui::{
+     Along, AnyElement, App, AppContext, Axis, Bounds, Context, Element, ElementId, Empty, Entity,
+     EventEmitter, InteractiveElement as _, IntoElement, IsZero as _, MouseMoveEvent, MouseUpEvent,
+-    ParentElement, Pixels, Render, RenderOnce, Style, StyleRefinement, Styled, Window, div,
++    ParentElement, Pixels, Render, RenderOnce, Style, StyleRefinement, Styled, Window, div, px,
+     prelude::FluentBuilder,
+ };
+ 
+@@ -148,6 +148,17 @@ impl RenderOnce for ResizablePanelGroup {
+             state.sync_panels_count(self.axis, panels_count, cx);
+         });
+ 
++        // A group that has never been measured would lay its sized panels out
++        // at their raw initial sizes for one frame, leaving the rest of the
++        // container empty, before `adjust_to_container_size` scales them to
++        // fill it. When every panel has an initial size, that scaling is a
++        // pure ratio, so flex can produce it on the first frame directly.
++        let fill_by_ratio = state.read(cx).container_size().is_zero()
++            && self
++                .children
++                .iter()
++                .all(|panel| !panel.fixed && panel.initial_size.is_some_and(|size| !size.is_zero()));
++
+         container
+             .id(self.id)
+             .size_full()
+@@ -166,6 +177,7 @@ impl RenderOnce for ResizablePanelGroup {
+                         panel.axis = self.axis;
+                         panel.state = Some(state.clone());
+                         panel.handle_appearance = self.handle_appearance.clone();
++                        panel.fill_by_ratio = fill_by_ratio;
+                         panel
+                     }),
+             )
+@@ -253,6 +265,9 @@ pub struct ResizablePanel {
+     style: StyleRefinement,
+     handle_appearance: Option<ResizeHandleRenderer>,
+     fixed: bool,
++    /// Set by the group for its first, unmeasured frame: share the container
++    /// in proportion to the initial sizes instead of taking them literally.
++    fill_by_ratio: bool,
+ }
+ 
+ impl ResizablePanel {
+@@ -269,6 +284,7 @@ impl ResizablePanel {
+             style: StyleRefinement::default(),
+             handle_appearance: None,
+             fixed: false,
++            fill_by_ratio: false,
+         }
+     }
+ 
+@@ -360,6 +376,17 @@ impl RenderOnce for ResizablePanel {
+             // 3. initial_size is Some and size is Some, use `size`.
+             .when(self.initial_size.is_none(), |this| this.flex_shrink_1())
+             .when_some(self.initial_size, |this, initial_size| {
++                if self.fill_by_ratio && panel_state.size.is_none() {
++                    // Grow factors proportional to the initial sizes from a
++                    // zero basis split the container in exactly the ratio
++                    // `adjust_to_container_size` settles on afterwards.
++                    return this.flex_basis(px(0.)).map(|mut this| {
++                        this.style().flex_grow = Some(initial_size.as_f32());
++                        this.style().flex_shrink = Some(1.);
++                        this
++                    });
++                }
++
+                 // The `self.size` is None, that mean the initial size for the panel,
+                 // so we need set `flex_shrink_0` To let it keep the initial size.
+                 this.when(

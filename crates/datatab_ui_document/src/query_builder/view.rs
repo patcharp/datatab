@@ -11,7 +11,9 @@ use gpui_component::ActiveTheme;
 use gpui_component::theme::Theme;
 
 use crate::query_builder::mutation_state::BuilderMode;
-use datatab_components::composites::{RailOwner, rail_scroll_area, render_rail_menu};
+use datatab_components::composites::{
+    RailOwner, RailPlaceHandler, rail_scroll_area, render_rail_menu,
+};
 
 /// Keycap on the Run button: the builder runs on Cmd/Ctrl+Enter.
 #[cfg(target_os = "macos")]
@@ -70,6 +72,8 @@ pub(crate) fn render_panel(
         panel.sweep_stale_join_condition_state();
     }
 
+    panel.apply_pending_builder_focus(window, cx);
+
     if panel.pending_assign_rebuild {
         panel.pending_assign_rebuild = false;
         panel.rebuild_assign_inputs(window, cx);
@@ -82,7 +86,19 @@ pub(crate) fn render_panel(
         .as_ref()
         .is_some_and(|handle| handle.contains_focused(window, cx));
     let rows = panel.rail_rows(cx);
-    panel.rail_mark = panel.rail.mark(&rows, rail_active, cx);
+    let place: RailPlaceHandler = {
+        let entity = cx.entity().downgrade();
+        std::rc::Rc::new(
+            move |row: &str, field: Option<&str>, _window: &mut Window, cx: &mut gpui::App| {
+                if let Some(entity) = entity.upgrade() {
+                    entity.update(cx, |panel, cx| panel.place_rail_cursor(row, field, cx));
+                }
+            },
+        )
+    };
+    panel.rail_mark = panel
+        .rail
+        .mark_with_place(&rows, rail_active, Some(place), cx);
 
     let theme = cx.theme().clone();
 

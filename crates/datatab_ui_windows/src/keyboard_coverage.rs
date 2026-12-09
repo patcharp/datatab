@@ -26,6 +26,14 @@ pub(crate) const SETTINGS: SurfaceRegistry = SurfaceRegistry {
             "settings-close",
             KeyboardPath::Command(Command::CloseWindow),
         ),
+        (
+            crate::settings::confirmation::CANCEL_ID,
+            KeyboardPath::TabStop,
+        ),
+        (
+            crate::settings::confirmation::CONFIRM_ID,
+            KeyboardPath::TabStop,
+        ),
         // Save, new and import of every section.
         ("save-*", KeyboardPath::Command(Command::SaveQuery)),
         ("updates-save", KeyboardPath::Command(Command::SaveQuery)),

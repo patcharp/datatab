@@ -71,7 +71,6 @@ impl Render for Harness {
 }
 
 fn init_runtime(cx: &mut TestAppContext) {
-    cx.update(gpui_component::init);
     cx.update(theme::init);
     cx.update(|cx| {
         let host = cx.new(|_cx| ToastHost::new());
@@ -3387,6 +3386,45 @@ impl gpui::FrameObserver for MenuWidths {
 }
 
 #[gpui::test]
+fn completion_highlight_marks_fuzzy_matches_of_the_filter_text(cx: &mut TestAppContext) {
+    let mut editor = open_editor(cx, "select * from ", false);
+    let document = editor.document.clone();
+    editor.window.update(|window, cx| {
+        let item = |label: &str, filter: Option<&str>| lsp_types::CompletionItem {
+            label: label.to_string(),
+            filter_text: filter.map(str::to_string),
+            ..Default::default()
+        };
+        let code_editor = document.read(cx).editor.input_state.clone();
+        let single_line = cx
+            .new(|cx| crate::completion_support::new_single_line_completion_state(window, cx, ""));
+        for input in [code_editor, single_line] {
+            let highlight = input.read(cx).lsp().completion_highlighter().clone();
+            assert_eq!(
+                highlight("zzz", &item("alarm_message", Some("messa"))),
+                vec![6..11]
+            ); // filter_text wins
+            assert_eq!(
+                highlight("messa", &item("alarm_message", None)),
+                vec![6..11]
+            ); // falls back to the query
+            assert_eq!(
+                highlight("MESSA", &item("alarm_message", None)),
+                vec![6..11]
+            ); // case-insensitive
+            assert_eq!(highlight("us", &item("users", Some("us"))), vec![0..2]); // prefix as before
+            assert_eq!(
+                highlight("um", &item("user_mail", Some("um"))),
+                vec![0..1, 5..6]
+            ); // apart, in order
+            assert_eq!(highlight("ïv", &item("naïve_col", None)), vec![2..5]); // byte offsets
+            assert!(highlight("users", &item("users", Some(""))).is_empty()); // Some("") paints nothing
+            assert!(highlight("xyz", &item("users", Some("xyz"))).is_empty()); // no match
+        }
+    });
+}
+
+#[gpui::test]
 fn completion_menu_fits_long_labels_and_caps_its_width(cx: &mut TestAppContext) {
     let mut editor = open_editor(cx, "select * from ", false);
     let document = editor.document.clone();
@@ -3467,23 +3505,14 @@ fn escape_with_an_open_completion_menu_closes_it_and_stays_in_insert(cx: &mut Te
     });
     editor.window.run_until_parked();
 
-    let menu_open = |editor: &mut Fixture| {
-        let document = editor.document.clone();
-        editor.window.update(|_, cx| {
-            document
-                .read(cx)
-                .editor
-                .input_state
-                .read(cx)
-                .completion_menu_state()
-                .open
-        })
-    };
-    assert!(menu_open(&mut editor));
+    assert!(completion_menu_open(&mut editor));
 
     editor.keys("escape");
 
-    assert!(!menu_open(&mut editor), "Esc closes the completion menu");
+    assert!(
+        !completion_menu_open(&mut editor),
+        "Esc closes the completion menu"
+    );
     assert_eq!(editor.mode(), Some(VimMode::Insert));
     assert!(editor.editor_focused());
 
@@ -3776,7 +3805,92 @@ fn ctrl_j_and_ctrl_k_move_through_an_open_completion_menu(cx: &mut TestAppContex
     editor.keys("ctrl-j ctrl-j ctrl-k enter");
 
     assert_eq!(editor.text().lines().next(), Some("selection"));
+    assert_eq!(editor.text(), "selection");
     assert!(editor.commands().is_empty());
+}
+
+fn open_completion_cycle_editor(cx: &mut TestAppContext) -> (Fixture, String, String) {
+    let mut editor = open_editor(cx, "sel", false);
+    editor.set_cursor(3);
+
+    let document = editor.document.clone();
+    editor.window.update(|_, cx| {
+        let input = document.read(cx).editor.input_state.clone();
+        input.update(cx, |state, cx| {
+            let items = ["select", "selection", "selector"]
+                .into_iter()
+                .map(|label| lsp_types::CompletionItem {
+                    label: label.to_string(),
+                    ..Default::default()
+                })
+                .collect();
+            state.present_completion_items(0, "sel", items, cx);
+        });
+    });
+    editor.window.run_until_parked();
+    let (first, second) = editor.window.update(|_, cx| {
+        let input = document.read(cx).editor.input_state.read(cx);
+        let menu = input.completion_menu_state();
+        assert!(menu.open);
+        let [first, second, ..] = menu.items.as_slice() else {
+            panic!("the open menu needs at least two items to test cycling");
+        };
+        (first.label.clone(), second.label.clone())
+    });
+    (editor, first, second)
+}
+
+fn completion_menu_open(editor: &mut Fixture) -> bool {
+    let document = editor.document.clone();
+    editor.window.update(|_, cx| {
+        document
+            .read(cx)
+            .editor
+            .input_state
+            .read(cx)
+            .completion_menu_state()
+            .open
+    })
+}
+
+#[gpui::test]
+fn tab_cycle_through_the_real_menu_writes_and_steps_back(cx: &mut TestAppContext) {
+    let (mut editor, first, second) = open_completion_cycle_editor(cx);
+
+    editor.keys("tab");
+    assert_eq!(editor.text(), first);
+    assert!(completion_menu_open(&mut editor));
+    editor.keys("tab");
+    assert!(
+        editor.editor_focused(),
+        "the second Tab must keep editor focus"
+    );
+    assert_eq!(editor.text(), second);
+    editor.keys("shift-tab");
+    assert_eq!(editor.text(), first);
+    assert!(completion_menu_open(&mut editor));
+}
+
+#[gpui::test]
+fn tab_cycle_through_the_real_menu_escape_restores_the_word(cx: &mut TestAppContext) {
+    let (mut editor, _, second) = open_completion_cycle_editor(cx);
+
+    editor.keys("tab tab");
+    assert_eq!(editor.text(), second);
+    editor.keys("escape");
+    assert_eq!(editor.text(), "sel");
+    assert!(!completion_menu_open(&mut editor));
+}
+
+#[cfg(not(target_os = "macos"))]
+#[gpui::test]
+fn tab_cycle_through_the_real_menu_undoes_in_one_step(cx: &mut TestAppContext) {
+    let (mut editor, _, second) = open_completion_cycle_editor(cx);
+
+    editor.keys("tab tab enter");
+    assert_eq!(editor.text(), second);
+    editor.keys("ctrl-z");
+    assert_eq!(editor.text(), "sel");
 }
 
 #[gpui::test]

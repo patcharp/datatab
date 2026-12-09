@@ -477,18 +477,29 @@ pub(crate) fn partial_delete_label(
 }
 
 /// Warning for a batch delete that left out items whose identity could not be
-/// read, with the deleted and skipped counts interpolated.
+/// read, with the deleted and skipped counts interpolated. `lost_marks` is how
+/// many of the skipped items cannot keep their delete mark across the reload
+/// that follows; it is 0 when no reload follows.
 pub(crate) fn bulk_delete_unidentified_label(
     kind: MutationItemKind,
     done: usize,
     skipped: usize,
+    lost_marks: usize,
 ) -> String {
     let key = match kind {
         MutationItemKind::Row => "document.data.mutation.toast.unidentified_delete.row",
         MutationItemKind::Document => "document.data.mutation.toast.unidentified_delete.document",
     };
 
-    datatab_i18n::t!(key, done = done, skipped = skipped)
+    let mut text = datatab_i18n::t!(key, done = done, skipped = skipped);
+    if lost_marks > 0 {
+        let bucket = if lost_marks == 1 { "one" } else { "many" };
+        let lost_key =
+            format!("document.data.mutation.toast.unidentified_delete.marks_lost.{bucket}");
+        text.push(' ');
+        text.push_str(&datatab_i18n::t!(&lost_key, count = lost_marks));
+    }
+    text
 }
 
 /// Toast text for a batch delete that completed in full, with the number of
@@ -623,6 +634,32 @@ pub(crate) fn delete_confirm_copy(count: usize) -> (String, String) {
             ),
         )
     }
+}
+
+/// Confirmation copy for a document deleted from the tree: its tree row and
+/// the key values the delete resolves against, so a menu that was still open
+/// over another row cannot be confirmed for the wrong document.
+pub(crate) fn delete_document_confirm_copy(
+    label: &str,
+    identity: Option<&str>,
+) -> (String, String) {
+    let title = datatab_i18n::t!(
+        "document.data.context_menu.delete_confirm.title.document",
+        document = label
+    );
+    let description = match identity {
+        Some(identity) => datatab_i18n::t!(
+            "document.data.context_menu.delete_confirm.description.document",
+            document = label,
+            identity = identity
+        ),
+        None => datatab_i18n::t!(
+            "document.data.context_menu.delete_confirm.description.document_unnamed",
+            document = label
+        ),
+    };
+
+    (title, description)
 }
 
 /// Task-panel description for a running script, with the query language's
@@ -2604,6 +2641,20 @@ pub(crate) fn collection_json_invalid(error: &str) -> String {
     datatab_i18n::t!("document.collection.json.invalid", error = error)
 }
 
+/// What the unsaved-changes dialog and the tab's dirty dot say about JSON view
+/// edits: how many documents the text changes, or that it cannot be read.
+pub(crate) fn collection_json_unsaved_summary(count: usize, invalid: bool) -> String {
+    if invalid {
+        return datatab_i18n::t!("document.collection.json.invalid_summary");
+    }
+
+    if count == 1 {
+        datatab_i18n::t!("document.collection.json.unsaved.one", count = count)
+    } else {
+        datatab_i18n::t!("document.collection.json.unsaved.many", count = count)
+    }
+}
+
 /// "3 fields" for staged cells, "2 documents" for JSON edits.
 pub(crate) fn collection_pending_count(count: usize, documents: bool) -> String {
     match (documents, count == 1) {
@@ -3826,26 +3877,27 @@ mod tests {
         audit_export_write_failed_error, audit_level_chip_label, audit_level_label,
         audit_outcome_label, auto_refresh_unavailable_toast, bool_op_label,
         bucket_encryption_choice_label, buckets_table_summary_line, builder_mode_label,
-        bulk_delete_success_label, chart_degraded_copy, chart_dock_shape_label,
-        chart_rail_why_text, chart_save_failed_error, chart_save_no_profile_binding_error,
-        chart_saved_toast, chart_toolbar_points_label, comparator_label,
-        configure_chart_kind_label, context_menu_clipboard_copied_toast,
+        bulk_delete_success_label, bulk_delete_unidentified_label, chart_degraded_copy,
+        chart_dock_shape_label, chart_rail_why_text, chart_save_failed_error,
+        chart_save_no_profile_binding_error, chart_saved_toast, chart_toolbar_points_label,
+        comparator_label, configure_chart_kind_label, context_menu_clipboard_copied_toast,
         context_menu_clipboard_copy_failed_error, context_menu_clipboard_non_utf8_error,
         context_menu_document_insert_failed_error, context_menu_document_update_failed_error,
         context_menu_export_dialog_fallback_failed_error, context_menu_export_dialog_title,
         context_menu_export_exported_toast, context_menu_export_failed_error,
         context_menu_export_native_picker_fallback_toast, copy_query_language_label,
         dangerous_query_body, dangerous_query_title, delete_confirm_copy,
-        delete_prefix_delete_button_label, delete_prefix_deleted_toast, delete_prefix_probe_totals,
-        delete_rows_label, dump_analysis_error_message, dump_analysis_parsing_progress,
-        dump_analysis_summary_line, dump_analysis_task_label, dump_analysis_title,
-        error_with_detail_clipboard, execution_count_state_label, execution_mode_label,
-        export_running_position_label, export_running_rows_label, export_summary_label,
-        export_table_status_line, export_wizard_task_label, export_wizard_title, history_tab_label,
-        image_decode_error, image_header_error, import_mapping_mode_label, import_rail_labels,
-        import_summary_label, import_table_status_line, import_wizard_task_label,
-        incomplete_aggregate_rows_label, join_kind_label, live_output_lines_label,
-        live_output_truncated_label, migrate_mapping_unmapped_count_label,
+        delete_document_confirm_copy, delete_prefix_delete_button_label,
+        delete_prefix_deleted_toast, delete_prefix_probe_totals, delete_rows_label,
+        dump_analysis_error_message, dump_analysis_parsing_progress, dump_analysis_summary_line,
+        dump_analysis_task_label, dump_analysis_title, error_with_detail_clipboard,
+        execution_count_state_label, execution_mode_label, export_running_position_label,
+        export_running_rows_label, export_summary_label, export_table_status_line,
+        export_wizard_task_label, export_wizard_title, grid_edits_dropped_on_reload,
+        history_tab_label, image_decode_error, image_header_error, import_mapping_mode_label,
+        import_rail_labels, import_summary_label, import_table_status_line,
+        import_wizard_task_label, incomplete_aggregate_rows_label, join_kind_label,
+        live_output_lines_label, live_output_truncated_label, migrate_mapping_unmapped_count_label,
         migrate_running_position_label, migrate_running_rows_label,
         migrate_source_target_checked_count_label, migrate_summary_label,
         migrate_table_status_line, migrate_wizard_target_schema_read_failed_error,
@@ -3868,8 +3920,9 @@ mod tests {
         versioning_status_label, visual_mutation_task_label,
     };
     use super::{
-        collection_documents, collection_matching, collection_matching_estimated,
-        collection_pending_count, collection_presence_note, grouped_count,
+        collection_documents, collection_json_unsaved_summary, collection_matching,
+        collection_matching_estimated, collection_pending_count, collection_presence_note,
+        grouped_count,
     };
     use crate::buckets_table::BucketEncryptionChoice;
     use crate::object_browser::{PresignExpiry, PresignMethodChoice, PreviewGate};
@@ -3945,6 +3998,23 @@ mod tests {
         let summary = pending_edits_summary(1, 1, 1).expect("non-zero counts");
 
         assert_eq!(summary, "1 insert · 1 update · 1 delete");
+    }
+
+    #[test]
+    fn collection_json_unsaved_summary_pluralizes_and_names_invalid_text() {
+        assert_eq!(
+            collection_json_unsaved_summary(1, false),
+            "1 document edited in the JSON view"
+        );
+        assert_eq!(
+            collection_json_unsaved_summary(2, false),
+            "2 documents edited in the JSON view"
+        );
+        assert_eq!(
+            collection_json_unsaved_summary(0, true),
+            "Invalid JSON in the JSON view",
+            "unreadable text has no documents to count"
+        );
     }
 
     #[test]
@@ -4180,6 +4250,42 @@ mod tests {
     }
 
     #[test]
+    fn bulk_delete_unidentified_label_never_promises_marks_stay() {
+        let kept = bulk_delete_unidentified_label(MutationItemKind::Row, 2, 3, 0);
+        assert_eq!(
+            kept,
+            "Deleted 2 row(s); 3 row(s) were not deleted because their primary key values could not be read."
+        );
+        assert!(!kept.contains("stay marked"));
+
+        let one_lost = bulk_delete_unidentified_label(MutationItemKind::Document, 1, 2, 1);
+        assert_eq!(
+            one_lost,
+            "Deleted 1 document(s); 2 document(s) were not deleted because their _id values could not be read. \
+             1 of them has no readable key and will not keep the delete mark after the reload."
+        );
+
+        let lost = bulk_delete_unidentified_label(MutationItemKind::Document, 1, 3, 2);
+        assert_eq!(
+            lost,
+            "Deleted 1 document(s); 3 document(s) were not deleted because their _id values could not be read. \
+             2 of them have no readable key and will not keep the delete mark after the reload."
+        );
+    }
+
+    #[test]
+    fn grid_edits_dropped_label_says_rows_could_not_be_matched() {
+        assert_eq!(
+            grid_edits_dropped_on_reload(1),
+            "Unsaved changes on 1 row were dropped: the row could not be matched in the reloaded results"
+        );
+        assert_eq!(
+            grid_edits_dropped_on_reload(2),
+            "Unsaved changes on 2 rows were dropped: the rows could not be matched in the reloaded results"
+        );
+    }
+
+    #[test]
     fn mutation_confirm_keys_resolve_in_english() {
         let keys = [
             "document.data.mutation.confirm.delete.summary.one",
@@ -4253,6 +4359,22 @@ mod tests {
     }
 
     #[test]
+    fn a_document_delete_names_the_tree_row_and_its_key() {
+        let (title, body) = delete_document_confirm_copy("Document 2", Some("_id: 7"));
+
+        assert_eq!(title, "Delete Document 2?");
+        assert!(body.contains("Document 2"), "body names the row: {body}");
+        assert!(body.contains("_id: 7"), "body names the key: {body}");
+
+        let (_, unnamed) = delete_document_confirm_copy("Document 2", None);
+        assert!(!unnamed.contains("()"), "no empty key slot: {unnamed}");
+        assert!(
+            unnamed.contains("Document 2"),
+            "body names the row: {unnamed}"
+        );
+    }
+
+    #[test]
     fn context_menu_keys_resolve_in_english() {
         let keys = [
             "document.data.context_menu.item.copy",
@@ -4275,8 +4397,11 @@ mod tests {
             "document.data.context_menu.submenu.copy_query.command",
             "document.data.context_menu.delete_confirm.title.one",
             "document.data.context_menu.delete_confirm.title.many",
+            "document.data.context_menu.delete_confirm.title.document",
             "document.data.context_menu.delete_confirm.description.one",
             "document.data.context_menu.delete_confirm.description.many",
+            "document.data.context_menu.delete_confirm.description.document",
+            "document.data.context_menu.delete_confirm.description.document_unnamed",
             "document.data.context_menu.delete_confirm.cancel",
             "document.data.context_menu.delete_confirm.delete",
         ];

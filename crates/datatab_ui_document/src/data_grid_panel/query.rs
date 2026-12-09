@@ -26,6 +26,27 @@ impl DataGridPanel {
             .is_some_and(|table_state| table_state.read(cx).has_pending_operations())
     }
 
+    /// Whether the grid holds input its Save must collect but the edit buffer
+    /// does not have yet: a value still in the open inline editor, or text in
+    /// the cell editor dialog that differs from what it opened with (#790).
+    ///
+    /// The Save button, the Commit button and the toolbar's Save read this so
+    /// they stay available while the user is still typing.
+    pub(super) fn has_unsaved_input(&self, cx: &App) -> bool {
+        let inline_edit = self
+            .grid_table
+            .table_state
+            .as_ref()
+            .is_some_and(|table_state| table_state.read(cx).is_editing());
+
+        inline_edit
+            || self
+                .document_view
+                .cell_editor
+                .read(cx)
+                .has_unsaved_input(cx)
+    }
+
     /// Whether unsaved edits sit on a result without a primary key: they are
     /// addressed by row position only, so no reload can carry them over.
     pub(super) fn pending_edits_lack_row_identity(&self, cx: &App) -> bool {
@@ -38,12 +59,20 @@ impl DataGridPanel {
             })
     }
 
+    /// Whether a reload of the page would drop unsent work: edits staged in the
+    /// grid, or text typed in the JSON view that a save has not sent. Unreadable
+    /// JSON counts too, since the reload would replace the user's text.
+    pub(super) fn has_edits_a_reload_would_drop(&self, cx: &App) -> bool {
+        self.has_pending_edits(cx)
+            || (self.view_config.mode == crate::DataViewMode::Json && self.has_unsent_json_edits())
+    }
+
     /// Refuses a reload of the rows (refresh, filter, limit, page, sort,
     /// query builder, chart re-run) while there are unsaved edits, telling the
     /// user to save or revert them first. Returns `true` when the reload must
     /// not run.
     pub(super) fn reload_blocked_by_pending_edits(&self, cx: &mut Context<Self>) -> bool {
-        if !self.has_pending_edits(cx) {
+        if !self.has_edits_a_reload_would_drop(cx) {
             return false;
         }
 
@@ -57,6 +86,10 @@ impl DataGridPanel {
     /// palette). Unsaved edits are never dropped: the refresh is refused with
     /// a warning instead.
     pub fn request_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.document_save_running(cx) {
+            return;
+        }
+
         if self.reload_blocked_by_pending_edits(cx) {
             return;
         }
@@ -97,6 +130,10 @@ impl DataGridPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.document_save_running(cx) {
+            return;
+        }
+
         if self.reload_blocked_by_pending_edits(cx) {
             return;
         }
@@ -700,6 +737,8 @@ impl DataGridPanel {
         // not leave the next reload with this one's intent.
         let reload = std::mem::take(&mut self.grid_table.reload);
         let keep_edits = std::mem::take(&mut self.grid_table.keep_edits_on_reload);
+        // A write's reload counts again even under the filter already counted.
+        let recount = std::mem::take(&mut self.collection.recount_after_reload);
 
         let conn = {
             let state = self.app_state.read(cx);
@@ -711,6 +750,10 @@ impl DataGridPanel {
                         .meta_right(now_hms())
                         .action(copy_action(message))
                         .push(cx);
+                    // A reload queued by a save never lands when its request
+                    // cannot start, so it fails like one that errored: editing
+                    // comes back over the work the reload would have dropped.
+                    self.enable_document_editing(cx);
                     return;
                 }
             }
@@ -722,6 +765,7 @@ impl DataGridPanel {
                 .meta_right(now_hms())
                 .action(copy_action(message))
                 .push(cx);
+            self.enable_document_editing(cx);
             return;
         };
 
@@ -729,7 +773,10 @@ impl DataGridPanel {
         let (projection, sort) = if self.has_document_query_slots(cx) {
             match self.document_query_options(cx) {
                 Ok(options) => options,
-                Err(()) => return,
+                Err(()) => {
+                    self.enable_document_editing(cx);
+                    return;
+                }
             }
         } else {
             (None, None)
@@ -742,7 +789,10 @@ impl DataGridPanel {
         } else if document_collection {
             match Self::parse_query_slot(filter_str, "filter", cx) {
                 Ok(filter) => filter,
-                Err(()) => return,
+                Err(()) => {
+                    self.enable_document_editing(cx);
+                    return;
+                }
             }
         } else {
             match serde_json::from_str(filter_str) {
@@ -758,6 +808,7 @@ impl DataGridPanel {
                             &toast_body,
                         )))
                         .push(cx);
+                    self.enable_document_editing(cx);
                     return;
                 }
             }
@@ -884,6 +935,9 @@ impl DataGridPanel {
                         entity.update(cx, |panel, cx| {
                             panel.runner.fail_primary(task_id, e.to_string(), cx);
                             panel.refresh.state = GridState::Error;
+                            // A save waiting on this reload cannot finish it,
+                            // so give editing back rather than stay suspended.
+                            panel.enable_document_editing(cx);
                             panel.pending.toast = Some(PendingToast {
                                 message: crate::labels::query_failed_error(&e.to_string()),
                                 is_error: true,
@@ -905,9 +959,9 @@ impl DataGridPanel {
         .detach();
 
         // A document collection counts once per filter (possibly estimated);
-        // paging keeps the count. Other collections count once.
+        // paging keeps the count, and a write's reload counts again.
         if document_collection {
-            self.refresh_document_count(filter_for_count, cx);
+            self.refresh_document_count(filter_for_count, recount, cx);
         } else if total_docs.is_none() {
             self.fetch_collection_count(profile_id, collection, filter_for_count, cx);
         }
@@ -946,6 +1000,8 @@ impl DataGridPanel {
         self.grid_table.original_row_order = None;
         self.rebuild_table(None, cx);
         self.refresh.state = GridState::Ready;
+        // The page a save waited for is in: editing may start again.
+        self.enable_document_editing(cx);
         cx.notify();
     }
 

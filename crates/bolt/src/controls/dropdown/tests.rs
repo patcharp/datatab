@@ -29,6 +29,11 @@ fn test_key_commands() -> CommandSet {
     CommandSet::new("TestDropdown", attach_key_commands::<TestKeyCommand>)
         .map(Command::SelectNext, "test_next")
         .map(Command::SelectPrev, "test_prev")
+        .map(Command::SelectFirst, "test_first")
+        .map(Command::SelectLast, "test_last")
+        .map(Command::PageDown, "test_page_down")
+        .map(Command::PageUp, "test_page_up")
+        .map(Command::CycleFocusForward, "test_tab")
         .map(Command::Execute, "test_execute")
         .map(Command::ExpandCollapse, "test_expand")
         .map(Command::Cancel, "test_cancel")
@@ -214,12 +219,13 @@ mod keyboard {
     use super::TestKeyCommand;
     use gpui::{
         AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-        KeyBinding, ParentElement as _, Render, SharedString, Styled as _, TestAppContext,
-        VisualTestContext, Window, div,
+        KeyBinding, Modifiers, ParentElement as _, Render, SharedString, Styled as _,
+        TestAppContext, VisualTestContext, Window, div,
     };
 
     fn bind_test_keys(cx: &mut TestAppContext) {
         let context = Some("TestDropdown");
+        let open = Some(crate::keymap::OPEN_DROPDOWN_CONTEXT);
         let run = |id: &str| TestKeyCommand { id: id.into() };
 
         cx.update(|cx| {
@@ -229,6 +235,10 @@ mod keyboard {
                 KeyBinding::new("down", run("test_next"), context),
                 KeyBinding::new("k", run("test_prev"), context),
                 KeyBinding::new("up", run("test_prev"), context),
+                KeyBinding::new("home", run("test_first"), open),
+                KeyBinding::new("end", run("test_last"), open),
+                KeyBinding::new("pagedown", run("test_page_down"), open),
+                KeyBinding::new("pageup", run("test_page_up"), open),
                 KeyBinding::new("enter", run("test_execute"), context),
                 KeyBinding::new("space", run("test_expand"), context),
                 KeyBinding::new("escape", run("test_cancel"), context),
@@ -269,22 +279,18 @@ mod keyboard {
         // The owner's own bindings on the same keys, like a pane whose
         // key handling drives a dropdown it keeps unfocused.
         cx.update(|cx| {
-            cx.bind_keys([
-                gpui::KeyBinding::new(
-                    "j",
-                    TestKeyCommand {
-                        id: "test_next".into(),
-                    },
-                    Some("Owner"),
-                ),
-                gpui::KeyBinding::new(
-                    "enter",
-                    TestKeyCommand {
-                        id: "test_execute".into(),
-                    },
-                    Some("Owner"),
-                ),
-            ]);
+            cx.bind_keys(
+                [
+                    ("j", "test_next"),
+                    ("down", "test_next"),
+                    ("enter", "test_execute"),
+                    ("escape", "test_cancel"),
+                    ("tab", "test_tab"),
+                ]
+                .map(|(key, id)| {
+                    KeyBinding::new(key, TestKeyCommand { id: id.into() }, Some("Owner"))
+                }),
+            );
         });
 
         let (owner, window) = cx.add_window_view(|window, cx| {
@@ -326,6 +332,17 @@ mod keyboard {
     }
 
     impl Setup<'_> {
+        fn click_trigger(&mut self) {
+            let bounds = self
+                .window
+                .debug_bounds("keyboard-dropdown")
+                .expect("dropdown trigger");
+            self.window
+                .simulate_click(bounds.center(), Modifiers::none());
+            self.window.run_until_parked();
+            assert!(self.is_open(), "click opens the menu");
+        }
+
         fn dropdown(&mut self) -> Entity<Dropdown> {
             let owner = self.owner.clone();
             self.window.update(|_, cx| owner.read(cx).dropdown.clone())
@@ -385,6 +402,62 @@ mod keyboard {
     }
 
     #[gpui::test]
+    fn a_clicked_dropdown_moves_and_selects_by_keys(cx: &mut TestAppContext) {
+        let mut setup = setup(cx);
+        setup.click_trigger();
+
+        setup.keys("down enter");
+        assert_eq!(setup.commands(), Vec::<SharedString>::new());
+        assert_eq!(setup.selected(), Some(1));
+        assert_eq!(setup.selections(), vec![1]);
+        assert!(!setup.is_open());
+        assert!(setup.dropdown_focused());
+    }
+
+    #[gpui::test]
+    fn escape_in_a_clicked_dropdown_leaves_the_owner_open(cx: &mut TestAppContext) {
+        let mut setup = setup(cx);
+        setup.click_trigger();
+
+        setup.keys("escape");
+        assert_eq!(setup.commands(), Vec::<SharedString>::new());
+        assert!(!setup.is_open());
+        assert_eq!(setup.selected(), None);
+        assert!(setup.dropdown_focused());
+    }
+
+    #[gpui::test]
+    fn pointer_dismissal_of_a_keyboard_opened_dropdown_restores_its_owner(cx: &mut TestAppContext) {
+        let mut setup = setup(cx);
+        for outside in [true, false] {
+            setup.focus_dropdown();
+            setup.keys("enter");
+            assert!(setup.is_open());
+
+            let bounds = setup
+                .window
+                .debug_bounds("keyboard-dropdown")
+                .expect("dropdown trigger");
+            let position = if outside {
+                gpui::point(bounds.origin.x, bounds.bottom() + gpui::px(180.0))
+            } else {
+                bounds.center()
+            };
+            setup.window.simulate_click(position, Modifiers::none());
+            setup.window.run_until_parked();
+            assert!(!setup.is_open());
+            assert!(
+                setup.owner_focused(),
+                "pointer dismissal returns to the ring"
+            );
+        }
+
+        setup.keys("j enter");
+        assert_eq!(setup.commands(), vec!["test_next", "test_execute"]);
+        assert!(!setup.is_open());
+    }
+
+    #[gpui::test]
     fn a_focused_dropdown_opens_moves_and_selects_by_keys(cx: &mut TestAppContext) {
         let mut setup = setup(cx);
         setup.focus_dropdown();
@@ -422,6 +495,18 @@ mod keyboard {
         assert!(setup.selections().is_empty());
         assert!(setup.owner_focused(), "Escape hands focus back");
         assert!(setup.commands().is_empty(), "{:?}", setup.commands());
+
+        setup.focus_dropdown();
+        setup.keys("space end");
+        assert_eq!(setup.highlighted(), Some(2));
+        setup.keys("home pagedown");
+        assert_eq!(setup.highlighted(), Some(2));
+        setup.keys("pageup");
+        assert_eq!(setup.highlighted(), Some(0));
+        setup.keys("tab");
+        assert!(!setup.is_open(), "Tab closes the menu");
+        assert!(setup.owner_focused(), "Tab gives focus back to the ring");
+        assert_eq!(setup.commands(), vec!["test_tab"]);
     }
 
     #[gpui::test]

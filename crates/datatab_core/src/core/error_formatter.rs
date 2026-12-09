@@ -390,17 +390,87 @@ impl ConnectionErrorFormatter for DefaultErrorFormatter {
     }
 }
 
-/// Sanitize a connection URI by removing credentials.
-///
-/// Returns a safe-to-display version of the URI with the userinfo password and
-/// credential-bearing parameters replaced by `***`. See
-/// [`redact_uri_credentials`] for the exact rules.
-pub fn sanitize_uri(uri: &str) -> String {
-    redact_uri_credentials(uri, "***").0
+/// Mask credentials in a complete connection string for display.
+pub fn sanitize_uri(input: &str) -> String {
+    const HIDDEN: &str = "[connection string hidden]";
+    if names_connection_secret(input) {
+        return HIDDEN.to_owned();
+    }
+    let trimmed = input.trim_start();
+    let Some((scheme, remainder)) = trimmed.split_once("://").filter(|(scheme, _)| {
+        !scheme.is_empty()
+            && scheme
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+    }) else {
+        let jdbc = trimmed
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("jdbc:"));
+        let head = trimmed.split(';').next().unwrap_or_default();
+        if jdbc && head.contains('@') {
+            return HIDDEN.to_owned();
+        }
+        return redact_uri_credentials(input, "***").0;
+    };
+
+    let last_at = remainder.rfind('@');
+    let authority = remainder.split(['/', '?', '#']).next().unwrap_or_default();
+    let userinfo_end =
+        if scheme.eq_ignore_ascii_case("sqlserver") || scheme.eq_ignore_ascii_case("mssql") {
+            last_at
+        } else {
+            authority.rfind('@')
+        };
+    if let Some(at) = userinfo_end
+        && let Some(colon) = remainder[..at].find(':')
+        && colon + 1 < at
+    {
+        let password_start = input.len() - remainder.len() + colon + 1;
+        let masked = format!("{}***{}", &input[..password_start], &remainder[at..]);
+        return redact_uri_credentials(&masked, "***").0;
+    }
+    redact_uri_credentials(input, "***").0
 }
 
-/// Parameter names whose values are credentials when they appear in the query
-/// string or in `;`-separated parameters of a URL. Compared case-insensitively.
+fn names_connection_secret(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    SENSITIVE_URI_PARAMETERS.iter().any(|key| {
+        bytes
+            .windows(key.len())
+            .enumerate()
+            .any(|(start, candidate)| {
+                if !candidate.eq_ignore_ascii_case(key.as_bytes())
+                    || start
+                        .checked_sub(1)
+                        .and_then(|previous| bytes.get(previous))
+                        .is_some_and(u8::is_ascii_alphanumeric)
+                {
+                    return false;
+                }
+                let following = input[start + key.len()..].trim_start_matches(|character: char| {
+                    character.is_whitespace() || matches!(character, '\'' | '"' | '{' | '}')
+                });
+                following
+                    .strip_prefix('=')
+                    .is_some_and(unmasked_connection_value)
+            })
+    })
+}
+
+fn unmasked_connection_value(value: &str) -> bool {
+    let trimmed = value.trim_start();
+    !value.is_empty()
+        && !["***", "'***'", "\"***\""].into_iter().any(|mask| {
+            trimmed.strip_prefix(mask).is_some_and(|suffix| {
+                suffix.is_empty()
+                    || suffix.starts_with(|character: char| {
+                        character.is_whitespace() || matches!(character, ';' | '&')
+                    })
+            })
+        })
+}
+
+/// Parameter names whose values are credentials in URLs and connection strings.
 const SENSITIVE_URI_PARAMETERS: &[&str] = &[
     "password",
     "passwd",
@@ -912,7 +982,174 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_uri_masks_each_libpq_secret_query_key() {
+    fn sanitize_uri_hides_ambiguous_connection_strings() {
+        let cases: &[(&str, &[&str])] = &[
+            ("Server=h;User Id=u;Password=p@ss;", &["p@ss", "@ss"]),
+            (
+                "Server=h;Application Name=O'Reilly;Password=secret",
+                &["secret"],
+            ),
+            (
+                "jdbc:sqlserver://h:1433;user=sa;password={fa;ke}",
+                &["fa", "ke"],
+            ),
+            (
+                "jdbc:sqlserver://h:1433;user=sa;password=\"fa;ke\"",
+                &["fa", "ke"],
+            ),
+            ("sqlserver://h:1433;user=sa;password=p@ss", &["p@ss", "@ss"]),
+            ("sqlserver://h;password=p@ss", &["p@ss", "@ss"]),
+            ("mssql://h:1433;user=sa;password=p@ss", &["p@ss", "@ss"]),
+            (
+                "jdbc:sqlserver://h:1433;applicationName=a{b;password='fake-secret;tail'",
+                &["fake-secret", "tail"],
+            ),
+            (
+                "JDBC:sqlserver://h:1433;applicationName=it's;password=secret",
+                &["secret"],
+            ),
+            (
+                "JDBC:sqlserver://u:fake-secret@h;database=db",
+                &["fake-secret"],
+            ),
+            (
+                "jdbc:sqlserver://h;database=db?password=left-secret@right-secret",
+                &["left-secret", "right-secret"],
+            ),
+            (
+                "jdbc:sqlserver://h;database=db&password=left-secret@right-secret",
+                &["left-secret", "right-secret"],
+            ),
+            (
+                "mysql://u:left-secret;database=db&password=right-secret@third-secret&mode=plain",
+                &["left-secret", "right-secret", "third-secret"],
+            ),
+            (
+                "mysql://h/db?password=left-secret@right-secret",
+                &["left-secret", "right-secret"],
+            ),
+            ("mysql://h;port=3306/db?password=secret", &["secret"]),
+            ("mysql://h/db?password=secret&mode=plain", &["secret"]),
+            ("mysql://u:p@h/db?x=a@b&token=other", &["other"]),
+            ("mysql://u:p;ss@h/db?x=a@b&token=other", &["p;ss", "other"]),
+            ("Server=h;password=***;PASSWORD=***suffix", &["suffix"]),
+            ("Server=h;Password= \t", &[]),
+            ("Server=h;PassWord\" } = secret", &["secret"]),
+            ("Server=h;{Password} = secret", &["secret"]),
+        ];
+        for (input, fragments) in cases {
+            let output = sanitize_uri(input);
+            for fragment in *fragments {
+                assert!(
+                    !output.contains(fragment),
+                    "{input:?} leaked {fragment:?} in {output:?}"
+                );
+            }
+            assert_eq!(output, "[connection string hidden]", "{input:?}");
+        }
+        for key in SENSITIVE_URI_PARAMETERS {
+            let input = format!("Server=h;{} = fake-secret", key.to_ascii_uppercase());
+            assert_eq!(sanitize_uri(&input), "[connection string hidden]", "{key}");
+        }
+    }
+
+    #[test]
+    fn sanitize_uri_masks_sql_server_passwords_through_the_last_at() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            (
+                "sqlserver://u:1234/secret@h:1433/db",
+                "sqlserver://u:***@h:1433/db",
+                &["1234", "secret"],
+            ),
+            (
+                "sqlserver://u:/secret@h:1433/db",
+                "sqlserver://u:***@h:1433/db",
+                &["secret"],
+            ),
+            (
+                "sqlserver://u:pass@word/secret@h:1433/db",
+                "sqlserver://u:***@h:1433/db",
+                &["pass", "word", "secret"],
+            ),
+            (
+                "sqlserver://[u]:secret/x@h:1433/db",
+                "sqlserver://[u]:***@h:1433/db",
+                &["secret", "/x"],
+            ),
+            (
+                " MSSQL://u:fake?secret#tail@h:1433/db",
+                " MSSQL://u:***@h:1433/db",
+                &["fake", "secret", "tail"],
+            ),
+        ];
+        for (input, expected, fragments) in cases {
+            let output = sanitize_uri(input);
+            for fragment in *fragments {
+                assert!(
+                    !output.contains(fragment),
+                    "{input:?} leaked {fragment:?} in {output:?}"
+                );
+            }
+            assert_eq!(&output, expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn sanitize_uri_masks_userinfo_across_each_free_text_terminator() {
+        for character in [' ', '\t', '\n', '\r', '\'', '"', '`', '<', '>', ';'] {
+            let input = format!("mysql://u:p{character}ss@h/db");
+            assert_eq!(sanitize_uri(&input), "mysql://u:***@h/db", "{character:?}");
+        }
+    }
+
+    #[test]
+    fn sanitize_uri_hides_ado_passwords_starting_with_separators() {
+        for input in ["Server=h;Password=&Secret1", "Server=h;Password=;Secret1"] {
+            let output = sanitize_uri(input);
+            assert!(!output.contains("Secret1"), "{output:?}");
+            assert_eq!(output, "[connection string hidden]");
+        }
+    }
+
+    #[test]
+    fn sanitize_uri_hides_query_passwords_with_free_text_terminators() {
+        for character in [' ', '\'', '"', '`', '<', '>'] {
+            let input = format!("mysql://h/db?password=left{character}right");
+            let output = sanitize_uri(&input);
+            assert!(
+                !output.contains("left") && !output.contains("right"),
+                "{output:?}"
+            );
+            assert_eq!(output, "[connection string hidden]", "{character:?}");
+        }
+    }
+
+    #[test]
+    fn sanitize_uri_preserves_public_and_already_masked_strings() {
+        for input in [
+            "mysql://h:3306/db?x=a@b",
+            "mysql://u:@h/db",
+            "mysql://h/db?password=",
+            "password='***' host=h dbname=app",
+            "host=h password=*** sslpassword=*** dbname='my db'",
+            "Server=h;Password=\"***\";User Id=u",
+            "Server=h;Password= \t***&shown=yes",
+            "Server=h;notpassword=visible;some1password=visible",
+        ] {
+            assert_eq!(sanitize_uri(input), input);
+        }
+    }
+
+    #[test]
+    fn sanitize_uri_keeps_at_signs_in_path_query_and_fragment() {
+        for (delimiter, tail) in [('/', "a@b"), ('?', "x=a@b"), ('#', "a@b")] {
+            let input = format!("mysql://h:3306{delimiter}{tail}");
+            assert_eq!(sanitize_uri(&input), input);
+        }
+    }
+
+    #[test]
+    fn sanitize_uri_hides_urls_with_libpq_secret_query_keys() {
         for key in [
             "sslpassword",
             "oauth_client_secret",
@@ -923,10 +1160,7 @@ mod tests {
                 "postgresql://db.example.com/db?{key}=hunter2&sslmode=require"
             ));
             assert!(!output.contains("hunter2"), "{key}: {output}");
-            assert_eq!(
-                output,
-                format!("postgresql://db.example.com/db?{key}=***&sslmode=require")
-            );
+            assert_eq!(output, "[connection string hidden]", "{key}");
         }
     }
 

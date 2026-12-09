@@ -7,6 +7,10 @@ impl QueryBuilderPanel {
     /// columns was toggled on; if none are saved, it defaults to no columns
     /// (the user must add them).
     pub fn set_all_columns(&mut self, all: bool, cx: &mut Context<Self>) {
+        if all {
+            // "All columns (*)" hides the Columns card's alias.column entry.
+            self.clear_input_focus();
+        }
         self.projection_mode = if all {
             ProjectionMode::All
         } else {

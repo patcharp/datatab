@@ -12,7 +12,7 @@ use gpui_component::Root;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use super::{SettingsCoordinator, SettingsEvent, SettingsSectionId};
+use super::{QuitDiscardHandler, SettingsCoordinator, SettingsEvent, SettingsSectionId};
 
 /// What the host of an app state does with the events of its Settings window.
 pub type SettingsEventForwarder = Rc<dyn Fn(&SettingsEvent, &mut App)>;
@@ -21,6 +21,86 @@ pub type SettingsEventForwarder = Rc<dyn Fn(&SettingsEvent, &mut App)>;
 struct SettingsEventForwarders(HashMap<EntityId, SettingsEventForwarder>);
 
 impl Global for SettingsEventForwarders {}
+
+/// The coordinator of each app state's open Settings window, so a surface
+/// outside the Settings crate (the workspace's quit) can ask it whether a
+/// change is still unsaved. Weak: closing the window drops the coordinator.
+#[derive(Default)]
+struct SettingsCoordinators(HashMap<EntityId, WeakEntity<SettingsCoordinator>>);
+
+impl Global for SettingsCoordinators {}
+
+/// What the Settings window says about a quit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuitGuard {
+    /// No unsaved change: the quit may go on.
+    Clear,
+    /// The discard dialog is open and answers the quit.
+    Waiting,
+    /// The window could not be read because it is busy dispatching the action
+    /// that asked, or could not be brought forward. Ask again after the
+    /// dispatch returns; never report the change as gone.
+    Retry,
+}
+
+/// Whether a quit must wait for Settings: when the window holds an unsaved
+/// change (or another dialog), this opens the same discard dialog the Close
+/// button opens and brings the window forward. Discard closes the window and
+/// runs `on_discard`, which continues the quit. `can_retry` allows one retry
+/// when the window is busy; without it a window that still cannot be read or
+/// brought forward is treated as gone so the quit can go on.
+pub fn guard_quit(
+    app_state: &Entity<AppStateEntity>,
+    on_discard: QuitDiscardHandler,
+    can_retry: bool,
+    cx: &mut App,
+) -> QuitGuard {
+    let Some(handle) = app_state.read(cx).settings_window else {
+        return QuitGuard::Clear;
+    };
+
+    // The coordinator outlives a stale handle only until its window is
+    // dropped. A gone coordinator is a closed window, not a busy one.
+    let Some(settings) = cx
+        .try_global::<SettingsCoordinators>()
+        .and_then(|coordinators| coordinators.0.get(&app_state.entity_id()).cloned())
+        .and_then(|settings| settings.upgrade())
+    else {
+        return QuitGuard::Clear;
+    };
+
+    // gpui takes a window out of the app's window list for the duration of
+    // its own update, so the Settings window cannot be read while it
+    // dispatches the quit action. That is busy, not gone.
+    if handle.read(cx).is_err() {
+        return if can_retry {
+            QuitGuard::Retry
+        } else {
+            log::warn!("The Settings window stayed unreadable; the quit goes on without it");
+            QuitGuard::Clear
+        };
+    }
+
+    let waiting = settings.update(cx, |settings, cx| {
+        settings.request_quit_guard(on_discard, cx)
+    });
+
+    if !waiting {
+        return QuitGuard::Clear;
+    }
+
+    if let Err(error) = handle.update(cx, |_root, window, _cx| window.activate_window()) {
+        log::warn!("The Settings quit prompt could not be brought forward: {error}");
+        return if can_retry {
+            QuitGuard::Retry
+        } else {
+            log::warn!("The Settings window stayed unreachable; the quit goes on without it");
+            QuitGuard::Clear
+        };
+    }
+
+    QuitGuard::Waiting
+}
 
 /// Sets the forwarder every Settings window of `app_state` gets, whichever
 /// surface opens it. A later call replaces the earlier forwarder; windows that
@@ -105,6 +185,10 @@ pub fn open_or_focus_settings<S>(
             }
             None => SettingsCoordinator::new(app_state_for_new, window, cx),
         });
+
+        cx.default_global::<SettingsCoordinators>()
+            .0
+            .insert(app_state_id, settings.downgrade());
 
         setup(&settings, cx);
 

@@ -75,7 +75,7 @@ The shell's clickable items all have a key, and none of them joins the `Tab` cyc
 | `Enter` | Open / execute item |
 | `r` | Refresh schema |
 | `c` | Open connection manager |
-| `d` | Disconnect |
+| `d` | Disconnect the selected row's connection |
 | `m` | Open item menu |
 | `Shift+j` / `Shift+k` | Extend selection down / up |
 | `Space` (with Shift) | Toggle selection |
@@ -904,20 +904,26 @@ time presets change the preset.
 
 ## Dropdowns
 
-These keys apply to a dropdown or a multi-select that has keyboard focus, for
-example after a menu entry opens one. Keys a dropdown does not use pass to the
-panel around it.
+Clicking a single-select dropdown opens the list with keyboard focus. The
+same list keys work when the form hands focus to a dropdown or multi-select.
+Keys the control does not use pass to the panel around it.
 
 | Keys | Action |
 |------|--------|
 | `Enter` / `Space` | Open the list |
 | `j` / `k` (or `Down` / `Up`) | Move down / up in the open list |
+| `Home` / `End` | Move to the first / last item in a focused single-select list |
+| `PageDown` / `PageUp` | Move a page in a focused single-select list |
 | `Enter` | Choose the highlighted item, or close a multi-select |
 | `Space` | Choose the highlighted item; toggle it in a multi-select |
 | `Escape` | Close the list without choosing |
 
-Choosing an item or pressing `Escape` gives focus back to the control that held
-it before the dropdown. Dropdowns that belong to a keyboard ring, such as the
+After selecting with the keyboard or pressing `Escape`, focus returns to the
+clicked trigger or to the form's keyboard ring when that ring opened the list.
+When `Tab` or `Shift+Tab` moves focus, the focused single-select list closes.
+In **Settings → General**, these keys also choose the highlighted item and
+move to the next or previous field.
+Dropdowns that belong to a keyboard ring, such as the
 execution context bar and the audit filters, are still driven by that ring's
 keys. The one multi-select of the execution context bar, the targets list of a
 source context a driver declares, is the exception: `Enter` on it

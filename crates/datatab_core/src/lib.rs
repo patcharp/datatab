@@ -296,6 +296,8 @@ pub use observability::{
     EventSinkError, EventSource, EventSourceError, EventSourceId,
 };
 
+pub use connection::ssh_refusal;
+
 // Backward-compatible public module paths for external crates that use
 // `datatab_core::connection_manager::*` etc.
 pub use connection::manager as connection_manager;

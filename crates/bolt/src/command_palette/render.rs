@@ -113,7 +113,10 @@ where
         let handle = cx.entity().downgrade();
         let overlay = div()
             .id("command-palette-overlay")
+            .debug_selector(|| "command-palette-overlay".into())
             .absolute()
+            .inset_0()
+            .occlude()
             .flex()
             .justify_center()
             .items_start()
@@ -147,6 +150,7 @@ where
             .child(
                 div()
                     .id("command-palette-container")
+                    .debug_selector(|| "command-palette-container".into())
                     .relative()
                     .w(PaletteMetrics::WIDTH)
                     .max_w_full()
@@ -162,6 +166,7 @@ where
                     .child(
                         div()
                             .id("command-palette-list")
+                            .debug_selector(|| "command-palette-list".into())
                             .flex()
                             .flex_col()
                             .flex_1()

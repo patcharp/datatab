@@ -15,6 +15,9 @@
 use gpui::{Action, App, Div, InteractiveElement, Keystroke, SharedString, Stateful, Window};
 use std::rc::Rc;
 
+/// Added to the key context of a focused, open single-select list.
+pub const OPEN_DROPDOWN_CONTEXT: &str = "DropdownOpen";
+
 /// The semantic commands Bolt's components answer, in Bolt's own vocabulary.
 ///
 /// The set is enumerated from the real consumers — the dropdown's menu keys
@@ -28,6 +31,18 @@ pub enum Command {
     SelectNext,
     /// Moves the highlight up.
     SelectPrev,
+    /// Moves to the first item.
+    SelectFirst,
+    /// Moves to the last item.
+    SelectLast,
+    /// Moves the highlight down a page.
+    PageDown,
+    /// Moves the highlight up a page.
+    PageUp,
+    /// Moves focus to the next control.
+    CycleFocusForward,
+    /// Moves focus to the previous control.
+    CycleFocusBackward,
     /// Confirms the highlighted choice.
     Execute,
     /// Opens what is collapsed, and confirms while it is open.

@@ -128,11 +128,34 @@ impl DataGridPanel {
         }
     }
 
-    /// The side panel holding the keyboard, while it is still open.
+    /// The side panel holding the keyboard, while it is still open. A builder
+    /// whose text field has the keyboard counts even when a pointer focused
+    /// it, without Ctrl+L entering the rail first (#642).
     pub(super) fn focused_side_island(&self, cx: &App) -> Option<SideIsland> {
-        self.focus
+        if let Some(island) = self
+            .focus
             .side_island
             .filter(|island| self.open_side_island(cx) == Some(*island))
+        {
+            return Some(island);
+        }
+
+        let island = self.open_side_island(cx)?;
+        let builder_focused = match island {
+            SideIsland::QueryBuilder => self.builder.builder_panel.as_ref().is_some_and(|panel| {
+                let panel = panel.read(cx);
+                panel.text_input_has_focus() || panel.rail_has_focus()
+            }),
+            SideIsland::DocumentBuilder => {
+                self.collection.builder.panel.as_ref().is_some_and(|panel| {
+                    let panel = panel.read(cx);
+                    panel.text_input_has_focus() || panel.rail_has_focus()
+                })
+            }
+            _ => false,
+        };
+
+        builder_focused.then_some(island)
     }
 
     /// The context a builder rail holding the keyboard reports, or `None`
@@ -256,8 +279,6 @@ impl DataGridPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<bool> {
-        self.focus.side_island?;
-
         let Some(island) = self.focused_side_island(cx) else {
             self.focus.side_island = None;
             self.focus._side_island_blur = None;
@@ -347,5 +368,420 @@ impl DataGridPanel {
             // The builder rails move a cursor instead.
             SideIsland::QueryBuilder | SideIsland::DocumentBuilder => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::documents::builder::tests::StubDocumentConnection;
+    use super::super::tests::rail_keys::{context, host_in_rail, keys, leave_field};
+    use super::super::tests::register_stub_connection;
+    use crate::data_grid_panel::{DataGridPanel, DataSource};
+    use crate::keyboard_test_support::init_keyboard_runtime;
+    use crate::query_builder::QueryBuilderPanel;
+    use datatab_app::keymap::ContextId;
+    use datatab_core::{CollectionRef, DatabaseCategory, DocumentFeatures, FilterNode, Pagination};
+    use gpui::{
+        AppContext as _, Entity, Focusable as _, Modifiers, MouseButton, TestAppContext,
+        VisualTestContext,
+    };
+    use std::sync::Arc;
+
+    /// A pointer click as the app sees it: a mouse-down frame, then the
+    /// mouse-up that runs the button's click handler.
+    fn click(window: &mut VisualTestContext, position: gpui::Point<gpui::Pixels>) {
+        window.simulate_mouse_down(position, MouseButton::Left, Modifiers::none());
+        window.run_until_parked();
+        window.simulate_mouse_up(position, MouseButton::Left, Modifiers::none());
+        window.run_until_parked();
+    }
+
+    /// A click during which focus moves elsewhere between the press and the
+    /// release, as it can in the app when a control takes the keyboard after
+    /// the press has already put the rail cursor where the click landed.
+    fn click_while_focus_leaves(
+        window: &mut VisualTestContext,
+        position: gpui::Point<gpui::Pixels>,
+        away: &gpui::FocusHandle,
+    ) {
+        window.simulate_mouse_down(position, MouseButton::Left, Modifiers::none());
+        window.run_until_parked();
+        window.update(|window, cx| away.focus(window, cx));
+        window.run_until_parked();
+        window.simulate_mouse_up(position, MouseButton::Left, Modifiers::none());
+        window.run_until_parked();
+    }
+
+    fn document_grid(cx: &mut TestAppContext) -> (Entity<DataGridPanel>, &mut VisualTestContext) {
+        init_keyboard_runtime(cx);
+        let (app_state, profile_id) = register_stub_connection(
+            cx,
+            Arc::new(StubDocumentConnection::new(
+                DatabaseCategory::Document,
+                DocumentFeatures::QUERY_SLOTS | DocumentFeatures::VISUAL_BUILDER,
+                true,
+            )),
+        );
+
+        let host = host_in_rail(cx, move |window, cx| {
+            let source = DataSource::Collection {
+                profile_id,
+                collection: CollectionRef::new("shop", "orders"),
+                pagination: Pagination::default(),
+                total_docs: None,
+            };
+            cx.new(|cx| DataGridPanel::new_internal(source, app_state, vec![], window, cx))
+        });
+        host.1.update(|window, _| window.activate_window());
+        host
+    }
+
+    fn document_builder(
+        grid: &Entity<DataGridPanel>,
+        window: &mut VisualTestContext,
+    ) -> Entity<crate::document_builder::DocumentBuilderPanel> {
+        window.update(|_, cx| {
+            grid.read(cx)
+                .collection
+                .builder
+                .panel
+                .clone()
+                .expect("the document builder is open")
+        })
+    }
+
+    fn query_builder(
+        grid: &Entity<DataGridPanel>,
+        window: &mut VisualTestContext,
+    ) -> Entity<QueryBuilderPanel> {
+        window.update(|_, cx| {
+            grid.read(cx)
+                .builder
+                .builder_panel
+                .clone()
+                .expect("the query builder is open")
+        })
+    }
+
+    /// Node id of the last predicate in the WHERE tree.
+    fn last_predicate_id(panel: &QueryBuilderPanel) -> u64 {
+        match panel.current_spec.filter.as_ref() {
+            Some(FilterNode::Group { children, .. }) => match children.last() {
+                Some(FilterNode::Predicate(predicate)) => predicate.node_id,
+                _ => panic!("the filter tree ends with a predicate"),
+            },
+            _ => panic!("the filter tree exists"),
+        }
+    }
+
+    /// Columns of the WHERE predicates, in tree order.
+    fn predicate_columns(panel: &QueryBuilderPanel) -> Vec<String> {
+        match panel.current_spec.filter.as_ref() {
+            Some(FilterNode::Group { children, .. }) => children
+                .iter()
+                .filter_map(|child| match child {
+                    FilterNode::Predicate(predicate) => Some(predicate.column.clone()),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Clicking "+ Condition" leaves the keyboard in the document builder, so
+    /// `m` opens the builder's menu instead of the results menu that holds
+    /// "Delete document".
+    #[gpui::test]
+    fn adding_a_condition_keeps_the_document_builder_keys(cx: &mut TestAppContext) {
+        let (grid, window) = document_grid(cx);
+        window.update(|window, cx| {
+            grid.update(cx, |grid, cx| grid.open_document_builder(window, cx));
+        });
+        window.run_until_parked();
+
+        let builder = document_builder(&grid, window);
+        let root = window.update(|_, cx| builder.read(cx).draft().filter.id);
+        let add = window
+            .debug_bounds(format!("doc-builder-add-condition-{root}").leak())
+            .expect("the root group draws its + Condition button");
+        let away = window.update(|_, cx| {
+            grid.read(cx)
+                .filter_bar
+                .filter_input
+                .read(cx)
+                .focus_handle(cx)
+        });
+        click_while_focus_leaves(window, add.center(), &away);
+
+        assert_eq!(
+            window.update(|_, cx| builder.read(cx).draft().condition_count()),
+            1,
+            "the button adds the condition"
+        );
+        assert_eq!(
+            context(&grid, window),
+            ContextId::DocumentBuilder,
+            "adding a condition keeps the builder's key context"
+        );
+
+        keys(window, "m");
+
+        assert!(
+            window.update(|_, cx| builder.read(cx).keyboard_menu_is_open()),
+            "m opens the document builder's menu"
+        );
+        assert!(
+            window.update(|_, cx| grid.read(cx).context_menu.is_none()),
+            "m must not open the results menu with its Delete document entry"
+        );
+    }
+
+    /// Clicking "+ Filter" on an empty query builder leaves the keyboard in
+    /// the builder, so the grid's results menu does not take its keys.
+    #[gpui::test]
+    fn clicking_add_filter_keeps_the_query_builder_keys(cx: &mut TestAppContext) {
+        let (grid, window) = document_grid(cx);
+        window.update(|window, cx| {
+            grid.update(cx, |grid, cx| grid.open_query_builder(window, cx));
+        });
+        window.run_until_parked();
+
+        let add = window
+            .debug_bounds("qb-add-first-pred")
+            .expect("the empty filter card draws its + Filter button");
+        let away = window.update(|_, cx| {
+            grid.read(cx)
+                .filter_bar
+                .filter_input
+                .read(cx)
+                .focus_handle(cx)
+        });
+        click_while_focus_leaves(window, add.center(), &away);
+
+        assert_eq!(
+            context(&grid, window),
+            ContextId::QueryBuilder,
+            "clicking + Filter keeps the builder's key context"
+        );
+
+        let builder = query_builder(&grid, window);
+        leave_field(&builder, window);
+        keys(window, "m");
+
+        assert!(
+            window.update(|_, cx| builder.read(cx).keyboard_menu_is_open()),
+            "m opens the query builder's menu"
+        );
+        assert!(
+            window.update(|_, cx| grid.read(cx).context_menu.is_none()),
+            "m must not open the results menu with its Delete row entry"
+        );
+    }
+
+    /// With a filter present, clicking "+ Filter" while focus leaves for the
+    /// filter bar still puts the keyboard in the new filter's column field.
+    #[gpui::test]
+    fn clicking_add_filter_with_a_filter_moves_the_keyboard_to_the_new_one(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::Focusable as _;
+
+        let (grid, window) = document_grid(cx);
+        window.update(|window, cx| {
+            grid.update(cx, |grid, cx| grid.open_query_builder(window, cx));
+        });
+        window.run_until_parked();
+        keys(window, "ctrl-l j a");
+        let builder = query_builder(&grid, window);
+        let first_id = window.update(|_, cx| last_predicate_id(builder.read(cx)));
+
+        let add = window
+            .debug_bounds("qb-grp-add-pred")
+            .expect("the root filter group draws its + Filter link");
+        let away = window.update(|_, cx| {
+            grid.read(cx)
+                .filter_bar
+                .filter_input
+                .read(cx)
+                .focus_handle(cx)
+        });
+        click_while_focus_leaves(window, add.center(), &away);
+
+        let second_id = window.update(|_, cx| last_predicate_id(builder.read(cx)));
+        assert_ne!(second_id, first_id, "+ Filter adds a second filter");
+        assert!(
+            window.update(|window, cx| {
+                builder
+                    .read(cx)
+                    .predicate_column_input_states
+                    .get(&second_id)
+                    .is_some_and(|state| state.read(cx).focus_handle(cx).is_focused(window))
+            }),
+            "the keyboard moves to the new filter's column field"
+        );
+        assert_eq!(context(&grid, window), ContextId::QueryBuilder);
+    }
+
+    #[gpui::test]
+    fn clicking_the_results_grid_after_ctrl_l_returns_to_results(cx: &mut TestAppContext) {
+        let (grid, window) = document_grid(cx);
+        window.update(|window, cx| {
+            grid.update(cx, |grid, cx| grid.open_query_builder(window, cx));
+        });
+        window.run_until_parked();
+        keys(window, "ctrl-l");
+        assert_eq!(context(&grid, window), ContextId::QueryBuilder);
+
+        click(window, gpui::point(gpui::px(80.0), gpui::px(260.0)));
+
+        assert_eq!(
+            context(&grid, window),
+            ContextId::Results,
+            "clicking the results grid gives the grid its keys back"
+        );
+    }
+
+    /// "+ Filter" moves the rail cursor onto the condition it adds.
+    #[gpui::test]
+    fn adding_a_filter_moves_the_cursor_onto_it(cx: &mut TestAppContext) {
+        let (grid, window) = document_grid(cx);
+        window.update(|window, cx| {
+            grid.update(cx, |grid, cx| grid.open_query_builder(window, cx));
+        });
+        window.run_until_parked();
+
+        keys(window, "ctrl-l j a");
+        let builder = query_builder(&grid, window);
+        // A puts the keyboard in the new column field; give it back to the rail.
+        leave_field(&builder, window);
+
+        // The rail's "+ Filter" field of the root AND/OR row: back up from the
+        // condition A added, then work that field.
+        keys(window, "k l enter");
+
+        let new_id = window.update(
+            |_, cx| match builder.read(cx).current_spec.filter.as_ref() {
+                Some(FilterNode::Group { children, .. }) => match children.last() {
+                    Some(FilterNode::Predicate(predicate)) => predicate.node_id,
+                    _ => panic!("+ Filter appends a condition"),
+                },
+                _ => panic!("the filter tree exists"),
+            },
+        );
+        let cursor = window.update(|_, cx| {
+            builder
+                .read(cx)
+                .rail
+                .cursor_row()
+                .map(|row| row.to_string())
+        });
+
+        assert_eq!(
+            cursor.as_deref(),
+            Some(format!("where-predicate-{new_id}").as_str()),
+            "the cursor moves from the AND/OR row onto the new filter"
+        );
+    }
+
+    /// Clicking "+ Filter" from a focused column field moves the keyboard to
+    /// the new filter's first field, so typing fills the new filter instead of
+    /// the one the keyboard was in.
+    #[gpui::test]
+    fn adding_a_filter_from_a_column_field_moves_the_keyboard_to_the_new_one(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::Focusable as _;
+
+        let (grid, window) = document_grid(cx);
+        window.update(|window, cx| {
+            grid.update(cx, |grid, cx| grid.open_query_builder(window, cx));
+        });
+        window.run_until_parked();
+
+        keys(window, "ctrl-l j a");
+        let builder = query_builder(&grid, window);
+        let first_id = window.update(|_, cx| last_predicate_id(builder.read(cx)));
+        let first_column = window
+            .update(|_, cx| {
+                builder
+                    .read(cx)
+                    .predicate_column_input_states
+                    .get(&first_id)
+                    .cloned()
+            })
+            .expect("the first filter draws its column field");
+
+        window.update(|window, cx| {
+            window.activate_window();
+            first_column.update(cx, |state, cx| state.focus(window, cx));
+        });
+        window.run_until_parked();
+        assert!(
+            window
+                .update(|window, cx| { first_column.read(cx).focus_handle(cx).is_focused(window) }),
+            "the first filter's column field holds the keyboard"
+        );
+
+        let add = window
+            .debug_bounds("qb-grp-add-pred")
+            .expect("the root filter group draws its + Filter link");
+        click(window, add.center());
+
+        let second_id = window.update(|_, cx| last_predicate_id(builder.read(cx)));
+        assert_ne!(second_id, first_id, "+ Filter adds a second filter");
+        let (new_focused, old_focused) = window.update(|window, cx| {
+            let panel = builder.read(cx);
+            (
+                panel
+                    .predicate_column_input_states
+                    .get(&second_id)
+                    .is_some_and(|state| state.read(cx).focus_handle(cx).is_focused(window)),
+                first_column.read(cx).focus_handle(cx).is_focused(window),
+            )
+        });
+        assert!(
+            new_focused,
+            "the keyboard moves to the new filter's column field"
+        );
+        assert!(
+            !old_focused,
+            "the keyboard leaves the first filter's column field"
+        );
+
+        window.simulate_input("total");
+        window.run_until_parked();
+        assert_eq!(
+            window.update(|_, cx| predicate_columns(builder.read(cx))),
+            vec![String::new(), "total".to_string()],
+            "typing fills the new filter, not the first one"
+        );
+    }
+
+    /// A adds a filter from the rail and puts the keyboard in its column field.
+    #[gpui::test]
+    fn adding_a_filter_by_key_puts_the_keyboard_in_its_column_field(cx: &mut TestAppContext) {
+        use gpui::Focusable as _;
+
+        let (grid, window) = document_grid(cx);
+        window.update(|window, cx| {
+            grid.update(cx, |grid, cx| grid.open_query_builder(window, cx));
+        });
+        window.run_until_parked();
+
+        keys(window, "ctrl-l j a");
+        let builder = query_builder(&grid, window);
+        let id = window.update(|_, cx| last_predicate_id(builder.read(cx)));
+        let focused = window.update(|window, cx| {
+            builder
+                .read(cx)
+                .predicate_column_input_states
+                .get(&id)
+                .is_some_and(|state| state.read(cx).focus_handle(cx).is_focused(window))
+        });
+
+        assert!(
+            focused,
+            "A moves the keyboard into the new filter's column field"
+        );
     }
 }

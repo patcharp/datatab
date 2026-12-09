@@ -347,6 +347,1550 @@ fn staged_names(panel: &DataGridPanel, cx: &gpui::App) -> Vec<(usize, String)> {
     staged
 }
 
+/// Stages a pending insert whose typed values are named by column id.
+fn stage_insert(panel: &DataGridPanel, values: &[(&str, &str)], cx: &mut gpui::App) {
+    let table_state = panel.grid_table.table_state.as_ref().expect("table state");
+    table_state.update(cx, |state, _cx| {
+        let model = state.model();
+        let mut data = vec![
+            datatab_components::components::data_table::model::CellValue::missing();
+            model.col_count()
+        ];
+        for (field, text) in values {
+            if let Some(col) = model
+                .columns
+                .iter()
+                .position(|col| col.id.as_ref() == *field)
+            {
+                data[col] =
+                    datatab_components::components::data_table::model::CellValue::text(text);
+            }
+        }
+        state.edit_buffer_mut().add_pending_insert(data);
+    });
+}
+
+/// The pending insert's cells as `(column id, text)`, with `None` for a cell
+/// the insert has no value for.
+fn pending_insert_cells(panel: &DataGridPanel, cx: &gpui::App) -> Vec<(String, Option<String>)> {
+    let table_state = panel.grid_table.table_state.as_ref().expect("table state");
+    let state = table_state.read(cx);
+    let model = state.model();
+    let data = state
+        .edit_buffer()
+        .get_pending_insert_by_idx(0)
+        .expect("a pending insert");
+
+    model
+        .columns
+        .iter()
+        .zip(data)
+        .map(|(column, cell)| {
+            let text = (!cell.is_missing()).then(|| cell.display_text().to_string());
+            (column.id.to_string(), text)
+        })
+        .collect()
+}
+
+/// The reloaded page: three columns plus `extra`, so the column count grows.
+fn result_with_extra_column() -> QueryResult {
+    QueryResult::table(
+        vec![
+            key_column("id", true),
+            key_column("name", false),
+            key_column("email", false),
+            key_column("extra", false),
+        ],
+        vec![
+            vec![
+                datatab_core::Value::Text("2".to_string()),
+                datatab_core::Value::Text("name".to_string()),
+                datatab_core::Value::Text("email".to_string()),
+                datatab_core::Value::Text("extra".to_string()),
+            ],
+            vec![
+                datatab_core::Value::Text("1".to_string()),
+                datatab_core::Value::Text("name".to_string()),
+                datatab_core::Value::Text("email".to_string()),
+                datatab_core::Value::Text("extra".to_string()),
+            ],
+        ],
+        None,
+        Duration::ZERO,
+    )
+}
+
+#[gpui::test]
+fn a_document_save_reload_that_adds_a_column_keeps_a_pending_insert(cx: &mut TestAppContext) {
+    let initial = document_result(
+        &["_id", "note"],
+        vec![
+            vec![
+                datatab_core::Value::Text("1".to_string()),
+                datatab_core::Value::Text("first".to_string()),
+            ],
+            vec![
+                datatab_core::Value::Text("2".to_string()),
+                datatab_core::Value::Null,
+            ],
+        ],
+    );
+    let (panel, stub, window) = document_panel(cx, initial);
+
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| {
+            stage_insert(panel, &[("note", "typed")], cx)
+        });
+    });
+    set_rows(
+        &stub,
+        document_result(
+            &["_id", "note", "extra"],
+            vec![
+                vec![
+                    datatab_core::Value::Text("2".to_string()),
+                    datatab_core::Value::Null,
+                    datatab_core::Value::Text("extra".to_string()),
+                ],
+                vec![
+                    datatab_core::Value::Text("1".to_string()),
+                    datatab_core::Value::Text("first".to_string()),
+                    datatab_core::Value::Text("extra".to_string()),
+                ],
+            ],
+        ),
+    );
+    issue_mutation_reload(window, &panel);
+    window.run_until_parked();
+
+    window.update(|_, app| {
+        assert_eq!(
+            pending_insert_cells(panel.read(app), app),
+            vec![
+                ("_id".to_string(), None),
+                ("note".to_string(), Some("typed".to_string())),
+                ("extra".to_string(), None),
+            ],
+            "the insert must survive a reload whose page has more columns"
+        );
+    });
+}
+
+#[gpui::test]
+fn a_saved_insert_leaves_the_other_insert_with_its_columns(cx: &mut TestAppContext) {
+    let initial = document_result(
+        &["_id", "note"],
+        vec![
+            vec![
+                datatab_core::Value::Text("1".to_string()),
+                datatab_core::Value::Text("first".to_string()),
+            ],
+            vec![
+                datatab_core::Value::Text("2".to_string()),
+                datatab_core::Value::Null,
+            ],
+        ],
+    );
+    let (panel, stub, window) = document_panel(cx, initial);
+
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| {
+            stage_insert(panel, &[("note", "saved")], cx);
+            stage_insert(panel, &[("note", "pending")], cx);
+            let table_state = panel.grid_table.table_state.clone().expect("table state");
+            table_state.update(cx, |state, _cx| {
+                state.edit_buffer_mut().remove_pending_insert_by_idx(0);
+            });
+        });
+    });
+    set_rows(
+        &stub,
+        document_result(
+            &["_id", "note", "extra"],
+            vec![
+                vec![
+                    datatab_core::Value::Text("1".to_string()),
+                    datatab_core::Value::Text("first".to_string()),
+                    datatab_core::Value::Text("extra".to_string()),
+                ],
+                vec![
+                    datatab_core::Value::Text("2".to_string()),
+                    datatab_core::Value::Null,
+                    datatab_core::Value::Text("extra".to_string()),
+                ],
+            ],
+        ),
+    );
+    issue_mutation_reload(window, &panel);
+    window.run_until_parked();
+
+    window.update(|_, app| {
+        assert_eq!(
+            pending_insert_cells(panel.read(app), app),
+            vec![
+                ("_id".to_string(), None),
+                ("note".to_string(), Some("pending".to_string())),
+                ("extra".to_string(), None),
+            ],
+            "the insert still waiting keeps its values when the other one's save reloads"
+        );
+    });
+}
+
+#[gpui::test]
+fn a_table_save_reload_that_changes_the_column_count_drops_edits_as_before(
+    cx: &mut TestAppContext,
+) {
+    init_test_runtime(cx);
+
+    let app_state = isolated_test_app_state(cx);
+    let profile_id = register_browse_stub(&app_state, result_with_extra_column(), cx);
+    let window = cx.add_empty_window();
+    let panel = keyed_table_panel(window, app_state, profile_id, vec!["id".to_string()]);
+
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| {
+            stage_insert(panel, &[("id", "9"), ("name", "typed")], cx);
+            stage_name(panel, 1, "bob", cx);
+        });
+    });
+    issue_mutation_reload(window, &panel);
+    window.run_until_parked();
+
+    window.update(|_, app| {
+        let panel = panel.read(app);
+        assert!(staged_cells(panel, app).is_empty());
+        let table_state = panel.grid_table.table_state.as_ref().expect("table state");
+        assert!(
+            table_state
+                .read(app)
+                .edit_buffer()
+                .get_pending_insert_by_idx(0)
+                .is_none(),
+            "a non-document grid drops its edits when the column count changes"
+        );
+    });
+    assert_eq!(
+        last_toast_title(window),
+        Some(crate::labels::grid_edits_dropped_on_reload(2))
+    );
+}
+
+/// A document collection stub's mutable state, kept by the test after the
+/// connection is registered.
+#[derive(Clone)]
+struct DocumentStub {
+    rows: Arc<std::sync::Mutex<QueryResult>>,
+    inserts: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    deletes: Arc<std::sync::Mutex<usize>>,
+    patches: Arc<std::sync::Mutex<Vec<datatab_core::DocumentPatch>>>,
+}
+
+/// A collection connection whose browse answers with the rows it holds when
+/// the query runs, so a save reload lands through the real request path.
+struct StubDocumentCollection {
+    stub: DocumentStub,
+}
+
+/// Writes the kind of the copied command, so a test can tell what was copied.
+struct StubCommandGenerator;
+
+impl datatab_core::QueryGenerator for StubCommandGenerator {
+    fn supported_categories(&self) -> &'static [datatab_core::MutationCategory] {
+        &[]
+    }
+
+    fn generate_mutation(
+        &self,
+        mutation: &datatab_core::MutationRequest,
+    ) -> Option<datatab_core::GeneratedQuery> {
+        let text = match mutation {
+            datatab_core::MutationRequest::DocumentUpdate(_) => "update",
+            datatab_core::MutationRequest::DocumentDelete(_) => "delete",
+            _ => "other",
+        };
+
+        Some(datatab_core::GeneratedQuery {
+            language: datatab_core::QueryLanguage::MongoQuery,
+            text: text.to_string(),
+        })
+    }
+}
+
+impl datatab_core::Connection for StubDocumentCollection {
+    fn collection_facets(
+        &self,
+        _collection: &datatab_core::CollectionRef,
+    ) -> Vec<datatab_core::ObjectFacet> {
+        vec![datatab_core::ObjectFacet::Document]
+    }
+
+    fn metadata(&self) -> &datatab_core::DriverMetadata {
+        &datatab_driver_mongodb::MONGODB_METADATA
+    }
+
+    fn kind(&self) -> datatab_core::DbKind {
+        datatab_core::DbKind::MongoDB
+    }
+
+    fn document_features(&self) -> datatab_core::DocumentFeatures {
+        datatab_core::DocumentFeatures::FIELD_PATCH
+    }
+
+    fn schema_loading_strategy(&self) -> datatab_core::SchemaLoadingStrategy {
+        datatab_core::SchemaLoadingStrategy::SingleDatabase
+    }
+
+    fn dialect(&self) -> &dyn datatab_core::SqlDialect {
+        &datatab_core::DefaultSqlDialect
+    }
+
+    fn ping(&self) -> Result<(), datatab_core::DbError> {
+        Ok(())
+    }
+
+    fn close(&mut self) -> Result<(), datatab_core::DbError> {
+        Ok(())
+    }
+
+    fn execute(
+        &self,
+        _: &datatab_core::QueryRequest,
+    ) -> Result<QueryResult, datatab_core::DbError> {
+        Err(datatab_core::DbError::NotSupported("stub".to_string()))
+    }
+
+    fn browse_collection(
+        &self,
+        _: &datatab_core::CollectionBrowseRequest,
+    ) -> Result<QueryResult, datatab_core::DbError> {
+        self.stub
+            .rows
+            .lock()
+            .map(|rows| rows.clone())
+            .map_err(|_| datatab_core::DbError::NotSupported("poisoned".to_string()))
+    }
+
+    fn count_collection(
+        &self,
+        _: &datatab_core::CollectionCountRequest,
+    ) -> Result<u64, datatab_core::DbError> {
+        self.stub
+            .rows
+            .lock()
+            .map(|rows| rows.row_count() as u64)
+            .map_err(|_| datatab_core::DbError::NotSupported("poisoned".to_string()))
+    }
+
+    fn insert_document(
+        &self,
+        insert: &datatab_core::DocumentInsert,
+    ) -> Result<datatab_core::CrudResult, datatab_core::DbError> {
+        if let Some(document) = insert.documents.first() {
+            self.stub
+                .inserts
+                .lock()
+                .map_err(|_| datatab_core::DbError::NotSupported("poisoned".to_string()))?
+                .push(document.clone());
+        }
+        Ok(datatab_core::CrudResult::new(1, None))
+    }
+
+    fn delete_document(
+        &self,
+        _delete: &datatab_core::DocumentDelete,
+    ) -> Result<datatab_core::CrudResult, datatab_core::DbError> {
+        *self
+            .stub
+            .deletes
+            .lock()
+            .map_err(|_| datatab_core::DbError::NotSupported("poisoned".to_string()))? += 1;
+        Ok(datatab_core::CrudResult::new(1, None))
+    }
+
+    fn fetch_document(
+        &self,
+        request: &datatab_core::DocumentFetchRequest,
+    ) -> Result<Option<datatab_core::Value>, datatab_core::DbError> {
+        let identity: std::collections::BTreeMap<String, datatab_core::Value> =
+            request.identity.iter().cloned().collect();
+        // The stored document is the loaded row with this `_id`, so a patch of
+        // any of its fields is checked against the value that was shown.
+        let page = self
+            .stub
+            .rows
+            .lock()
+            .map_err(|_| datatab_core::DbError::NotSupported("poisoned".to_string()))?;
+        let stored = page
+            .rows
+            .iter()
+            .find(|row| identity.get("_id") == row.first())
+            .map(|row| {
+                page.columns
+                    .iter()
+                    .map(|column| column.name.clone())
+                    .zip(row.iter().cloned())
+                    .collect()
+            });
+
+        Ok(Some(datatab_core::Value::Document(
+            stored.unwrap_or(identity),
+        )))
+    }
+
+    fn query_generator(&self) -> Option<&dyn datatab_core::QueryGenerator> {
+        Some(&StubCommandGenerator)
+    }
+
+    fn patch_document(
+        &self,
+        request: &datatab_core::DocumentPatchRequest,
+    ) -> Result<datatab_core::CrudResult, datatab_core::DbError> {
+        self.stub
+            .patches
+            .lock()
+            .map_err(|_| datatab_core::DbError::NotSupported("poisoned".to_string()))?
+            .push(request.patch.clone());
+        Ok(datatab_core::CrudResult::new(1, None))
+    }
+
+    fn cancel(&self, _: &datatab_core::QueryHandle) -> Result<(), datatab_core::DbError> {
+        Ok(())
+    }
+
+    fn schema(&self) -> Result<datatab_core::SchemaSnapshot, datatab_core::DbError> {
+        Ok(datatab_core::SchemaSnapshot::default())
+    }
+}
+
+/// A page of a document collection; `_id` is the only key.
+fn document_result(names: &[&str], rows: Vec<Vec<datatab_core::Value>>) -> QueryResult {
+    let columns = names
+        .iter()
+        .map(|name| key_column(name, *name == "_id"))
+        .collect();
+    QueryResult::table(columns, rows, None, Duration::ZERO)
+}
+
+/// Opens a document collection panel on `initial` and loads it.
+fn document_panel(
+    cx: &mut TestAppContext,
+    initial: QueryResult,
+) -> (
+    gpui::Entity<DataGridPanel>,
+    DocumentStub,
+    &mut VisualTestContext,
+) {
+    let stub = DocumentStub {
+        rows: Arc::new(std::sync::Mutex::new(initial)),
+        inserts: Arc::new(std::sync::Mutex::new(Vec::new())),
+        deletes: Arc::new(std::sync::Mutex::new(0)),
+        patches: Arc::new(std::sync::Mutex::new(Vec::new())),
+    };
+    let (app_state, profile_id) =
+        register_stub_connection(cx, Arc::new(StubDocumentCollection { stub: stub.clone() }));
+    let window = cx.add_empty_window();
+
+    let panel = window.update(|window, app| {
+        let source = DataSource::Collection {
+            profile_id,
+            collection: CollectionRef::new("db", "items"),
+            pagination: Pagination::default(),
+            total_docs: None,
+        };
+        app.new(|cx| DataGridPanel::new_internal(source, app_state, vec![], window, cx))
+    });
+
+    window.update(|window, app| {
+        panel.update(app, |panel, cx| panel.refresh(window, cx));
+    });
+    window.run_until_parked();
+
+    (panel, stub, window)
+}
+
+fn set_rows(stub: &DocumentStub, result: QueryResult) {
+    *stub.rows.lock().expect("row fixture") = result;
+}
+
+fn column_index(panel: &DataGridPanel, id: &str, cx: &gpui::App) -> usize {
+    let table_state = panel.grid_table.table_state.as_ref().expect("table state");
+    table_state
+        .read(cx)
+        .model()
+        .columns
+        .iter()
+        .position(|column| column.id.as_ref() == id)
+        .unwrap_or_else(|| panic!("column {id}"))
+}
+
+/// The grid's column id for a full document field path, encoded the way
+/// `flat_table_model` encodes it (a segment holding a dot needs the encoded
+/// form; ordinary paths keep their dotted id).
+fn encoded_id(path: &[&str]) -> String {
+    let path = path
+        .iter()
+        .map(|segment| (*segment).to_string())
+        .collect::<Vec<_>>();
+    crate::data_grid_panel::documents::columns::column_id(&path)
+}
+
+fn stage_cell_by_id(panel: &DataGridPanel, row: usize, id: &str, value: &str, cx: &mut gpui::App) {
+    let table_state = panel.grid_table.table_state.as_ref().expect("table state");
+    table_state.update(cx, |state, _cx| {
+        let col = state
+            .model()
+            .columns
+            .iter()
+            .position(|column| column.id.as_ref() == id)
+            .unwrap_or_else(|| panic!("column {id}"));
+        state.stage_base_cell_value(
+            row,
+            col,
+            datatab_components::components::data_table::model::CellValue::text(value),
+        );
+    });
+}
+
+fn stage_cell_at(panel: &DataGridPanel, row: usize, col: usize, value: &str, cx: &mut gpui::App) {
+    let table_state = panel.grid_table.table_state.as_ref().expect("table state");
+    table_state.update(cx, |state, _cx| {
+        state.stage_base_cell_value(
+            row,
+            col,
+            datatab_components::components::data_table::model::CellValue::text(value),
+        );
+    });
+}
+
+/// The staged cell changes as `(row, column id, text)`.
+fn staged_cells(panel: &DataGridPanel, cx: &gpui::App) -> Vec<(usize, String, Option<String>)> {
+    let table_state = panel.grid_table.table_state.as_ref().expect("table state");
+    let state = table_state.read(cx);
+    let model = state.model();
+    let buffer = state.edit_buffer();
+
+    let mut staged: Vec<(usize, String, Option<String>)> = buffer
+        .dirty_rows()
+        .into_iter()
+        .flat_map(|row| {
+            buffer.row_changes(row).into_iter().map(move |(col, cell)| {
+                (
+                    row,
+                    model.columns[col].id.to_string(),
+                    (!cell.is_missing()).then(|| cell.display_text().to_string()),
+                )
+            })
+        })
+        .collect();
+    staged.sort();
+    staged
+}
+
+fn row_with_id(panel: &DataGridPanel, id_column: &str, id: &str, cx: &gpui::App) -> usize {
+    let table_state = panel.grid_table.table_state.as_ref().expect("table state");
+    let state = table_state.read(cx);
+    let model = state.model();
+    let col = model
+        .columns
+        .iter()
+        .position(|column| column.id.as_ref() == id_column)
+        .expect("id column");
+
+    (0..model.row_count())
+        .find(|&row| {
+            model
+                .cell(row, col)
+                .is_some_and(|cell| cell.display_text().as_ref() == id)
+        })
+        .unwrap_or_else(|| panic!("row with {id_column} {id}"))
+}
+
+fn result_with_reordered_columns() -> QueryResult {
+    QueryResult::table(
+        vec![
+            key_column("id", true),
+            key_column("email", false),
+            key_column("name", false),
+        ],
+        vec![
+            vec![
+                datatab_core::Value::Text("2".to_string()),
+                datatab_core::Value::Text("email".to_string()),
+                datatab_core::Value::Text("name".to_string()),
+            ],
+            vec![
+                datatab_core::Value::Text("1".to_string()),
+                datatab_core::Value::Text("email".to_string()),
+                datatab_core::Value::Text("name".to_string()),
+            ],
+        ],
+        None,
+        Duration::ZERO,
+    )
+}
+
+#[gpui::test]
+fn a_document_save_reload_with_the_same_column_count_keeps_each_value_under_its_name(
+    cx: &mut TestAppContext,
+) {
+    let initial = document_result(
+        &["_id", "note", "qty"],
+        vec![
+            vec![
+                datatab_core::Value::Text("1".to_string()),
+                datatab_core::Value::Text("note 1".to_string()),
+                datatab_core::Value::Text("qty 1".to_string()),
+            ],
+            vec![
+                datatab_core::Value::Text("2".to_string()),
+                datatab_core::Value::Text("note 2".to_string()),
+                datatab_core::Value::Text("qty 2".to_string()),
+            ],
+        ],
+    );
+    let (panel, stub, window) = document_panel(cx, initial);
+
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| {
+            stage_cell_by_id(panel, 1, "note", "bob", cx);
+        });
+    });
+    set_rows(
+        &stub,
+        document_result(
+            &["_id", "qty", "note"],
+            vec![
+                vec![
+                    datatab_core::Value::Text("2".to_string()),
+                    datatab_core::Value::Text("qty 2".to_string()),
+                    datatab_core::Value::Text("note 2".to_string()),
+                ],
+                vec![
+                    datatab_core::Value::Text("1".to_string()),
+                    datatab_core::Value::Text("qty 1".to_string()),
+                    datatab_core::Value::Text("note 1".to_string()),
+                ],
+            ],
+        ),
+    );
+    issue_mutation_reload(window, &panel);
+    window.run_until_parked();
+
+    window.update(|_, app| {
+        let panel = panel.read(app);
+        let row = row_with_id(panel, "_id", "2", app);
+        assert_eq!(
+            staged_cells(panel, app),
+            vec![(row, "note".to_string(), Some("bob".to_string()))],
+            "the edit must stay on `note`, not land on the column now at its old index"
+        );
+    });
+}
+
+#[gpui::test]
+fn a_table_save_reload_with_the_same_count_maps_cells_by_index_as_before(cx: &mut TestAppContext) {
+    init_test_runtime(cx);
+
+    let app_state = isolated_test_app_state(cx);
+    let profile_id = register_browse_stub(&app_state, result_with_reordered_columns(), cx);
+    let window = cx.add_empty_window();
+    let panel = keyed_table_panel(window, app_state, profile_id, vec!["id".to_string()]);
+
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| stage_name(panel, 1, "bob", cx));
+    });
+    issue_mutation_reload(window, &panel);
+    window.run_until_parked();
+
+    window.update(|_, app| {
+        let panel = panel.read(app);
+        let row = row_with_id(panel, "id", "2", app);
+        assert_eq!(
+            staged_cells(panel, app),
+            vec![(row, "email".to_string(), Some("bob".to_string()))],
+            "a non-document grid keeps its old index matching"
+        );
+    });
+}
+
+#[gpui::test]
+fn a_document_save_reload_that_drops_a_column_keeps_its_unsent_values(cx: &mut TestAppContext) {
+    let initial = document_result(
+        &["_id", "note"],
+        vec![
+            vec![
+                datatab_core::Value::Text("1".to_string()),
+                datatab_core::Value::Text("first".to_string()),
+            ],
+            vec![
+                datatab_core::Value::Text("2".to_string()),
+                datatab_core::Value::Null,
+            ],
+        ],
+    );
+    let (panel, stub, window) = document_panel(cx, initial);
+
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| {
+            stage_insert(panel, &[("note", "typed insert")], cx);
+            stage_cell_by_id(panel, 0, "note", "typed edit", cx);
+        });
+    });
+    set_rows(
+        &stub,
+        document_result(
+            &["_id"],
+            vec![
+                vec![datatab_core::Value::Text("1".to_string())],
+                vec![datatab_core::Value::Text("2".to_string())],
+            ],
+        ),
+    );
+    issue_mutation_reload(window, &panel);
+    window.run_until_parked();
+
+    window.update(|_, app| {
+        let panel = panel.read(app);
+        assert_eq!(
+            staged_cells(panel, app),
+            vec![(
+                row_with_id(panel, "_id", "1", app),
+                "note".to_string(),
+                Some("typed edit".to_string())
+            )],
+            "a column the page dropped must stay while it holds an unsent value"
+        );
+        assert_eq!(
+            pending_insert_cells(panel, app),
+            vec![
+                ("_id".to_string(), None),
+                ("note".to_string(), Some("typed insert".to_string())),
+            ],
+            "the insert keeps its typed value and its other fields stay missing"
+        );
+    });
+}
+
+#[gpui::test]
+fn a_document_save_reload_that_drops_a_nested_column_keeps_its_unsent_value(
+    cx: &mut TestAppContext,
+) {
+    use std::collections::BTreeMap;
+
+    let price = |currency: bool| {
+        let mut fields = BTreeMap::new();
+        fields.insert("amount".to_string(), datatab_core::Value::Int(5));
+        if currency {
+            fields.insert(
+                "currency".to_string(),
+                datatab_core::Value::Text("USD".to_string()),
+            );
+        }
+        datatab_core::Value::Document(fields)
+    };
+    let initial = document_result(
+        &["_id", "price"],
+        vec![
+            vec![datatab_core::Value::Text("1".to_string()), price(true)],
+            vec![datatab_core::Value::Text("2".to_string()), price(false)],
+        ],
+    );
+    let (panel, stub, window) = document_panel(cx, initial);
+
+    let price_col = window.update(|_, app| column_index(panel.read(app), "price", app));
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| {
+            panel.toggle_document_column_group(price_col, cx);
+        });
+    });
+    window.run_until_parked();
+
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| {
+            stage_cell_by_id(panel, 1, "price.currency", "THB", cx);
+        });
+    });
+    set_rows(
+        &stub,
+        document_result(
+            &["_id", "price"],
+            vec![
+                vec![datatab_core::Value::Text("1".to_string()), price(false)],
+                vec![datatab_core::Value::Text("2".to_string()), price(false)],
+            ],
+        ),
+    );
+    issue_mutation_reload(window, &panel);
+    window.run_until_parked();
+
+    window.update(|_, app| {
+        let panel = panel.read(app);
+        assert_eq!(
+            staged_cells(panel, app),
+            vec![(
+                row_with_id(panel, "_id", "2", app),
+                "price.currency".to_string(),
+                Some("THB".to_string())
+            )],
+            "an expanded child column the page dropped keeps its unsent value"
+        );
+    });
+}
+
+/// Stages a pending insert the way Add row does in a document grid: a
+/// generated key, and a null cell for every other column.
+fn stage_new_row(panel: &DataGridPanel, id: &str, cx: &mut gpui::App) {
+    let table_state = panel.grid_table.table_state.as_ref().expect("table state");
+    table_state.update(cx, |state, _cx| {
+        let model = state.model();
+        let data = model
+            .columns
+            .iter()
+            .map(|column| {
+                if column.id.as_ref() == "_id" {
+                    datatab_components::components::data_table::model::CellValue::text(id)
+                } else {
+                    datatab_components::components::data_table::model::CellValue::null()
+                }
+            })
+            .collect();
+        state.edit_buffer_mut().add_pending_insert(data);
+    });
+}
+
+#[gpui::test]
+fn a_document_delete_of_the_only_field_holder_keeps_a_pending_inserts_value(
+    cx: &mut TestAppContext,
+) {
+    let initial = document_result(
+        &["_id", "note"],
+        vec![
+            vec![
+                datatab_core::Value::Text("1".to_string()),
+                datatab_core::Value::Text("only".to_string()),
+            ],
+            vec![
+                datatab_core::Value::Text("2".to_string()),
+                datatab_core::Value::Null,
+            ],
+        ],
+    );
+    let (panel, stub, window) = document_panel(cx, initial);
+
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| {
+            stage_insert(panel, &[("note", "pending")], cx);
+        });
+    });
+    // The delete removes the only document holding `note`, so the reloaded
+    // page has no such column.
+    set_rows(
+        &stub,
+        document_result(
+            &["_id"],
+            vec![vec![datatab_core::Value::Text("2".to_string())]],
+        ),
+    );
+
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| panel.handle_commit_delete(0, cx));
+    });
+    window.run_until_parked();
+    window.update(|window, app| {
+        panel.update(app, |panel, cx| panel.process_pending_actions(window, cx));
+    });
+    window.run_until_parked();
+
+    assert_eq!(*stub.deletes.lock().expect("delete fixture"), 1);
+    window.update(|_, app| {
+        let panel = panel.read(app);
+        assert_eq!(
+            pending_insert_cells(panel, app),
+            vec![
+                ("_id".to_string(), None),
+                ("note".to_string(), Some("pending".to_string())),
+            ],
+            "the delete reload keeps the column and the insert's typed value"
+        );
+    });
+}
+
+#[gpui::test]
+fn an_untouched_new_row_does_not_keep_a_dropped_column(cx: &mut TestAppContext) {
+    let initial = document_result(
+        &["_id", "note"],
+        vec![
+            vec![
+                datatab_core::Value::Text("1".to_string()),
+                datatab_core::Value::Text("first".to_string()),
+            ],
+            vec![
+                datatab_core::Value::Text("2".to_string()),
+                datatab_core::Value::Null,
+            ],
+        ],
+    );
+    let (panel, stub, window) = document_panel(cx, initial);
+
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| stage_new_row(panel, "9", cx));
+    });
+    set_rows(
+        &stub,
+        document_result(
+            &["_id"],
+            vec![
+                vec![datatab_core::Value::Text("1".to_string())],
+                vec![datatab_core::Value::Text("2".to_string())],
+            ],
+        ),
+    );
+    issue_mutation_reload(window, &panel);
+    window.run_until_parked();
+
+    window.update(|_, app| {
+        let panel = panel.read(app);
+        let table_state = panel.grid_table.table_state.as_ref().expect("table state");
+        let state = table_state.read(app);
+        assert!(
+            !state
+                .model()
+                .columns
+                .iter()
+                .any(|column| column.id.as_ref() == "note"),
+            "an untouched null cell must not keep a dropped column"
+        );
+        assert_eq!(
+            pending_insert_cells(panel, app),
+            vec![("_id".to_string(), Some("9".to_string()))]
+        );
+    });
+}
+
+#[gpui::test]
+fn expanded_columns_with_the_same_label_keep_their_own_values(cx: &mut TestAppContext) {
+    use std::collections::BTreeMap;
+
+    let address = |city: &str| {
+        datatab_core::Value::Document(BTreeMap::from([(
+            "city".to_string(),
+            datatab_core::Value::Text(city.to_string()),
+        )]))
+    };
+    let initial = document_result(
+        &["_id", "home", "work"],
+        vec![
+            vec![
+                datatab_core::Value::Text("1".to_string()),
+                address("home 1"),
+                address("work 1"),
+            ],
+            vec![
+                datatab_core::Value::Text("2".to_string()),
+                address("home 2"),
+                address("work 2"),
+            ],
+        ],
+    );
+    let (panel, stub, window) = document_panel(cx, initial);
+
+    let home_col = window.update(|_, app| column_index(panel.read(app), "home", app));
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| {
+            panel.toggle_document_column_group(home_col, cx)
+        });
+    });
+    window.run_until_parked();
+    let work_col = window.update(|_, app| column_index(panel.read(app), "work", app));
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| {
+            panel.toggle_document_column_group(work_col, cx)
+        });
+    });
+    window.run_until_parked();
+
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| {
+            stage_cell_by_id(panel, 0, "home.city", "typed home", cx);
+            stage_cell_by_id(panel, 1, "work.city", "typed work", cx);
+        });
+    });
+    set_rows(
+        &stub,
+        document_result(
+            &["_id", "work", "home"],
+            vec![
+                vec![
+                    datatab_core::Value::Text("2".to_string()),
+                    address("work 2"),
+                    address("home 2"),
+                ],
+                vec![
+                    datatab_core::Value::Text("1".to_string()),
+                    address("work 1"),
+                    address("home 1"),
+                ],
+            ],
+        ),
+    );
+    issue_mutation_reload(window, &panel);
+    window.run_until_parked();
+
+    window.update(|_, app| {
+        let panel = panel.read(app);
+        let mut expected = vec![
+            (
+                row_with_id(panel, "_id", "1", app),
+                "home.city".to_string(),
+                Some("typed home".to_string()),
+            ),
+            (
+                row_with_id(panel, "_id", "2", app),
+                "work.city".to_string(),
+                Some("typed work".to_string()),
+            ),
+        ];
+        expected.sort();
+        assert_eq!(
+            staged_cells(panel, app),
+            expected,
+            "each `.city` keeps its own full field path, never the shared label"
+        );
+    });
+}
+
+#[gpui::test]
+fn a_dotted_top_level_field_keeps_its_segment_when_its_column_is_kept(cx: &mut TestAppContext) {
+    let initial = document_result(
+        &["_id", "a.b"],
+        vec![
+            vec![
+                datatab_core::Value::Text("1".to_string()),
+                datatab_core::Value::Text("only".to_string()),
+            ],
+            vec![
+                datatab_core::Value::Text("2".to_string()),
+                datatab_core::Value::Null,
+            ],
+        ],
+    );
+    let (panel, stub, window) = document_panel(cx, initial);
+
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| {
+            stage_cell_at(panel, 1, 1, "typed edit", cx);
+        });
+    });
+    // Delete the only document holding a value for the field; the reloaded
+    // page has no `a.b` column.
+    set_rows(
+        &stub,
+        document_result(
+            &["_id"],
+            vec![vec![datatab_core::Value::Text("2".to_string())]],
+        ),
+    );
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| panel.handle_commit_delete(0, cx));
+    });
+    window.run_until_parked();
+    window.update(|window, app| {
+        panel.update(app, |panel, cx| panel.process_pending_actions(window, cx));
+    });
+    window.run_until_parked();
+
+    window.update(|_, app| {
+        let panel = panel.read(app);
+        let column = panel
+            .collection
+            .flat
+            .columns
+            .iter()
+            .find(|column| column.path == vec!["a.b".to_string()])
+            .expect("the kept top-level a.b column");
+        assert_eq!(column.label, "a.b");
+        assert_eq!(column.group, None);
+        assert_ne!(
+            column_id_of(&column.path),
+            encoded_id(&["a", "b"]),
+            "a top-level a.b must not share an id with the nested a -> b"
+        );
+    });
+
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| panel.commit_document_edits(cx));
+    });
+    window.run_until_parked();
+
+    let patches = stub.patches.lock().expect("patch fixture");
+    assert_eq!(patches.len(), 1);
+    assert_eq!(
+        patches[0].set,
+        vec![(
+            vec!["a.b".to_string()],
+            datatab_core::Value::Text("typed edit".to_string())
+        )],
+        "saving must send the field path [\"a.b\"], not [\"a\", \"b\"]"
+    );
+}
+
+fn column_id_of(path: &[String]) -> String {
+    crate::data_grid_panel::documents::columns::column_id(path)
+}
+
+#[gpui::test]
+fn a_dotted_top_level_field_and_a_nested_one_keep_their_own_values(cx: &mut TestAppContext) {
+    use std::collections::BTreeMap;
+
+    let nested = |value: &str| {
+        datatab_core::Value::Document(BTreeMap::from([(
+            "b".to_string(),
+            datatab_core::Value::Text(value.to_string()),
+        )]))
+    };
+    let initial = document_result(
+        &["_id", "a.b", "a"],
+        vec![
+            vec![
+                datatab_core::Value::Text("1".to_string()),
+                datatab_core::Value::Text("top 1".to_string()),
+                nested("nested 1"),
+            ],
+            vec![
+                datatab_core::Value::Text("2".to_string()),
+                datatab_core::Value::Text("top 2".to_string()),
+                nested("nested 2"),
+            ],
+        ],
+    );
+    let (panel, stub, window) = document_panel(cx, initial);
+
+    let a_col = window.update(|_, app| column_index(panel.read(app), "a", app));
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| {
+            panel.toggle_document_column_group(a_col, cx)
+        });
+    });
+    window.run_until_parked();
+
+    // Columns are `_id`, top-level `a.b`, nested `a.b` after the expansion.
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| {
+            stage_cell_at(panel, 0, 1, "typed top", cx);
+            stage_cell_at(panel, 1, 2, "typed nested", cx);
+        });
+    });
+    set_rows(
+        &stub,
+        document_result(
+            &["_id", "a", "a.b"],
+            vec![
+                vec![
+                    datatab_core::Value::Text("2".to_string()),
+                    nested("nested 2"),
+                    datatab_core::Value::Text("top 2".to_string()),
+                ],
+                vec![
+                    datatab_core::Value::Text("1".to_string()),
+                    nested("nested 1"),
+                    datatab_core::Value::Text("top 1".to_string()),
+                ],
+            ],
+        ),
+    );
+    issue_mutation_reload(window, &panel);
+    window.run_until_parked();
+
+    window.update(|_, app| {
+        let panel = panel.read(app);
+        let paths: Vec<Vec<String>> = panel
+            .collection
+            .flat
+            .columns
+            .iter()
+            .map(|column| column.path.clone())
+            .collect();
+        assert!(paths.contains(&vec!["a.b".to_string()]));
+        assert!(paths.contains(&vec!["a".to_string(), "b".to_string()]));
+
+        let mut expected = vec![
+            (
+                row_with_id(panel, "_id", "1", app),
+                encoded_id(&["a.b"]),
+                Some("typed top".to_string()),
+            ),
+            (
+                row_with_id(panel, "_id", "2", app),
+                "a.b".to_string(),
+                Some("typed nested".to_string()),
+            ),
+        ];
+        expected.sort();
+        assert_eq!(
+            staged_cells(panel, app),
+            expected,
+            "the top-level a.b and the nested a -> b keep their own values"
+        );
+    });
+}
+
+/// An inserted document writes an expanded object as nested fields, not as
+/// keys named after the dotted column path.
+#[gpui::test]
+fn an_insert_nests_expanded_columns_and_keeps_a_literal_dotted_field(cx: &mut TestAppContext) {
+    use std::collections::BTreeMap;
+
+    let initial = document_result(
+        &["_id", "home", "a.b"],
+        vec![vec![
+            datatab_core::Value::Text("1".to_string()),
+            datatab_core::Value::Document(BTreeMap::from([
+                (
+                    "city".to_string(),
+                    datatab_core::Value::Text("old city".to_string()),
+                ),
+                (
+                    "zip".to_string(),
+                    datatab_core::Value::Text("111".to_string()),
+                ),
+            ])),
+            datatab_core::Value::Text("top".to_string()),
+        ]],
+    );
+    let (panel, stub, window) = document_panel(cx, initial);
+
+    let home_col = window.update(|_, app| column_index(panel.read(app), "home", app));
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| {
+            panel.toggle_document_column_group(home_col, cx)
+        });
+    });
+    window.run_until_parked();
+
+    let literal_id = encoded_id(&["a.b"]);
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| {
+            stage_insert(
+                panel,
+                &[
+                    ("_id", "9"),
+                    ("home.city", "Bangkok"),
+                    ("home.zip", "10110"),
+                    (literal_id.as_str(), "literal"),
+                ],
+                cx,
+            );
+        });
+    });
+
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| panel.handle_commit_insert(0, false, cx));
+    });
+    window.run_until_parked();
+
+    let inserted = stub.inserts.lock().expect("insert fixture");
+    assert_eq!(
+        inserted.as_slice(),
+        &[serde_json::json!({
+            "_id": "9",
+            "home": {"city": "Bangkok", "zip": "10110"},
+            "a.b": "literal",
+        })],
+        "an inserted document nests expanded columns and keeps a literal dotted field"
+    );
+}
+
+/// A literal `a.b` field and a nested `a -> b` field in one new row stay two
+/// different fields, as they do on an update.
+#[gpui::test]
+fn an_insert_keeps_a_literal_dotted_field_beside_a_nested_one(cx: &mut TestAppContext) {
+    use std::collections::BTreeMap;
+
+    let initial = document_result(
+        &["_id", "a.b", "a"],
+        vec![vec![
+            datatab_core::Value::Text("1".to_string()),
+            datatab_core::Value::Text("top".to_string()),
+            datatab_core::Value::Document(BTreeMap::from([(
+                "b".to_string(),
+                datatab_core::Value::Text("nested".to_string()),
+            )])),
+        ]],
+    );
+    let (panel, stub, window) = document_panel(cx, initial);
+
+    let a_col = window.update(|_, app| column_index(panel.read(app), "a", app));
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| {
+            panel.toggle_document_column_group(a_col, cx)
+        });
+    });
+    window.run_until_parked();
+
+    let literal_id = encoded_id(&["a.b"]);
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| {
+            stage_insert(
+                panel,
+                &[
+                    ("_id", "9"),
+                    (literal_id.as_str(), "literal"),
+                    ("a.b", "nested new"),
+                ],
+                cx,
+            );
+        });
+    });
+
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| panel.handle_commit_insert(0, false, cx));
+    });
+    window.run_until_parked();
+
+    let inserted = stub.inserts.lock().expect("insert fixture");
+    assert_eq!(
+        inserted.as_slice(),
+        &[serde_json::json!({
+            "_id": "9",
+            "a.b": "literal",
+            "a": {"b": "nested new"},
+        })],
+        "the literal a.b and the nested a -> b are written to their own fields"
+    );
+}
+
+/// A parent whose child columns are all empty adds no field at all.
+#[gpui::test]
+fn an_insert_with_every_child_empty_writes_no_parent(cx: &mut TestAppContext) {
+    use std::collections::BTreeMap;
+
+    let initial = document_result(
+        &["_id", "home"],
+        vec![vec![
+            datatab_core::Value::Text("1".to_string()),
+            datatab_core::Value::Document(BTreeMap::from([(
+                "city".to_string(),
+                datatab_core::Value::Text("old city".to_string()),
+            )])),
+        ]],
+    );
+    let (panel, stub, window) = document_panel(cx, initial);
+
+    let home_col = window.update(|_, app| column_index(panel.read(app), "home", app));
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| {
+            panel.toggle_document_column_group(home_col, cx)
+        });
+    });
+    window.run_until_parked();
+
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| {
+            stage_insert(panel, &[("_id", "9")], cx);
+        });
+    });
+
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| panel.handle_commit_insert(0, false, cx));
+    });
+    window.run_until_parked();
+
+    let inserted = stub.inserts.lock().expect("insert fixture");
+    assert_eq!(
+        inserted.as_slice(),
+        &[serde_json::json!({"_id": "9"})],
+        "empty child cells must not write an empty parent object"
+    );
+}
+
+/// Duplicating a row whose object is expanded keeps the object nested in the
+/// inserted copy.
+#[gpui::test]
+fn duplicating_a_row_with_an_expanded_object_inserts_it_nested(cx: &mut TestAppContext) {
+    use std::collections::BTreeMap;
+
+    let initial = document_result(
+        &["_id", "home"],
+        vec![vec![
+            datatab_core::Value::Text("1".to_string()),
+            datatab_core::Value::Document(BTreeMap::from([(
+                "city".to_string(),
+                datatab_core::Value::Text("old city".to_string()),
+            )])),
+        ]],
+    );
+    let (panel, stub, window) = document_panel(cx, initial);
+
+    let home_col = window.update(|_, app| column_index(panel.read(app), "home", app));
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| {
+            panel.toggle_document_column_group(home_col, cx)
+        });
+    });
+    window.run_until_parked();
+
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| panel.handle_duplicate_row(0, false, cx));
+    });
+    window.run_until_parked();
+
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| panel.handle_commit_insert(0, false, cx));
+    });
+    window.run_until_parked();
+
+    let inserted = stub.inserts.lock().expect("insert fixture");
+    assert_eq!(inserted.len(), 1, "the duplicate must send one document");
+    let document = &inserted[0];
+    assert_eq!(
+        document["home"],
+        serde_json::json!({"city": "old city"}),
+        "the duplicated document keeps its expanded object nested"
+    );
+    assert!(
+        document.get("home.city").is_none(),
+        "the duplicate must not send a key named after the dotted path"
+    );
+}
+
+/// A reload can leave a new row with a whole parent column and a nested child
+/// column. Filling both must refuse the row instead of dropping a value.
+#[gpui::test]
+fn a_new_row_with_a_whole_parent_and_its_nested_child_is_not_sent(cx: &mut TestAppContext) {
+    use std::collections::BTreeMap;
+
+    let initial = document_result(
+        &["_id", "home"],
+        vec![vec![
+            datatab_core::Value::Text("1".to_string()),
+            datatab_core::Value::Document(BTreeMap::from([(
+                "city".to_string(),
+                datatab_core::Value::Text("old city".to_string()),
+            )])),
+        ]],
+    );
+    let (panel, stub, window) = document_panel(cx, initial);
+
+    let home_col = window.update(|_, app| column_index(panel.read(app), "home", app));
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| {
+            panel.toggle_document_column_group(home_col, cx)
+        });
+    });
+    window.run_until_parked();
+
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| {
+            stage_insert(panel, &[("home.city", "typed city")], cx)
+        });
+    });
+
+    // The reloaded page returns `home` as a plain value, so the kept child
+    // column is appended after it.
+    set_rows(
+        &stub,
+        document_result(
+            &["_id", "home"],
+            vec![vec![
+                datatab_core::Value::Text("1".to_string()),
+                datatab_core::Value::Text("plain".to_string()),
+            ]],
+        ),
+    );
+    issue_mutation_reload(window, &panel);
+    window.run_until_parked();
+
+    window.update(|_, app| {
+        let home_col = column_index(panel.read(app), "home", app);
+        let table_state = panel
+            .read(app)
+            .grid_table
+            .table_state
+            .clone()
+            .expect("table state");
+        table_state.update(app, |state, _cx| {
+            state.edit_buffer_mut().set_insert_cell(
+                0,
+                home_col,
+                datatab_components::components::data_table::model::CellValue::text("whole home"),
+            );
+        });
+    });
+
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| panel.handle_commit_insert(0, false, cx));
+    });
+    window.run_until_parked();
+
+    assert!(
+        stub.inserts.lock().expect("insert fixture").is_empty(),
+        "a row whose parent and child both hold a value must not be sent"
+    );
+    window.update(|_, app| {
+        assert_eq!(
+            pending_insert_cells(panel.read(app), app),
+            vec![
+                ("_id".to_string(), None),
+                ("home".to_string(), Some("whole home".to_string())),
+                ("home.city".to_string(), Some("typed city".to_string())),
+            ],
+            "the refused row keeps both typed values"
+        );
+    });
+    let title = last_toast_title(window);
+    assert!(
+        title
+            .as_deref()
+            .is_some_and(|text| text.contains("home.city")),
+        "the error must name the nested field; last toast: {title:?}"
+    );
+}
+
+#[gpui::test]
+fn an_undone_insert_sends_every_field_it_carried(cx: &mut TestAppContext) {
+    let initial = document_result(
+        &["_id", "note", "qty"],
+        vec![
+            vec![
+                datatab_core::Value::Text("1".to_string()),
+                datatab_core::Value::Text("note 1".to_string()),
+                datatab_core::Value::Text("qty 1".to_string()),
+            ],
+            vec![
+                datatab_core::Value::Text("2".to_string()),
+                datatab_core::Value::Text("note 2".to_string()),
+                datatab_core::Value::Text("qty 2".to_string()),
+            ],
+        ],
+    );
+    let (panel, stub, window) = document_panel(cx, initial);
+
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| {
+            stage_insert(panel, &[("_id", "9"), ("note", "a"), ("qty", "5")], cx);
+            let table_state = panel.grid_table.table_state.clone().expect("table state");
+            table_state.update(cx, |state, _cx| {
+                let buffer = state.edit_buffer_mut();
+                buffer.remove_pending_insert_by_idx(0);
+                assert!(buffer.undo(), "the removed insert must come back");
+            });
+        });
+    });
+
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| panel.handle_commit_insert(0, false, cx));
+    });
+    window.run_until_parked();
+
+    let inserted = stub.inserts.lock().expect("insert fixture");
+    assert_eq!(
+        inserted.as_slice(),
+        &[serde_json::json!({"_id": "9", "note": "a", "qty": "5"})],
+        "the undone insert must send every field it carried"
+    );
+}
+
 /// Queues the reload a saved mutation asks for and issues it the way the
 /// next render does, leaving the request in flight.
 fn issue_mutation_reload(
@@ -1468,4 +3012,315 @@ fn new_query_result_remaps_widths_by_name_and_drops_sort(cx: &mut TestAppContext
         );
         assert_eq!(state.selection().active, None);
     });
+}
+
+/// A loaded page with one column of each kind a new row is typed against.
+fn typed_columns_page() -> QueryResult {
+    use datatab_core::Value::{Bool, Float, Int, Text};
+
+    document_result(
+        &["_id", "count", "flag", "price", "mixed", "label"],
+        vec![
+            vec![
+                Int(1),
+                Int(3),
+                Bool(false),
+                Float(1.5),
+                Int(2),
+                Text("a".to_string()),
+            ],
+            vec![
+                Int(2),
+                Int(4),
+                Bool(true),
+                Float(2.0),
+                Float(2.5),
+                Text("b".to_string()),
+            ],
+        ],
+    )
+}
+
+/// #747: text typed in a new row takes the type an edit of that column's cells
+/// would give it. `_id` and text columns keep the text.
+#[gpui::test]
+fn a_new_row_types_its_text_as_an_edit_of_the_column_would(cx: &mut TestAppContext) {
+    let (panel, stub, window) = document_panel(cx, typed_columns_page());
+
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| {
+            stage_insert(
+                panel,
+                &[
+                    ("_id", "9"),
+                    ("count", "5"),
+                    ("flag", "TRUE"),
+                    ("price", "5"),
+                    ("mixed", "6"),
+                    ("label", "7"),
+                ],
+                cx,
+            );
+        });
+    });
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| panel.handle_commit_insert(0, false, cx));
+    });
+    window.run_until_parked();
+
+    let inserted = stub.inserts.lock().expect("insert fixture");
+    assert_eq!(
+        inserted.as_slice(),
+        &[serde_json::json!({
+            "_id": "9",
+            "count": 5,
+            "flag": true,
+            "price": 5.0,
+            "mixed": 6,
+            "label": "7",
+        })],
+    );
+}
+
+/// #747: a new row refuses the text an edit of that column would refuse.
+#[gpui::test]
+fn a_new_row_with_text_an_edit_would_refuse_is_not_sent(cx: &mut TestAppContext) {
+    let (panel, stub, window) = document_panel(cx, typed_columns_page());
+
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| {
+            stage_insert(panel, &[("_id", "9"), ("count", "abc")], cx);
+        });
+    });
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| panel.handle_commit_insert(0, false, cx));
+    });
+    window.run_until_parked();
+
+    assert!(
+        stub.inserts.lock().expect("insert fixture").is_empty(),
+        "a refused row must not be sent"
+    );
+    window.update(|_, app| {
+        assert!(
+            pending_insert_cells(panel.read(app), app)
+                .contains(&("count".to_string(), Some("abc".to_string()))),
+            "the refused row keeps what was typed"
+        );
+    });
+    let title = last_toast_title(window);
+    assert!(
+        title
+            .as_deref()
+            .is_some_and(|text| text.contains("count") && text.contains("abc")),
+        "the error must say what was refused; last toast: {title:?}"
+    );
+}
+
+/// Opens a page whose first document embeds an object with an `_id` of its
+/// own, equal to the `_id` of the second document, and steps into it.
+fn panel_inside_an_embedded_object(
+    cx: &mut TestAppContext,
+) -> (
+    gpui::Entity<DataGridPanel>,
+    DocumentStub,
+    &mut VisualTestContext,
+) {
+    use datatab_core::Value::{Document, Int, Text};
+    use std::collections::BTreeMap;
+
+    let parent = Document(BTreeMap::from([
+        ("_id".to_string(), Int(2)),
+        ("name".to_string(), Text("parent".to_string())),
+    ]));
+    let page = document_result(
+        &["_id", "parent"],
+        vec![
+            vec![Int(1), parent],
+            vec![Int(2), datatab_core::Value::Null],
+        ],
+    );
+    let (panel, stub, window) = document_panel(cx, page);
+
+    let parent_col = window.update(|_, app| column_index(panel.read(app), "parent", app));
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| {
+            panel.set_document_view_mode(crate::data_view::DataViewMode::Table, cx);
+            panel.step_into_document_value(0, parent_col, cx);
+            assert!(panel.is_stepped_into(), "fixture: inside the object");
+        });
+    });
+    window.run_until_parked();
+
+    (panel, stub, window)
+}
+
+fn save_the_grid(panel: &gpui::Entity<DataGridPanel>, window: &mut VisualTestContext) {
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| {
+            let table = panel.grid_table.table_state.clone().expect("table state");
+            table.update(cx, |table, cx| table.request_save_all(cx));
+        });
+    });
+    window.run_until_parked();
+}
+
+/// #767: a row inside a nested value is not a document, so deleting it must
+/// not delete the document that happens to share its `_id`.
+#[gpui::test]
+fn delete_inside_a_nested_value_sends_no_delete(cx: &mut TestAppContext) {
+    let (panel, stub, window) = panel_inside_an_embedded_object(cx);
+
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| panel.handle_delete_row(0, cx));
+    });
+    save_the_grid(&panel, window);
+
+    assert_eq!(*stub.deletes.lock().expect("delete fixture"), 0);
+}
+
+/// #767: Add row inside a nested value must not insert a document.
+#[gpui::test]
+fn add_row_inside_a_nested_value_inserts_nothing(cx: &mut TestAppContext) {
+    let (panel, stub, window) = panel_inside_an_embedded_object(cx);
+
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| {
+            panel.handle_add_row(0, false, cx);
+        });
+    });
+    save_the_grid(&panel, window);
+
+    assert!(stub.inserts.lock().expect("insert fixture").is_empty());
+}
+
+/// #767: Duplicate inside a nested value must not insert a document.
+#[gpui::test]
+fn duplicate_inside_a_nested_value_inserts_nothing(cx: &mut TestAppContext) {
+    let (panel, stub, window) = panel_inside_an_embedded_object(cx);
+
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| panel.handle_duplicate_row(0, false, cx));
+    });
+    save_the_grid(&panel, window);
+
+    assert!(stub.inserts.lock().expect("insert fixture").is_empty());
+}
+
+/// #767: the menu inside a nested value offers no row operation.
+#[gpui::test]
+fn the_menu_inside_a_nested_value_offers_no_row_operation(cx: &mut TestAppContext) {
+    use datatab_components::components::data_table::ContextMenuAction;
+
+    let (panel, _stub, window) = panel_inside_an_embedded_object(cx);
+
+    window.update(|_, app| {
+        let panel = panel.read(app);
+        let items = panel.adapt_menu_items_for_documents(
+            DataGridPanel::build_context_menu_items(true, false, true, false, true),
+            false,
+            app,
+        );
+        assert!(
+            !items.iter().any(|item| matches!(
+                item.action,
+                Some(
+                    ContextMenuAction::AddRow
+                        | ContextMenuAction::DuplicateRow
+                        | ContextMenuAction::DeleteRow
+                )
+            )),
+            "no row operation inside a nested value"
+        );
+    });
+}
+
+/// #767: editing a field inside a nested value still writes that field.
+#[gpui::test]
+fn an_edit_inside_a_nested_value_still_patches_the_field(cx: &mut TestAppContext) {
+    let (panel, stub, window) = panel_inside_an_embedded_object(cx);
+
+    let name_col = window.update(|_, app| column_index(panel.read(app), "name", app));
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| {
+            let table = panel.grid_table.table_state.clone().expect("table state");
+            table.update(cx, |table, _| {
+                table.stage_cell_value(
+                    0,
+                    name_col,
+                    datatab_components::components::data_table::model::CellValue::text("renamed"),
+                );
+            });
+        });
+    });
+    save_the_grid(&panel, window);
+
+    let patches = stub.patches.lock().expect("patch fixture");
+    assert_eq!(patches.len(), 1, "the nested field is saved");
+    assert_eq!(*stub.deletes.lock().expect("delete fixture"), 0);
+}
+
+/// #767: Tree and JSON show whole documents, so their commands must not read
+/// the rows of the nested value the table was in.
+#[gpui::test]
+fn leaving_the_table_inside_a_nested_value_returns_to_the_documents(cx: &mut TestAppContext) {
+    use crate::data_view::DataViewMode;
+    use datatab_core::Value::Int;
+
+    for mode in [DataViewMode::Document, DataViewMode::Json] {
+        let (panel, _stub, window) = panel_inside_an_embedded_object(cx);
+
+        window.update(|_, app| {
+            panel.update(app, |panel, cx| {
+                panel.set_document_view_mode(mode, cx);
+
+                assert!(!panel.is_stepped_into(), "{mode:?}");
+                let ids: Vec<_> = panel.result.rows.iter().map(|row| row[0].clone()).collect();
+                assert_eq!(ids, vec![Int(1), Int(2)], "{mode:?}");
+            });
+        });
+    }
+}
+
+fn copied_after(
+    panel: &gpui::Entity<DataGridPanel>,
+    window: &mut VisualTestContext,
+    action: datatab_components::components::data_table::ContextMenuAction,
+) -> Option<String> {
+    window.update(|_, app| {
+        app.write_to_clipboard(gpui::ClipboardItem::new_string("before".to_string()));
+        panel.update(app, |panel, cx| panel.handle_copy_as_query(0, action, cx));
+        app.read_from_clipboard().and_then(|item| item.text())
+    })
+}
+
+/// #781: a copied update or delete made inside a nested value would name the
+/// document that shares the nested `_id`, so neither is copied there.
+#[gpui::test]
+fn copy_update_and_delete_inside_a_nested_value_copy_nothing(cx: &mut TestAppContext) {
+    use datatab_components::components::data_table::ContextMenuAction;
+
+    let (panel, _stub, window) = panel_inside_an_embedded_object(cx);
+
+    for action in [
+        ContextMenuAction::CopyAsUpdate,
+        ContextMenuAction::CopyAsDelete,
+    ] {
+        assert_eq!(
+            copied_after(&panel, window, action).as_deref(),
+            Some("before"),
+            "{action:?}"
+        );
+    }
+
+    window.update(|_, app| {
+        panel.update(app, |panel, cx| panel.step_out_of_document_value(cx));
+    });
+    window.run_until_parked();
+
+    assert_eq!(
+        copied_after(&panel, window, ContextMenuAction::CopyAsDelete).as_deref(),
+        Some("delete"),
+        "the page itself still copies a delete"
+    );
 }

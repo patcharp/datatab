@@ -184,6 +184,30 @@ impl DataDocument {
             Box::new(move |cx| grid.update(cx, |grid, cx| grid.commit_pending_input(cx)))
         });
 
+        // The quit check (#768): ask about staged edits, apply or discard them.
+        handle.quit_disposition = Some({
+            let e = entity.clone();
+            Box::new(move |cx| e.read(cx).quit_disposition(cx))
+        });
+
+        handle.save_for_quit = Some({
+            let e = entity.clone();
+            Box::new(move |_window, cx| e.update(cx, |document, cx| document.save_for_quit(cx)))
+        });
+
+        handle.discard_for_quit = Some({
+            let e = entity.clone();
+            Box::new(move |cx| e.update(cx, |document, cx| document.discard_for_quit(cx)))
+        });
+
+        // Optional helper: whether a document write is already sent. A sent
+        // write lands whatever the tab does, so the close dialog offers no
+        // discard for it.
+        handle.write_in_flight = Some({
+            let grid = entity.read(cx).data_grid.clone();
+            Box::new(move |cx| grid.read(cx).document_commit_running())
+        });
+
         handle.side_panels = Some({
             let grid = entity.read(cx).data_grid.clone();
             Box::new(move |_window, cx| grid.update(cx, |grid, cx| grid.side_panels(cx)))

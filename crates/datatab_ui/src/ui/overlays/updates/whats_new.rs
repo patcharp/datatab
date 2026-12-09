@@ -384,8 +384,19 @@ mod tests {
 
         assert_eq!(content, WhatsNewContent::RunningRelease);
         assert_eq!(releases.len(), 1);
-        assert_eq!(release_label(releases[0]), "0.1.3");
-        assert_eq!(releases[0].date.as_deref(), Some("2026-11-16"));
+        assert_eq!(release_label(releases[0]), "0.1.5");
+        assert_eq!(releases[0].date.as_deref(), Some("2026-12-09"));
+
+        let titles: Vec<&str> = releases[0]
+            .sections
+            .iter()
+            .flat_map(|section| section.entries.iter())
+            .map(|entry| entry.title.as_str())
+            .collect();
+        assert!(
+            titles.contains(&"Start-up errors"),
+            "unexpected notes: {titles:?}"
+        );
     }
 
     #[test]

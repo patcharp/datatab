@@ -21,6 +21,7 @@ turso_serverless.workspace = true
 
 [dev-dependencies]
 datatab_test_support.workspace = true
+rusqlite.workspace = true
 
 [lints]
 workspace = true

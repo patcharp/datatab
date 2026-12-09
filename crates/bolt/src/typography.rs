@@ -254,9 +254,10 @@ mod tests {
                 }
                 let length = usize::from(u16_at(data, record + 8));
                 let start = strings + usize::from(u16_at(data, record + 10));
-                let utf16 = data[start..start + length]
-                    .chunks_exact(2)
-                    .map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]]))
+                let (pairs, _) = data[start..start + length].as_chunks::<2>();
+                let utf16 = pairs
+                    .iter()
+                    .map(|&bytes| u16::from_be_bytes(bytes))
                     .collect::<Vec<_>>();
                 String::from_utf16(&utf16).ok().as_deref() == Some(AppFonts::INTERFACE)
             });

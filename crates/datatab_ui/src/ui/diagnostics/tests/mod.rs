@@ -50,7 +50,7 @@ pub(super) fn app_state_with_picker(
     picker: datatab_ui_base::SaveTargetProvider,
 ) -> Entity<AppStateEntity> {
     let dir = dir.to_path_buf();
-    let state = cx.new(move |_| {
+    cx.new(move |_| {
         let runtime =
             datatab_storage::bootstrap::StorageRuntime::in_memory().expect("in-memory storage");
         let mut state = AppStateEntity::new_with_storage_runtime(runtime)
@@ -58,9 +58,7 @@ pub(super) fn app_state_with_picker(
             .with_save_target_override(picker);
         state.set_reports_pending_dir(Some(dir));
         state
-    });
-
-    state
+    })
 }
 
 /// The send window in a window of its own, with `sender` answering Send.
@@ -81,11 +79,11 @@ pub(super) fn open_send_window<'a>(
 
 /// The same window over a caller-built app state, for a test that installs a
 /// save picker before the entity exists.
-pub(super) fn open_send_window_with<'a>(
-    cx: &'a mut TestAppContext,
+pub(super) fn open_send_window_with(
+    cx: &mut TestAppContext,
     app_state: Entity<AppStateEntity>,
     sender: datatab_ui_windows::reports::ReportSender,
-) -> (SendWindow, &'a mut VisualTestContext) {
+) -> (SendWindow, &mut VisualTestContext) {
     cx.update(gpui_component::init);
     cx.update(datatab_components::theme::init);
     cx.update(datatab_ui_base::keymap::init_keymap);

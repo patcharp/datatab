@@ -272,6 +272,7 @@ fn a_row_without_a_readable_primary_key_is_reported_and_keeps_the_tab(cx: &mut T
             crate::labels::MutationItemKind::Row,
             1,
             1,
+            1,
         ))
     );
     let events = seen.borrow();

@@ -47,6 +47,29 @@ fn connect_mysql(uri: String) -> Result<(Box<dyn datatab_core::Connection>, Mysq
     Ok((connection, driver))
 }
 
+/// Clears `init_connect` when the test ends, including on a panic or early
+/// `?`, so a failed test cannot leave the setting on the shared test server.
+struct RestoreInitConnect {
+    conn: mysql::Conn,
+}
+
+impl RestoreInitConnect {
+    fn new(uri: &str) -> Self {
+        Self {
+            conn: mysql::Conn::new(
+                mysql::Opts::from_url(uri).expect("the test URL parses as a MySQL URL"),
+            )
+            .expect("the cleanup connection opens"),
+        }
+    }
+}
+
+impl Drop for RestoreInitConnect {
+    fn drop(&mut self) {
+        let _ = self.conn.query_drop("SET GLOBAL init_connect = ''");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Basic connectivity
 // ---------------------------------------------------------------------------
@@ -277,6 +300,683 @@ fn mysql_schema_introspection() -> Result<(), DbError> {
             .expect("foreign keys should be loaded");
         assert!(!fks.is_empty());
         assert_eq!(fks[0].referenced_table, "test_users");
+
+        Ok(())
+    })
+}
+
+/// A name the server sends back goes into SQL as one quoted identifier. A
+/// backtick inside it must be doubled, or the rest of the name becomes SQL:
+/// here the database name would close its own quoting and run a second
+/// statement. Every expansion step is checked, and a canary database proves
+/// that nothing extra ran.
+#[test]
+#[ignore = "requires Docker daemon"]
+fn mysql_schema_expansion_quotes_names_containing_backticks() -> Result<(), DbError> {
+    containers::with_mysql_url(|uri| {
+        let (connection, _) = connect_mysql(uri)?;
+
+        let canary = "datatab_b626_canary";
+        let database = "datatab_b626_db`x`; DROP DATABASE datatab_b626_canary; #";
+        let table = "t`y";
+        let index = "i`z";
+        let routine = "p`n";
+        let quote = |name: &str| format!("`{}`", name.replace('`', "``"));
+
+        for statement in [
+            format!("DROP DATABASE IF EXISTS {}", quote(database)),
+            format!("DROP DATABASE IF EXISTS {}", quote(canary)),
+            format!("CREATE DATABASE {}", quote(database)),
+            format!("CREATE DATABASE {}", quote(canary)),
+            format!(
+                "CREATE TABLE {}.{} (id INT PRIMARY KEY, value VARCHAR(20), INDEX {} (value))",
+                quote(database),
+                quote(table),
+                quote(index)
+            ),
+            format!(
+                "CREATE PROCEDURE {}.{}() SELECT 1",
+                quote(database),
+                quote(routine)
+            ),
+        ] {
+            connection.execute(&QueryRequest::new(statement))?;
+        }
+
+        let schema = connection.schema_for_database(database)?;
+        assert!(
+            schema
+                .tables
+                .iter()
+                .any(|candidate| candidate.name == table),
+            "{schema:?}"
+        );
+
+        let details = connection.table_details(database, None, table)?;
+        let columns = details.columns.as_ref().expect("columns should be loaded");
+        assert_eq!(
+            columns
+                .iter()
+                .map(|column| column.name.as_str())
+                .collect::<Vec<_>>(),
+            ["id", "value"]
+        );
+        let datatab_core::IndexData::Relational(indexes) =
+            details.indexes.expect("indexes should be loaded")
+        else {
+            panic!("expected relational indexes");
+        };
+        assert!(indexes.iter().any(|candidate| candidate.name == index));
+
+        let schema_indexes = connection.schema_indexes(database, None)?;
+        assert!(
+            schema_indexes
+                .iter()
+                .any(|candidate| candidate.table_name == table && candidate.name == index),
+            "{schema_indexes:?}"
+        );
+
+        let definition = connection.routine_definition(database, database, routine)?;
+        assert!(definition.contains(&quote(routine)), "{definition}");
+
+        // A line break in a name must not end the note's comment; an empty
+        // name must not panic.
+        let missing = connection.routine_definition(database, database, "no\nsuch")?;
+        assert_eq!(missing.lines().count(), 1, "{missing:?}");
+        let empty = connection.routine_definition(database, database, "")?;
+        assert_eq!(empty.lines().count(), 1, "{empty:?}");
+
+        assert!(
+            connection
+                .list_databases()?
+                .iter()
+                .any(|candidate| candidate.name == canary),
+            "a name in a statement ran a second statement"
+        );
+
+        for statement in [
+            format!("DROP DATABASE {}", quote(database)),
+            format!("DROP DATABASE {}", quote(canary)),
+        ] {
+            connection.execute(&QueryRequest::new(statement))?;
+        }
+
+        Ok(())
+    })
+}
+
+/// A name the server sends back is written as UTF-8. Under a client charset
+/// whose lead bytes match UTF-8 trail bytes, a crafted name can swallow the
+/// closing backtick and run the rest as a second statement. A user's
+/// `SET NAMES gbk` is not blocked, but the driver returns the session to
+/// utf8mb4, warns on that result, and keeps every following operation safe.
+#[test]
+#[ignore = "requires Docker daemon"]
+fn mysql_multibyte_client_charset_does_not_let_a_name_run_sql() -> Result<(), DbError> {
+    containers::with_mysql_url(|uri| {
+        let (connection, _) = connect_mysql(uri)?;
+
+        let canary = "datatab_b694_canary";
+        // U+4E01 is E4 B8 81 in UTF-8; 0x81 is a GBK lead byte, so the
+        // quoted closing backtick is read as its trail byte. The text after
+        // it finishes a valid UPDATE on the target table before the injected
+        // statement.
+        let crafted = "\u{4e01}` SET id=id; DROP DATABASE datatab_b694_canary; #";
+        // The identifier the server reads before the closing backtick is
+        // swallowed: GBK(E4 B8 81 60) = 涓乣. GBK also reads the whole UTF-8
+        // name as `涓乣 SET id=id; DROP DATABASE ...; #`, so both databases
+        // exist and an operation succeeds on either reading.
+        let first_statement_target = "\u{6d93}\u{4e63}";
+        let gbk_reading = format!("{first_statement_target}; DROP DATABASE {canary}; #");
+        let quote = |name: &str| format!("`{}`", name.replace('`', "``"));
+
+        for statement in [
+            format!("DROP DATABASE IF EXISTS {}", quote(canary)),
+            format!("CREATE DATABASE {}", quote(canary)),
+            format!("DROP DATABASE IF EXISTS {}", quote(first_statement_target)),
+            format!("CREATE DATABASE {}", quote(first_statement_target)),
+            format!("DROP DATABASE IF EXISTS {}", quote(&gbk_reading)),
+            format!("CREATE DATABASE {}", quote(&gbk_reading)),
+            format!("DROP DATABASE IF EXISTS {}", quote(crafted)),
+            format!("CREATE DATABASE {}", quote(crafted)),
+            format!(
+                "DROP TABLE IF EXISTS testdb.{}",
+                quote(first_statement_target)
+            ),
+            format!(
+                "CREATE TABLE testdb.{} (id INT PRIMARY KEY)",
+                quote(first_statement_target)
+            ),
+            format!("DROP TABLE IF EXISTS testdb.{}", quote(crafted)),
+            format!(
+                "CREATE TABLE testdb.{} (id INT PRIMARY KEY, value VARCHAR(20))",
+                quote(crafted)
+            ),
+            format!(
+                "INSERT INTO testdb.{} (id, value) VALUES (1, 'a')",
+                quote(crafted)
+            ),
+        ] {
+            connection.execute(&QueryRequest::new(statement))?;
+        }
+
+        let set_names = connection.execute(&QueryRequest::new("SET NAMES gbk"))?;
+        let notices = set_names.server_notices();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(notices[0].severity, "WARNING");
+        assert!(notices[0].message.contains("utf8mb4"), "{notices:?}");
+        assert!(notices[0].message.contains("gbk"), "{notices:?}");
+
+        // Only the client charset is reset; connection and results keep what
+        // the user's request set.
+        let variables = connection.execute(&QueryRequest::new(
+            "SELECT @@character_set_client, @@character_set_connection, @@character_set_results",
+        ))?;
+        assert!(variables.server_notices().is_empty());
+        assert_eq!(variables.rows[0][0], Value::Text("utf8mb4".to_string()));
+        assert_eq!(variables.rows[0][1], Value::Text("gbk".to_string()));
+        assert_eq!(variables.rows[0][2], Value::Text("gbk".to_string()));
+
+        connection.set_active_database(Some(crafted))?;
+        let schema = connection.schema_for_database(crafted)?;
+        assert_eq!(schema.name, crafted);
+
+        let details = connection.table_details("testdb", None, crafted)?;
+        let datatab_core::IndexData::Relational(indexes) =
+            details.indexes.as_ref().expect("indexes should be loaded")
+        else {
+            panic!("expected relational indexes");
+        };
+        assert!(indexes.iter().any(|index| index.is_primary));
+        let create = connection.generate_code("create_table", &details)?;
+        assert!(create.contains("CREATE TABLE"), "{create}");
+
+        let browse = connection.browse_table(&TableBrowseRequest::new(TableRef::with_schema(
+            "testdb", crafted,
+        )))?;
+        assert_eq!(browse.rows.len(), 1);
+        assert!(browse.server_notices().is_empty());
+
+        let inserted = connection.insert_row(&RowInsert::new(
+            crafted.to_string(),
+            Some("testdb".to_string()),
+            vec!["id".to_string(), "value".to_string()],
+            vec![Value::Int(2), Value::Text("b".to_string())],
+        ))?;
+        assert_eq!(inserted.affected_rows, 1);
+
+        let updated = connection.update_row(&RowPatch::new(
+            RecordIdentity::composite(vec!["id".to_string()], vec![Value::Int(2)]),
+            crafted.to_string(),
+            Some("testdb".to_string()),
+            vec![("value".to_string(), Value::Text("c".to_string()))],
+        ))?;
+        assert_eq!(updated.affected_rows, 1);
+
+        let fetched = connection.fetch_row_by_pk("testdb", "", crafted, "id", &Value::Int(2))?;
+        assert_eq!(
+            fetched.as_ref().and_then(|row| row.get("value")),
+            Some(&Value::Text("c".to_string()))
+        );
+
+        let described = connection.describe_table(&DescribeRequest::new(TableRef::with_schema(
+            "testdb", crafted,
+        )))?;
+        assert!(
+            described
+                .rows
+                .iter()
+                .any(|row| row.first() == Some(&Value::Text("id".to_string()))),
+            "{described:?}"
+        );
+
+        let explained = connection.explain(&ExplainRequest::new(TableRef::with_schema(
+            "testdb", crafted,
+        )))?;
+        assert!(!explained.rows.is_empty());
+
+        let deleted = connection.delete_row(&RowDelete::new(
+            RecordIdentity::composite(vec!["id".to_string()], vec![Value::Int(2)]),
+            crafted.to_string(),
+            Some("testdb".to_string()),
+        ))?;
+        assert_eq!(deleted.affected_rows, 1);
+
+        let canary_still_exists = connection
+            .list_databases()?
+            .iter()
+            .any(|candidate| candidate.name == canary);
+
+        connection.execute(&QueryRequest::new("SET NAMES utf8mb4"))?;
+        for table in [first_statement_target, crafted] {
+            connection.execute(&QueryRequest::new(format!(
+                "DROP TABLE IF EXISTS testdb.{}",
+                quote(table)
+            )))?;
+        }
+        for database in [
+            canary,
+            first_statement_target,
+            gbk_reading.as_str(),
+            crafted,
+        ] {
+            connection.execute(&QueryRequest::new(format!(
+                "DROP DATABASE IF EXISTS {}",
+                quote(database)
+            )))?;
+        }
+
+        assert!(
+            canary_still_exists,
+            "a database name ran a second statement"
+        );
+
+        Ok(())
+    })
+}
+
+/// `init_connect` sets both connections to gbk when they open, as a server
+/// configuration would. The driver resets each connection silently on its
+/// first operation, so a crafted name cannot run SQL and no result carries a
+/// warning for a change the user did not make.
+#[test]
+#[ignore = "requires Docker daemon"]
+fn mysql_multibyte_client_charset_from_init_connect_is_reset_silently() -> Result<(), DbError> {
+    containers::with_mysql_url(|uri| {
+        let mut root = mysql::Conn::new(
+            mysql::Opts::from_url(&uri).expect("the test URL parses as a MySQL URL"),
+        )
+        .expect("the root connection opens");
+        let restore_init_connect = RestoreInitConnect::new(&uri);
+
+        let canary = "datatab_b694_index_canary";
+        let crafted_table = "\u{4e01}`; DROP DATABASE datatab_b694_index_canary; #";
+        let first_statement_target = "\u{6d93}\u{4e63}";
+        let non_ascii_table = "caf\u{e9}";
+        let user = "datatab_b694_gbk";
+        let quote = |name: &str| format!("`{}`", name.replace('`', "``"));
+
+        for statement in [
+            format!("DROP DATABASE IF EXISTS {}", quote(canary)),
+            format!("CREATE DATABASE {}", quote(canary)),
+            format!(
+                "DROP TABLE IF EXISTS testdb.{}",
+                quote(first_statement_target)
+            ),
+            format!(
+                "CREATE TABLE testdb.{} (id INT PRIMARY KEY)",
+                quote(first_statement_target)
+            ),
+            format!("DROP TABLE IF EXISTS testdb.{}", quote(non_ascii_table)),
+            format!(
+                "CREATE TABLE testdb.{} (id INT PRIMARY KEY)",
+                quote(non_ascii_table)
+            ),
+            format!("DROP TABLE IF EXISTS testdb.{}", quote(crafted_table)),
+            format!(
+                "CREATE TABLE testdb.{} (id INT PRIMARY KEY, value VARCHAR(20))",
+                quote(crafted_table)
+            ),
+            format!(
+                "INSERT INTO testdb.{} (id, value) VALUES (1, 'a')",
+                quote(crafted_table)
+            ),
+            format!("DROP USER IF EXISTS '{user}'@'%'"),
+            format!("CREATE USER '{user}'@'%' IDENTIFIED BY '{user}'"),
+            format!(
+                "GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX, REFERENCES, EXECUTE, CREATE ROUTINE, SHOW VIEW ON *.* TO '{user}'@'%'"
+            ),
+            "SET GLOBAL init_connect = 'SET NAMES gbk'".to_string(),
+        ] {
+            root.query_drop(statement)
+                .map_err(|error| DbError::query_failed(error.to_string()))?;
+        }
+
+        let gbk_uri = uri.replace("root:root@", &format!("{user}:{user}@"));
+        let (connection, _) = connect_mysql(gbk_uri)?;
+
+        // Catalog connection: the first SHOW INDEX under gbk would let the
+        // crafted table name swallow its closing backtick and drop the canary.
+        let details = connection.table_details("testdb", None, crafted_table)?;
+        let datatab_core::IndexData::Relational(indexes) =
+            details.indexes.as_ref().expect("indexes should be loaded")
+        else {
+            panic!("expected relational indexes");
+        };
+        assert!(indexes.iter().any(|index| index.is_primary));
+
+        // Query connection: the first operation is a text-protocol delete that
+        // reads the row before deleting it, another name-driven statement.
+        let deleted = connection.delete_row(&RowDelete::new(
+            RecordIdentity::composite(vec!["id".to_string()], vec![Value::Int(1)]),
+            crafted_table.to_string(),
+            Some("testdb".to_string()),
+        ))?;
+        assert_eq!(deleted.affected_rows, 1);
+
+        let variables = connection.execute(&QueryRequest::new(
+            "SELECT @@character_set_client, @@character_set_connection, @@character_set_results",
+        ))?;
+        assert!(variables.server_notices().is_empty());
+        assert_eq!(variables.rows[0][0], Value::Text("utf8mb4".to_string()));
+        assert_eq!(variables.rows[0][1], Value::Text("gbk".to_string()));
+        assert_eq!(variables.rows[0][2], Value::Text("gbk".to_string()));
+
+        let schema = connection.schema_for_database(canary)?;
+        assert_eq!(schema.name, canary);
+
+        // Undo the server-wide setting before asserting, so a failed assertion
+        // leaves nothing behind for other tests.
+        root.query_drop("SET GLOBAL init_connect = ''")
+            .map_err(|error| DbError::query_failed(error.to_string()))?;
+        drop(restore_init_connect);
+
+        let canary_still_exists: Option<String> = root
+            .exec_first(
+                "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ?",
+                (canary,),
+            )
+            .map_err(|error| DbError::query_failed(error.to_string()))?;
+
+        // A real non-ASCII name still goes through the safe path and comes
+        // back with its index.
+        let details = connection.table_details("testdb", None, non_ascii_table)?;
+        let datatab_core::IndexData::Relational(indexes) =
+            details.indexes.expect("indexes should be loaded")
+        else {
+            panic!("expected relational indexes");
+        };
+        assert!(indexes.iter().any(|index| index.is_primary));
+
+        let charset = connection.execute(&QueryRequest::new("SELECT @@character_set_client"))?;
+        assert!(charset.server_notices().is_empty());
+        assert_eq!(charset.rows[0][0], Value::Text("utf8mb4".to_string()));
+
+        for statement in [
+            format!("DROP TABLE IF EXISTS testdb.{}", quote(non_ascii_table)),
+            format!(
+                "DROP TABLE IF EXISTS testdb.{}",
+                quote(first_statement_target)
+            ),
+            format!("DROP TABLE IF EXISTS testdb.{}", quote(crafted_table)),
+            format!("DROP DATABASE {}", quote(canary)),
+            format!("DROP USER IF EXISTS '{user}'@'%'"),
+        ] {
+            root.query_drop(statement)
+                .map_err(|error| DbError::query_failed(error.to_string()))?;
+        }
+
+        assert_eq!(
+            canary_still_exists.as_deref(),
+            Some(canary),
+            "a table name ran a second statement"
+        );
+
+        Ok(())
+    })
+}
+
+/// `character_set_results` can be utf16, utf16le, ucs2 or utf32, where the
+/// charset name comes back transcoded and no longer matches the unsafe list.
+/// The guard must find gbk anyway, reset it, and keep the crafted name from
+/// running a second statement.
+#[test]
+#[ignore = "requires Docker daemon"]
+fn mysql_multibyte_client_charset_is_reset_whatever_results_charset() -> Result<(), DbError> {
+    containers::with_mysql_url(|uri| {
+        let (connection, _) = connect_mysql(uri)?;
+
+        let canary = "datatab_b694_utf16_canary";
+        let crafted_table = "\u{4e01}` SET id=id; DROP DATABASE datatab_b694_utf16_canary; #";
+        let first_statement_target = "\u{6d93}\u{4e63}";
+        let quote = |name: &str| format!("`{}`", name.replace('`', "``"));
+
+        for statement in [
+            format!("DROP DATABASE IF EXISTS {}", quote(canary)),
+            format!("CREATE DATABASE {}", quote(canary)),
+            format!(
+                "DROP TABLE IF EXISTS testdb.{}",
+                quote(first_statement_target)
+            ),
+            format!(
+                "CREATE TABLE testdb.{} (id INT PRIMARY KEY)",
+                quote(first_statement_target)
+            ),
+            format!("DROP TABLE IF EXISTS testdb.{}", quote(crafted_table)),
+            format!(
+                "CREATE TABLE testdb.{} (id INT PRIMARY KEY, value VARCHAR(20))",
+                quote(crafted_table)
+            ),
+        ] {
+            connection.execute(&QueryRequest::new(statement))?;
+        }
+
+        for results_charset in ["utf16", "utf16le", "ucs2", "utf32"] {
+            let set_names = connection.execute(&QueryRequest::new(format!(
+                "SET NAMES gbk; SET character_set_results = '{results_charset}'"
+            )))?;
+            let notices = set_names.server_notices();
+            assert_eq!(notices.len(), 1, "{results_charset}: {notices:?}");
+            assert!(notices[0].message.contains("gbk"), "{notices:?}");
+
+            // No result set, so this only succeeds if the guard read the real
+            // client charset and reset it before the statement.
+            connection.execute(&QueryRequest::new(format!(
+                "UPDATE testdb.{} SET id=id",
+                quote(crafted_table)
+            )))?;
+        }
+
+        let canary_still_exists = connection
+            .list_databases()?
+            .iter()
+            .any(|candidate| candidate.name == canary);
+
+        connection.execute(&QueryRequest::new("SET NAMES utf8mb4"))?;
+        for statement in [
+            format!("DROP TABLE IF EXISTS testdb.{}", quote(crafted_table)),
+            format!(
+                "DROP TABLE IF EXISTS testdb.{}",
+                quote(first_statement_target)
+            ),
+            format!("DROP DATABASE {}", quote(canary)),
+        ] {
+            connection.execute(&QueryRequest::new(statement))?;
+        }
+
+        assert!(
+            canary_still_exists,
+            "a table name ran a second statement under a transcoded result charset"
+        );
+
+        Ok(())
+    })
+}
+
+/// The charset check must not depend on `SELECT` being allowed to return a
+/// row. `sql_select_limit = 0` removes every row from a `SELECT`, including
+/// the one that would undo the setting.
+#[test]
+#[ignore = "requires Docker daemon"]
+fn mysql_client_charset_check_survives_session_settings() -> Result<(), DbError> {
+    containers::with_mysql_url(|uri| {
+        let (connection, _) = connect_mysql(uri)?;
+        connection.set_active_database(Some("testdb"))?;
+
+        connection.execute(&QueryRequest::new("SET SESSION sql_select_limit = 0"))?;
+        connection.execute(&QueryRequest::new("SET SESSION sql_select_limit = 1"))?;
+
+        connection.execute(&QueryRequest::new("SET SESSION max_execution_time = 1"))?;
+        connection.execute(&QueryRequest::new("SET SESSION sql_select_limit = 0"))?;
+        connection.execute(&QueryRequest::new("SET SESSION sql_select_limit = DEFAULT"))?;
+        connection.execute(&QueryRequest::new(
+            "SET SESSION max_execution_time = DEFAULT",
+        ))?;
+
+        connection.execute(&QueryRequest::new(
+            "SET SESSION sql_mode = 'ANSI_QUOTES,NO_BACKSLASH_ESCAPES,PIPES_AS_CONCAT'",
+        ))?;
+        connection.execute(&QueryRequest::new("SET SESSION sql_select_limit = 0"))?;
+        connection.execute(&QueryRequest::new("SET SESSION sql_select_limit = DEFAULT"))?;
+        connection.execute(&QueryRequest::new("SET SESSION sql_mode = DEFAULT"))?;
+
+        connection.execute(&QueryRequest::new("DROP TABLE IF EXISTS charset_check_tx"))?;
+        connection.execute(&QueryRequest::new(
+            "CREATE TABLE charset_check_tx (id INT PRIMARY KEY)",
+        ))?;
+        connection.execute(&QueryRequest::new(
+            "INSERT INTO charset_check_tx (id) VALUES (1)",
+        ))?;
+        connection.execute(&QueryRequest::new("SET SESSION autocommit = 0"))?;
+        assert!(
+            connection
+                .execute(&QueryRequest::new(
+                    "INSERT INTO charset_check_tx (id) VALUES (1)",
+                ))
+                .is_err(),
+            "the duplicate key must fail"
+        );
+        connection.execute(&QueryRequest::new("SET SESSION sql_select_limit = 0"))?;
+        connection.execute(&QueryRequest::new("SET SESSION sql_select_limit = DEFAULT"))?;
+        connection.execute(&QueryRequest::new("ROLLBACK"))?;
+        connection.execute(&QueryRequest::new("SET SESSION autocommit = 1"))?;
+        connection.execute(&QueryRequest::new("DROP TABLE IF EXISTS charset_check_tx"))?;
+
+        Ok(())
+    })
+}
+
+/// One ordinary check must cost one server statement. `ping` performs one
+/// check plus its own `SELECT 1`, so the server's `Com_do` counter (the `DO`
+/// probe) must rise by exactly one. No user variables may be created.
+#[test]
+#[ignore = "requires Docker daemon"]
+fn mysql_client_charset_check_costs_one_statement() -> Result<(), DbError> {
+    containers::with_mysql_url(|uri| {
+        let (connection, _) = connect_mysql(uri.clone())?;
+        let mut observer = mysql::Conn::new(
+            mysql::Opts::from_url(&uri).expect("the test URL parses as a MySQL URL"),
+        )
+        .expect("the observer connection opens");
+
+        let connection_id = match connection
+            .execute(&QueryRequest::new("SELECT CONNECTION_ID()"))?
+            .rows
+            .first()
+            .and_then(|row| row.first())
+        {
+            Some(Value::Int(id)) => *id as u64,
+            other => panic!("expected a connection id, got {other:?}"),
+        };
+
+        let user_variables = |observer: &mut mysql::Conn| -> Result<u64, DbError> {
+            observer
+                .exec_first(
+                    "SELECT COUNT(*) FROM performance_schema.user_variables_by_thread uv \
+                     JOIN performance_schema.threads t ON uv.THREAD_ID = t.THREAD_ID \
+                     WHERE t.PROCESSLIST_ID = ?",
+                    (connection_id,),
+                )
+                .map_err(|error| DbError::query_failed(error.to_string()))
+                .map(|value| value.unwrap_or(0))
+        };
+
+        let com_do = |observer: &mut mysql::Conn| -> Result<u64, DbError> {
+            let status: Option<(String, String)> = observer
+                .query_first("SHOW GLOBAL STATUS LIKE 'Com_do'")
+                .map_err(|error| DbError::query_failed(error.to_string()))?;
+            let value = status
+                .map(|(_, value)| value)
+                .ok_or_else(|| DbError::query_failed("Com_do is not reported".to_string()))?;
+            value
+                .parse()
+                .map_err(|_| DbError::query_failed("Com_do is not a number".to_string()))
+        };
+
+        let user_variables_before = user_variables(&mut observer)?;
+        let com_do_before = com_do(&mut observer)?;
+        connection.ping()?;
+        let com_do_after = com_do(&mut observer)?;
+        let user_variables_after = user_variables(&mut observer)?;
+
+        assert_eq!(
+            com_do_after - com_do_before,
+            1,
+            "one ordinary charset check must be one statement"
+        );
+        assert_eq!(
+            user_variables_after, user_variables_before,
+            "one ordinary charset check must not create user variables"
+        );
+
+        Ok(())
+    })
+}
+
+/// Every statement form that changes the client charset still carries the
+/// warning, because its text names a character set and so runs the
+/// post-execute check.
+#[test]
+#[ignore = "requires Docker daemon"]
+fn mysql_client_charset_warning_covers_every_charset_statement() -> Result<(), DbError> {
+    containers::with_mysql_url(|uri| {
+        let (connection, _) = connect_mysql(uri)?;
+
+        for statement in [
+            "SET NAMES gbk",
+            "SET character_set_client = gbk",
+            "SET CHARSET gbk",
+        ] {
+            let result = connection.execute(&QueryRequest::new(statement))?;
+            let notices = result.server_notices();
+            assert_eq!(notices.len(), 1, "{statement}: {notices:?}");
+            assert_eq!(notices[0].severity, "WARNING", "{statement}");
+            assert!(
+                notices[0].message.contains("gbk"),
+                "{statement}: {notices:?}"
+            );
+        }
+
+        connection.execute(&QueryRequest::new("SET NAMES utf8mb4"))?;
+
+        Ok(())
+    })
+}
+
+/// An ordinary request runs the pre-operation charset check only. Its text
+/// names no character set, so the post-execute check is skipped and the
+/// server's `Com_do` counter rises by exactly one, not two.
+#[test]
+#[ignore = "requires Docker daemon"]
+fn mysql_client_charset_check_costs_one_statement_per_ordinary_query() -> Result<(), DbError> {
+    containers::with_mysql_url(|uri| {
+        let (connection, _) = connect_mysql(uri.clone())?;
+        let mut observer = mysql::Conn::new(
+            mysql::Opts::from_url(&uri).expect("the test URL parses as a MySQL URL"),
+        )
+        .expect("the observer connection opens");
+
+        let com_do = |observer: &mut mysql::Conn| -> Result<u64, DbError> {
+            let status: Option<(String, String)> = observer
+                .query_first("SHOW GLOBAL STATUS LIKE 'Com_do'")
+                .map_err(|error| DbError::query_failed(error.to_string()))?;
+            let value = status
+                .map(|(_, value)| value)
+                .ok_or_else(|| DbError::query_failed("Com_do is not reported".to_string()))?;
+            value
+                .parse()
+                .map_err(|_| DbError::query_failed("Com_do is not a number".to_string()))
+        };
+
+        let com_do_before = com_do(&mut observer)?;
+        connection.execute(&QueryRequest::new("SELECT 1"))?;
+        let com_do_after = com_do(&mut observer)?;
+
+        assert_eq!(
+            com_do_after - com_do_before,
+            1,
+            "an ordinary request must run one charset check, not two"
+        );
 
         Ok(())
     })

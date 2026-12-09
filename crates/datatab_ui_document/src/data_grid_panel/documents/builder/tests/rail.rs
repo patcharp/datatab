@@ -1026,3 +1026,89 @@ fn shift_j_moves_a_sort_key_down(cx: &mut TestAppContext) {
         "the cursor stays on the moved key"
     );
 }
+
+/// A value field focused by the pointer (a click, not Ctrl+L) must still make
+/// the builder own the letters typed into it: with the sidebar holding the
+/// keyboard, the workspace used to keep the Sidebar key context, so `d`
+/// disconnected the connection instead of reaching the field.
+#[gpui::test]
+fn a_pointer_focused_value_field_keeps_the_document_builder_context(cx: &mut TestAppContext) {
+    use crate::data_grid_panel::tests::rail_keys::context;
+    use datatab_app::keymap::ContextId;
+    use gpui::Focusable as _;
+
+    let (grid, _host, window) = rendered_rail(cx, r#"{"age": {"$gt": 30}}"#);
+    window.update(|window, _| window.activate_window());
+    let (id, _, _) = first_condition(&grid, window);
+    let rail = builder(&grid, window);
+    let input = window
+        .update(|_, cx| rail.read(cx).value_input_for_test(id))
+        .expect("the condition draws its value field");
+
+    window.update(|window, cx| {
+        input.update(cx, |state, cx| state.focus(window, cx));
+    });
+    window.run_until_parked();
+
+    let (focused, tracked) = window.update(|window, cx| {
+        (
+            input.read(cx).focus_handle(cx).is_focused(window),
+            rail.read(cx).text_input_has_focus(),
+        )
+    });
+    assert!(focused, "the value field took the keyboard");
+    assert!(tracked, "the builder tracked the focused field");
+    assert_eq!(
+        context(&grid, window),
+        ContextId::DocumentBuilder,
+        "a value field focused by the pointer keeps the builder's key context"
+    );
+}
+
+/// Opening a saved query replaces the draft and collapses the Filter card;
+/// the grid's keys must be back even though the old field never sent a blur.
+#[gpui::test]
+fn opening_a_saved_query_gives_the_grid_keys_back(cx: &mut TestAppContext) {
+    use crate::data_grid_panel::tests::rail_keys::context;
+    use datatab_app::keymap::ContextId;
+    use datatab_core::{
+        DocumentFilterGroup, DocumentGroupStage, DocumentQueryMode, DocumentQuerySpec,
+    };
+    use gpui::Focusable as _;
+
+    let (grid, _host, window) =
+        rendered_rail_with(cx, r#"{"age": {"$gt": 30}}"#, aggregate_features());
+    window.update(|window, _| window.activate_window());
+    let (id, _, _) = first_condition(&grid, window);
+    let rail = builder(&grid, window);
+    let input = window
+        .update(|_, cx| rail.read(cx).value_input_for_test(id))
+        .expect("the condition draws its value field");
+    window.update(|window, cx| {
+        input.update(cx, |state, cx| state.focus(window, cx));
+    });
+    window.run_until_parked();
+    assert_eq!(context(&grid, window), ContextId::DocumentBuilder);
+
+    let spec = DocumentQuerySpec {
+        mode: DocumentQueryMode::Aggregate,
+        filter: DocumentFilterGroup::default(),
+        group: Some(DocumentGroupStage {
+            keys: vec!["status".to_string()],
+            accumulators: Vec::new(),
+        }),
+        ..DocumentQuerySpec::default()
+    };
+    window.update(|_, cx| {
+        rail.update(cx, |rail, cx| {
+            rail.open_saved("saved".to_string(), "saved", &spec, cx);
+        });
+    });
+    window.run_until_parked();
+
+    assert_eq!(
+        context(&grid, window),
+        ContextId::Results,
+        "a query load must not leave a hidden field owning the keys"
+    );
+}

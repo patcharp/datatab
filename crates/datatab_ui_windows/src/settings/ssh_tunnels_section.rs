@@ -1,6 +1,9 @@
 use super::SettingsSection;
 use super::SettingsSectionId;
-use super::form_section::{FormSection, create_blur_subscription};
+use super::confirmation::{ConfirmAction, Confirmation};
+use super::form_section::{
+    FormLoad, FormLoadFocus, FormSection, create_blur_subscription, form_discard_confirmation,
+};
 use super::layout;
 use super::section_trait::{SectionFocusEvent, SectionPortabilityEvent};
 use super::ssh_tunnels::SshFormNav;
@@ -19,7 +22,6 @@ use datatab_ui_base::{AppStateChanged, AppStateEntity};
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::ActiveTheme;
-use gpui_component::dialog::{Dialog, DialogButtonProps};
 use uuid::Uuid;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -89,6 +91,7 @@ pub(super) struct SshTunnelsSection {
     pub(super) switching_input: bool,
     pub(super) pending_ssh_key_path: Option<String>,
     pub(super) pending_delete_tunnel_id: Option<Uuid>,
+    pub(super) pending_form_load: Option<FormLoad<Uuid>>,
     pub(super) pending_sync_from_app_state: bool,
     pub(super) ssh_host_picker: Entity<SshHostPicker>,
     pub(super) ssh_manual_backup: Option<SshManualValues>,
@@ -120,6 +123,7 @@ impl SshTunnelsSection {
 impl FormSection for SshTunnelsSection {
     type Focus = SshFocus;
     type FormField = SshFormField;
+    type Entry = Uuid;
 
     fn focus_area(&self) -> Self::Focus {
         self.ssh_focus
@@ -180,6 +184,54 @@ impl FormSection for SshTunnelsSection {
 
     fn is_input_field(field: Self::FormField) -> bool {
         SshFormNav::is_input_field(field)
+    }
+
+    fn loaded_entry(&self) -> Option<Self::Entry> {
+        self.editing_tunnel_id
+    }
+
+    fn has_unsaved_form_changes(&self, cx: &App) -> bool {
+        self.has_unsaved_ssh_changes(cx)
+    }
+
+    fn load_form_entry(
+        &mut self,
+        entry: Option<Self::Entry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match entry {
+            Some(tunnel_id) => {
+                let tunnels = self.app_state.read(cx).ssh_tunnels().to_vec();
+                if let Some(idx) = tunnels.iter().position(|tunnel| tunnel.id == tunnel_id) {
+                    let Some(tunnel) = tunnels.get(idx).cloned() else {
+                        return;
+                    };
+                    self.ssh_selected_idx = Some(idx);
+                    self.edit_tunnel(&tunnel, window, cx);
+                }
+            }
+            None => {
+                self.ssh_selected_idx = None;
+                self.clear_form(window, cx);
+            }
+        }
+    }
+
+    fn discard_dialog_title(&self) -> &'static str {
+        "settings.ssh_tunnels.discard_dialog_title"
+    }
+
+    fn discard_dialog_body(&self) -> &'static str {
+        "settings.ssh_tunnels.discard_dialog.body"
+    }
+
+    fn pending_form_load(&self) -> Option<&FormLoad<Self::Entry>> {
+        self.pending_form_load.as_ref()
+    }
+
+    fn set_pending_form_load(&mut self, load: Option<FormLoad<Self::Entry>>) {
+        self.pending_form_load = load;
     }
 
     fn validate_form_field(&mut self) {
@@ -356,6 +408,7 @@ impl SshTunnelsSection {
             switching_input: false,
             pending_ssh_key_path: None,
             pending_delete_tunnel_id: None,
+            pending_form_load: None,
             pending_sync_from_app_state: false,
             ssh_host_picker,
             ssh_manual_backup: None,
@@ -680,7 +733,7 @@ impl SshTunnelsSection {
             .icon(AppIcon::Plus)
             .focused(is_new_button_focused)
             .on_click(cx.listener(|this, _, window, cx| {
-                this.clear_form(window, cx);
+                this.request_form_load(FormLoad::new_form(FormLoadFocus::Form), window, cx);
             }))
             .into_any_element(),
             Button::new(
@@ -728,10 +781,11 @@ impl SshTunnelsSection {
                     cx,
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.ssh_selected_idx = Some(idx);
-                    this.edit_tunnel_at_selected_index(window, cx);
-                    this.ssh_focus = SshFocus::Form;
-                    this.ssh_form_field = SshFormField::Name;
+                    this.request_form_load(
+                        FormLoad::entry(tunnel_id, FormLoadFocus::Form),
+                        window,
+                        cx,
+                    );
                 }))
                 .into_any_element()
             })
@@ -744,7 +798,13 @@ impl SshTunnelsSection {
             div().flex().flex_col().children(rows).into_any_element()
         };
 
-        layout::master_list_panel("ssh-tunnel-list", toolbar, body, cx)
+        layout::master_list_panel(
+            "ssh-tunnel-list",
+            toolbar,
+            body,
+            cx.listener(|this, _, window, cx| this.focus_list_on_press(window, cx)),
+            cx,
+        )
     }
 
     fn render_test_status(&self) -> Option<AnyElement> {
@@ -1039,20 +1099,6 @@ impl Render for SshTunnelsSection {
         };
 
         let editing_id = self.editing_tunnel_id;
-        let show_delete_confirm = self.pending_delete_tunnel_id.is_some();
-
-        let tunnel_delete_name = self
-            .pending_delete_tunnel_id
-            .and_then(|tunnel_id| {
-                self.app_state
-                    .read(cx)
-                    .ssh_tunnels()
-                    .iter()
-                    .find(|tunnel| tunnel.id == tunnel_id)
-                    .map(|tunnel| tunnel.name.clone())
-            })
-            .unwrap_or_default();
-
         layout::split_section_shell(
             cx.theme().border,
             datatab_components::composites::page_header(
@@ -1063,35 +1109,36 @@ impl Render for SshTunnelsSection {
             self.render_ssh_list(&tunnels, editing_id, cx),
             self.render_ssh_form(keyring_available, cx),
         )
-        .when(show_delete_confirm, |element| {
-            let entity = cx.entity().clone();
-            let entity_cancel = entity.clone();
+    }
+}
 
-            element.child(
-                Dialog::new(cx)
-                    .title(datatab_i18n::t!("settings.ssh_tunnels.delete_dialog_title"))
-                    .button_props(DialogButtonProps::default().show_cancel(true))
-                    .overlay_closable(false)
-                    .close_button(false)
-                    .on_ok(move |_, _, cx| {
-                        entity.update(cx, |section, cx| {
-                            section.confirm_delete_tunnel(cx);
-                        });
-                        true
-                    })
-                    .on_cancel(move |_, _, cx| {
-                        entity_cancel.update(cx, |section, cx| {
-                            section.cancel_delete_tunnel(cx);
-                        });
-                        true
-                    })
-                    .child(
-                        div()
-                            .text_sm()
-                            .child(ssh_tunnels_delete_body(&tunnel_delete_name)),
-                    ),
-            )
-        })
+impl SshTunnelsSection {
+    pub(super) fn confirmation(&self, entity: &Entity<Self>, cx: &App) -> Option<Confirmation> {
+        if let Some(tunnel_id) = self.pending_delete_tunnel_id {
+            let name = self
+                .app_state
+                .read(cx)
+                .ssh_tunnels()
+                .iter()
+                .find(|tunnel| tunnel.id == tunnel_id)
+                .map(|tunnel| tunnel.name.as_str())
+                .unwrap_or_default();
+            let connections = self
+                .app_state
+                .read(cx)
+                .connections_using_ssh_tunnel(tunnel_id);
+            return Some(Confirmation::new(
+                entity,
+                datatab_i18n::t!("settings.ssh_tunnels.delete_dialog_title"),
+                ssh_tunnels_delete_body(name, &connections),
+                ConfirmAction::Delete,
+                Self::confirm_delete_tunnel,
+                Self::cancel_delete_tunnel,
+            ));
+        }
+
+        self.pending_form_load.as_ref()?;
+        form_discard_confirmation(entity, self)
     }
 }
 
@@ -1108,6 +1155,11 @@ mod tests {
         "settings.ssh_tunnels.field.name",
         "settings.ssh_tunnels.delete_dialog_title",
         "settings.ssh_tunnels.delete_dialog.body",
+        "settings.ssh_tunnels.delete_dialog.body_one",
+        "settings.ssh_tunnels.delete_dialog.body_few",
+        "settings.ssh_tunnels.delete_dialog.body_many",
+        "settings.ssh_tunnels.discard_dialog_title",
+        "settings.ssh_tunnels.discard_dialog.body",
         "settings.ssh_tunnels.action.import",
         "settings.ssh_tunnels.action.export",
         "settings.ssh_tunnels.action.delete",

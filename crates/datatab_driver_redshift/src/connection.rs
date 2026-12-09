@@ -12,37 +12,28 @@ use datatab_core::{
     classify_query_for_language,
 };
 use datatab_ssh::SshTunnel;
-use native_tls::TlsConnector;
 use postgres::config::SslMode;
 use postgres::fallible_iterator::FallibleIterator;
 use postgres::types::{FromSql, Type};
 use postgres::{CancelToken, Client, Config, NoTls};
-use postgres_native_tls::MakeTlsConnector;
 use uuid::Uuid;
 
 use crate::dialect::REDSHIFT_DIALECT;
 use crate::driver::METADATA;
 use crate::error_formatter::{format_redshift_connection_error, format_redshift_query_error};
 use crate::introspection::{get_current_database, get_databases, get_schemas, get_table_details};
+use crate::tls_adapter::{MakeRustlsConnect, build_client_config};
 use crate::types::{decode_defensive_fallback, decode_numeric_fallback, redshift_oid_to_kind};
+
+pub(crate) use crate::tls_adapter::{RedshiftTlsCerts, TlsVerification};
+
+mod search_path;
+
+use search_path::SearchPath;
 
 /// Default connect timeout applied to every direct/tunnel connection, and to
 /// URI connections that do not carry their own `connect_timeout`.
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Optional TLS certificate material resolved from a connection profile.
-///
-/// `root_cert_path` pins a private certificate authority (added on top of the
-/// system trust store); `client_cert_path` + `client_key_path` supply a PEM
-/// certificate/key pair for mutual TLS. All three are independent paths on
-/// disk, loaded lazily when a TLS-enabled connection is opened. The root CA
-/// loads only when the mode validates the chain.
-#[derive(Debug, Default, Clone)]
-pub(crate) struct RedshiftTlsCerts {
-    pub root_cert_path: Option<String>,
-    pub client_cert_path: Option<String>,
-    pub client_key_path: Option<String>,
-}
 
 /// Parameters for a direct (host/port) Redshift connection.
 pub(crate) struct RedshiftConnectParams<'a> {
@@ -53,7 +44,7 @@ pub(crate) struct RedshiftConnectParams<'a> {
     pub database: &'a str,
     /// libpq-style sslmode identifier (e.g. `"require"`, `"verify-ca"`).
     pub ssl_mode: &'a str,
-    /// Root CA / client-certificate paths honored by the native-tls connector.
+    /// Root CA / client-certificate paths honored by the rustls connector.
     pub tls_certs: &'a RedshiftTlsCerts,
 }
 
@@ -74,12 +65,6 @@ pub(crate) enum RedshiftSslMode {
     VerifyFull,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct TlsVerification {
-    pub chain: bool,
-    pub hostname: bool,
-}
-
 impl RedshiftSslMode {
     /// Parses a libpq `sslmode` value without downgrading unknown values.
     pub(crate) fn parse(value: &str) -> Result<RedshiftSslMode, DbError> {
@@ -97,7 +82,7 @@ impl RedshiftSslMode {
 
     /// Maps to the protocol-level `postgres::Config` ssl mode. The verify modes
     /// mandate TLS at the protocol level (`Require`) and defer certificate
-    /// validation to the native-tls connector built in [`connect_with_ssl_mode`].
+    /// validation to the rustls connector built in [`connect_with_ssl_mode`].
     pub(crate) fn config_ssl_mode(self) -> SslMode {
         match self {
             RedshiftSslMode::Disable => SslMode::Disable,
@@ -151,7 +136,7 @@ fn build_base_config(params: &RedshiftConnectParams, ssl_mode: RedshiftSslMode) 
     config
 }
 
-/// Opens a Redshift connection for a fully-built [`Config`] using the native-tls
+/// Opens a Redshift connection for a fully-built [`Config`] using the rustls
 /// connector policy for `ssl_mode`.
 ///
 /// Shared by the direct/form path and the URI path so the per-mode certificate
@@ -182,13 +167,17 @@ pub(crate) fn connect_with_ssl_mode(
         return connect_in_clear_text();
     }
 
-    let tls = MakeTlsConnector::new(build_tls_connector(ssl_mode.tls_verification(), tls_certs)?);
+    let direct = config.get_ssl_negotiation() == postgres::config::SslNegotiation::Direct;
+    let tls = MakeRustlsConnect::new(build_client_config(
+        ssl_mode.tls_verification(),
+        tls_certs,
+        direct,
+    )?);
 
     match config.connect(tls.clone()) {
         Ok(client) => Ok((client, CancelTls::Tls(tls))),
         Err(error)
-            if error.as_db_error().is_none()
-                && should_retry_without_tls(ssl_mode, std::error::Error::source(&error)) =>
+            if error.as_db_error().is_none() && should_retry_without_tls(ssl_mode, &error) =>
         {
             log::info!("[SSL] TLS negotiation failed ({error}), retrying without TLS (prefer)");
             connect_in_clear_text()
@@ -200,110 +189,35 @@ pub(crate) fn connect_with_ssl_mode(
 // Mirror the PostgreSQL driver's `is_tls_negotiation_failure` to keep retry policy consistent.
 fn should_retry_without_tls(
     ssl_mode: RedshiftSslMode,
-    source: Option<&(dyn std::error::Error + 'static)>,
+    error: &(dyn std::error::Error + 'static),
 ) -> bool {
-    ssl_mode == RedshiftSslMode::Prefer
-        && source.is_some_and(|source| source.is::<native_tls::Error>())
+    ssl_mode == RedshiftSslMode::Prefer && find_rustls_error(error).is_some()
 }
 
-/// Builds the native-tls connector for a TLS-enabled Redshift connection.
-///
-/// `verification` carries the per-mode validation policy (`require` accepts
-/// any certificate, `verify-ca` skips only the hostname check). A pinned private
-/// CA is added when chain validation is enabled and
-/// [`RedshiftTlsCerts::root_cert_path`] is set. A client identity for mutual TLS
-/// is applied when both client cert and key paths are set. Loading a cert never
-/// weakens validation: the root CA is *added* to the trust store, not substituted
-/// for validation.
-fn build_tls_connector(
-    verification: TlsVerification,
-    tls_certs: &RedshiftTlsCerts,
-) -> Result<TlsConnector, DbError> {
-    let mut builder = TlsConnector::builder();
-    builder
-        .danger_accept_invalid_certs(!verification.chain)
-        .danger_accept_invalid_hostnames(!verification.hostname);
-
-    if verification.chain
-        && let Some(path) = tls_certs.root_cert_path.as_deref()
-    {
-        builder.add_root_certificate(load_root_certificate(path)?);
-    }
-
-    if let Some(identity) = load_client_identity(tls_certs)? {
-        builder.identity(identity);
-    }
-
-    builder
-        .build()
-        .map_err(|e| DbError::ConnectionFailed(format!("TLS setup failed: {e}").into()))
-}
-
-/// Reads and parses a PEM root CA certificate from `path`.
-///
-/// A missing/unreadable file or an invalid PEM surfaces as a clear
-/// [`DbError::ConnectionFailed`] rather than a panic or a silent fallback to
-/// the system trust store. Only the path (never file contents) appears in the
-/// error message.
-pub(crate) fn load_root_certificate(path: &str) -> Result<native_tls::Certificate, DbError> {
-    let pem = std::fs::read(path).map_err(|e| {
-        DbError::ConnectionFailed(
-            format!("Failed to read TLS root certificate '{path}': {e}").into(),
-        )
-    })?;
-
-    native_tls::Certificate::from_pem(&pem).map_err(|e| {
-        DbError::ConnectionFailed(format!("Invalid TLS root certificate '{path}': {e}").into())
-    })
-}
-
-/// Builds a client [`native_tls::Identity`] for mutual TLS from the PEM
-/// certificate and private-key paths.
-///
-/// Returns `Ok(None)` when neither path is configured (mTLS is optional). When
-/// only one of the pair is set, or a file is missing/unreadable or not valid
-/// PEM, it returns a clear [`DbError::ConnectionFailed`]. The private key's
-/// contents are never included in any error message.
-pub(crate) fn load_client_identity(
-    tls_certs: &RedshiftTlsCerts,
-) -> Result<Option<native_tls::Identity>, DbError> {
-    match (
-        tls_certs.client_cert_path.as_deref(),
-        tls_certs.client_key_path.as_deref(),
-    ) {
-        (None, None) => Ok(None),
-
-        (Some(cert_path), Some(key_path)) => {
-            let cert_pem = std::fs::read(cert_path).map_err(|e| {
-                DbError::ConnectionFailed(
-                    format!("Failed to read TLS client certificate '{cert_path}': {e}").into(),
-                )
-            })?;
-
-            let key_pem = std::fs::read(key_path).map_err(|e| {
-                DbError::ConnectionFailed(
-                    format!("Failed to read TLS client key '{key_path}': {e}").into(),
-                )
-            })?;
-
-            let identity = native_tls::Identity::from_pkcs8(&cert_pem, &key_pem).map_err(|e| {
-                DbError::ConnectionFailed(
-                    format!("Invalid TLS client certificate '{cert_path}' or its private key: {e}")
-                        .into(),
-                )
-            })?;
-
-            Ok(Some(identity))
+/// Finds the rustls error inside a `postgres::Error`'s cause chain.
+pub(crate) fn find_rustls_error<'a>(
+    error: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a rustls::Error> {
+    let mut pending: Vec<&(dyn std::error::Error + 'static)> = vec![error];
+    let mut seen = 0;
+    while let Some(source) = pending.pop() {
+        seen += 1;
+        if seen > 32 {
+            break;
         }
-
-        (Some(_), None) => Err(DbError::ConnectionFailed(
-            "TLS client certificate provided without a matching private key".into(),
-        )),
-
-        (None, Some(_)) => Err(DbError::ConnectionFailed(
-            "TLS client private key provided without a matching certificate".into(),
-        )),
+        if let Some(rustls) = source.downcast_ref::<rustls::Error>() {
+            return Some(rustls);
+        }
+        if let Some(io_error) = source.downcast_ref::<std::io::Error>()
+            && let Some(inner) = io_error.get_ref()
+        {
+            pending.push(inner);
+        }
+        if let Some(next) = source.source() {
+            pending.push(next);
+        }
     }
+    None
 }
 
 /// Opens a Redshift connection using the same libpq `sslmode` semantics as
@@ -710,6 +624,7 @@ pub struct RedshiftConnection {
     pub(crate) cancel_tls: CancelTls,
     pub(crate) active_query: Arc<RwLock<Option<Uuid>>>,
     pub(crate) cancelled: Arc<AtomicBool>,
+    pub(crate) search_path: Mutex<SearchPath>,
 }
 
 /// How a cancel request reaches the server. A cancel carries the connection's
@@ -723,7 +638,7 @@ pub struct RedshiftConnection {
 pub(crate) enum CancelTls {
     /// `disable`, or `prefer` after the TLS attempt failed.
     Plain,
-    Tls(MakeTlsConnector),
+    Tls(MakeRustlsConnect),
 }
 
 fn send_cancel_request(token: &CancelToken, tls: &CancelTls) -> Result<(), DbError> {
@@ -833,8 +748,6 @@ impl Connection for RedshiftConnection {
 
         ensure_read_only(&req.sql)?;
 
-        self.cancelled.store(false, Ordering::SeqCst);
-
         let start = Instant::now();
         let query_id = Uuid::new_v4();
 
@@ -843,21 +756,42 @@ impl Connection for RedshiftConnection {
             Err(poisoned) => poisoned.into_inner(),
         };
 
+        let mut search_path = self
+            .search_path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        // Reset under the client lock, immediately before this request becomes
+        // active: a queued request must not clear the running request's cancel,
+        // nor inherit one left by an earlier request.
+        self.cancelled.store(false, Ordering::SeqCst);
+
         // Declared after `client` so it drops first: the marker must be cleared
         // before the connection is released, or a cancel arriving in between
-        // would land on the next statement run on this connection.
+        // would land on the next statement run on this connection. It is set
+        // before the path is applied and dropped before the path is restored,
+        // so a cancel during the apply reaches the server, while the restore
+        // never runs as this request's active query.
         let active_query_guard = ActiveQueryGuard::activate(&self.active_query, query_id)?;
 
         let mut remaining_rows = req.limit.map(|limit| limit as usize);
 
-        let statement_rows = if req.read_only.is_required() {
-            run_read_only_statement(&mut client, &req.sql, &mut remaining_rows)?
-        } else {
-            run_statement(&mut client, &req.sql, &mut remaining_rows)?
-        };
+        let statement_rows = search_path
+            .before_request(&mut *client, req, &self.cancelled)
+            .and_then(|()| {
+                if req.read_only.is_required() {
+                    run_read_only_statement(&mut client, &req.sql, &mut remaining_rows)
+                } else {
+                    run_statement(&mut client, &req.sql, &mut remaining_rows)
+                }
+            });
 
         drop(active_query_guard);
+        search_path.after_request(&mut *client);
+        drop(search_path);
         drop(client);
+
+        let statement_rows = statement_rows?;
 
         let mut result = QueryResult::table(
             statement_rows.columns,
@@ -880,6 +814,12 @@ impl Connection for RedshiftConnection {
                 "No matching active query to cancel".to_string().into(),
             ));
         }
+
+        // Every cancel entry point sets this flag so a cancel that lands while
+        // the editor schema is being applied keeps the user's statement from
+        // running. Set it under the read guard so the next request cannot
+        // activate and reset it in between.
+        self.cancelled.store(true, Ordering::SeqCst);
 
         drop(active);
 
@@ -1151,11 +1091,13 @@ fn redshift_value_to_value(row: &postgres::Row, idx: usize) -> Value {
 mod tests {
     mod prefer_retry;
     mod tls;
+    mod tls_handshake;
 
     use super::{
         RedshiftConnectParams, RedshiftSslMode, RedshiftTlsCerts, TlsVerification,
-        build_base_config, ensure_read_only, load_client_identity, load_root_certificate,
+        build_base_config, ensure_read_only,
     };
+    use crate::tls_adapter::{load_client_identity, load_root_certificates};
     use datatab_core::DbError;
     use postgres::config::SslMode;
     use std::sync::RwLock;
@@ -1288,7 +1230,7 @@ mod tests {
 
     /// A real self-signed EC certificate (P-256) in PEM form, paired with
     /// [`TEST_CLIENT_KEY_PEM`]. It only needs to be a structurally valid
-    /// certificate that `native_tls` accepts as a root CA and as a client
+    /// certificate that rustls accepts as a root CA and as a client
     /// identity; it is never used to complete a handshake in these tests.
     const TEST_CA_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIBhzCCAS2gAwIBAgIUfDqUB953evSPLrRZKIAd1X3MCjYwCgYIKoZIzj0EAwIw\nGTEXMBUGA1UEAwwOREJGbHV4IFRlc3QgQ0EwHhcNMjYwNzE0MDA1MjIyWhcNMzYw\nNzExMDA1MjIyWjAZMRcwFQYDVQQDDA5EQkZsdXggVGVzdCBDQTBZMBMGByqGSM49\nAgEGCCqGSM49AwEHA0IABOFT5ZRd/rfnrUqTlNwrr9re7uketQQVH75KLhtCI+20\nw/mw4zpxD6qN0stYTUGGgBIlEHLqiCst1FRYEW/SCcGjUzBRMB0GA1UdDgQWBBRE\nfkCdgdaJ5XNuMH8foiUchEXQSzAfBgNVHSMEGDAWgBREfkCdgdaJ5XNuMH8foiUc\nhEXQSzAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0gAMEUCIQD7tjjn6DCZ\nns9mSa35tCapkZPLQOL3lwhXI/9yZDr7WQIgejmcfurHGyGi88nkFtU3kvppcPU6\niDUm/dkd5PZo3ck=\n-----END CERTIFICATE-----\n";
 
@@ -1457,11 +1399,12 @@ mod tests {
     fn load_root_certificate_reads_a_valid_pem_file() {
         let path = write_temp_file("ca", TEST_CA_PEM.as_bytes());
 
-        let result = load_root_certificate(&path.to_string_lossy());
+        let result = load_root_certificates(&path.to_string_lossy());
 
         let removed = std::fs::remove_file(&path);
-        if let Err(error) = result {
-            panic!("valid CA PEM should load: {error:?}");
+        match result {
+            Ok(certificates) => assert_eq!(certificates.len(), 1),
+            Err(error) => panic!("valid CA PEM should load: {error:?}"),
         }
         assert!(removed.is_ok());
     }
@@ -1470,7 +1413,7 @@ mod tests {
     fn load_root_certificate_errors_on_missing_path() {
         let missing = std::env::temp_dir().join("datatab_redshift_tls_missing_ca_does_not_exist");
 
-        let result = load_root_certificate(&missing.to_string_lossy());
+        let result = load_root_certificates(&missing.to_string_lossy());
 
         assert!(matches!(result, Err(DbError::ConnectionFailed(_))));
     }
@@ -1479,7 +1422,7 @@ mod tests {
     fn load_root_certificate_errors_on_garbage_pem() {
         let path = write_temp_file("garbage_ca", b"not a certificate at all");
 
-        let result = load_root_certificate(&path.to_string_lossy());
+        let result = load_root_certificates(&path.to_string_lossy());
 
         let _removed = std::fs::remove_file(&path);
         assert!(matches!(result, Err(DbError::ConnectionFailed(_))));

@@ -1,3 +1,5 @@
+mod uri_tunnel;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::LazyLock;
@@ -6,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use datatab_core::secrecy::{ExposeSecret, SecretString};
+use datatab_core::ssh_refusal::TUNNEL_NOT_OPENED;
 use datatab_core::{
     AddColumnRequest, AddForeignKeyRequest, AlterColumnRequest, CodeGenCapabilities, CodeGenScope,
     CodeGenerator, CodeGeneratorInfo, ColumnInfo, ColumnKind, ColumnMeta, Connection,
@@ -22,12 +25,13 @@ use datatab_core::{
     RecordIdentity, RelationalConnection, RelationalSchema, RoutineInfo, RoutineKind, Row,
     RowDelete, RowInsert, RowPatch, SchemaFeatures, SchemaForeignKeyBuilder, SchemaForeignKeyInfo,
     SchemaIndexInfo, SchemaLoadingStrategy, SchemaSnapshot, SemanticPlan, SemanticPlanKind,
-    SemanticRequest, SortDirection, SqlDialect, SqlMutationGenerator, SqlQueryBuilder,
-    SshTunnelConfig, SyntaxInfo, TableInfo, TransactionCapabilities, TransactionStateNote,
-    TransferFamily, Value, ViewInfo, WhereOperator, field, field_password, field_required,
-    field_use_uri, generate_delete_template, generate_drop_table, generate_insert_template,
-    generate_select_star, generate_truncate, generate_update_template, render_semantic_filter_sql,
-    sanitize_uri, ssh_tab, validate_ddl_fragment, when_checked, when_unchecked, with_default,
+    SemanticRequest, ServerNotice, SortDirection, SqlDialect, SqlMutationGenerator,
+    SqlQueryBuilder, SshTunnelConfig, SyntaxInfo, TableInfo, TransactionCapabilities,
+    TransactionStateNote, TransferFamily, Value, ViewInfo, WhereOperator, field, field_password,
+    field_required, field_use_uri, generate_delete_template, generate_drop_table,
+    generate_insert_template, generate_select_star, generate_truncate, generate_update_template,
+    render_semantic_filter_sql, sanitize_uri, ssh_tab, validate_ddl_fragment, when_checked,
+    when_unchecked, with_default,
 };
 use datatab_ssh::{OpenedSshTunnel, SshTunnel};
 use mysql::prelude::*;
@@ -774,7 +778,11 @@ impl DbDriver for MysqlDriver {
 
     fn validate_profile(&self, profile: &ConnectionProfile) -> Result<(), DbError> {
         let config = extract_mysql_config(&profile.config)?;
-        if !config.use_uri {
+        if config.use_uri {
+            if config.ssh_tunnel.is_some() || uri_tunnel::has_saved_ssh(profile) {
+                uri_tunnel::validate(config.uri.as_deref().unwrap_or_default())?;
+            }
+        } else {
             MysqlSslMode::parse(&config.ssl_mode)?;
         }
         Ok(())
@@ -793,7 +801,14 @@ impl DbDriver for MysqlDriver {
         let ssh_secret = ssh_secret.map(|value| value.expose_secret());
 
         if config.use_uri {
-            return self.connect_with_uri(config.uri.as_deref().unwrap_or(""), password);
+            let uri = config.uri.as_deref().unwrap_or_default();
+            if let Some(tunnel_config) = &config.ssh_tunnel {
+                return self.connect_uri_via_ssh(uri, password, tunnel_config, ssh_secret);
+            }
+            if uri_tunnel::has_saved_ssh(profile) {
+                return Err(DbError::InvalidProfile(TUNNEL_NOT_OPENED.into()));
+            }
+            return self.connect_with_uri(uri, password);
         }
 
         if let Some(tunnel_config) = &config.ssh_tunnel {
@@ -1346,17 +1361,8 @@ impl MysqlDriver {
         base_uri: &str,
         password: Option<&str>,
     ) -> Result<Box<dyn Connection>, DbError> {
-        let uri = inject_password_into_mysql_uri(base_uri, password);
-
-        let opts = Opts::from_url(&uri).map_err(|e| format_mysql_uri_error(&e, base_uri))?;
-        // MySQL connection URIs have no program_name/application_name query key,
-        // so the identity attr must be applied unconditionally after parsing.
-        let opts: Opts = OptsBuilder::from_opts(opts)
-            .connect_attrs(Some(HashMap::from([(
-                "program_name".to_string(),
-                datatab_core::client_identity().to_string(),
-            )])))
-            .into();
+        let opts =
+            parse_uri_opts(base_uri, password).map_err(|e| format_mysql_uri_error(&e, base_uri))?;
 
         let catalog_conn =
             Conn::new(opts.clone()).map_err(|e| format_mysql_uri_error(&e, base_uri))?;
@@ -1836,6 +1842,18 @@ fn inject_password_into_mysql_uri(base_uri: &str, password: Option<&str>) -> Str
     base_uri.to_string()
 }
 
+fn parse_uri_opts(base_uri: &str, password: Option<&str>) -> Result<Opts, mysql::UrlError> {
+    let uri = inject_password_into_mysql_uri(base_uri, password);
+    let opts = Opts::from_url(&uri)?;
+    // MySQL URIs have no program_name parameter.
+    Ok(OptsBuilder::from_opts(opts)
+        .connect_attrs(Some(HashMap::from([(
+            "program_name".to_string(),
+            datatab_core::client_identity().to_string(),
+        )])))
+        .into())
+}
+
 /// State for the query connection, bundled in a single mutex to avoid deadlocks.
 struct QueryConnState {
     conn: Conn,
@@ -2099,6 +2117,8 @@ impl Connection for MysqlConnection {
             .lock()
             .map_err(|e| DbError::query_failed(format!("Lock error: {}", e)))?;
 
+        ensure_safe_client_charset(&mut conn)?;
+
         conn.query_drop("SELECT 1")
             .map_err(|e| format_mysql_query_error(&e))
     }
@@ -2108,6 +2128,10 @@ impl Connection for MysqlConnection {
             Ok(conn) => conn,
             Err(_) => return datatab_core::WritePrivilege::Unknown,
         };
+
+        if ensure_safe_client_charset(&mut conn).is_err() {
+            return datatab_core::WritePrivilege::Unknown;
+        }
 
         // `read_only` is a global-only variable readable through the session
         // scope on both MySQL and MariaDB. `super_read_only` only exists on
@@ -2143,6 +2167,8 @@ impl Connection for MysqlConnection {
             .lock()
             .map_err(|e| DbError::query_failed(format!("Lock error: {}", e)))?;
 
+        ensure_safe_client_charset(&mut state.conn)?;
+
         state
             .conn
             .query_drop(format!("SET FOREIGN_KEY_CHECKS = {value}"))
@@ -2151,6 +2177,7 @@ impl Connection for MysqlConnection {
 
     fn instance_catalog(&self) -> Option<Box<dyn InstanceCatalog>> {
         let mut conn = self.catalog_conn.lock().ok()?;
+        ensure_safe_client_charset(&mut conn).ok()?;
         let ps_available =
             crate::instance_catalog::MysqlInstanceCatalog::probe_performance_schema(&mut conn);
         let process_privilege =
@@ -2219,6 +2246,7 @@ impl Connection for MysqlConnection {
                     let mut conn = self.query_conn.lock().map_err(|_| {
                         DbError::QueryFailed("mysql conn mutex poisoned".to_string().into())
                     })?;
+                    ensure_safe_client_charset(&mut conn.conn)?;
                     return crate::instance_catalog::dispatch_metric_series(
                         &mut conn.conn,
                         metric_id,
@@ -2228,6 +2256,7 @@ impl Connection for MysqlConnection {
                     let mut conn = self.query_conn.lock().map_err(|_| {
                         DbError::QueryFailed("mysql conn mutex poisoned".to_string().into())
                     })?;
+                    ensure_safe_client_charset(&mut conn.conn)?;
                     return crate::instance_catalog::dispatch_inspector_snapshot(
                         &mut conn.conn,
                         metric_id,
@@ -2250,6 +2279,8 @@ impl Connection for MysqlConnection {
             }
         };
 
+        ensure_safe_client_charset(&mut state.conn)?;
+
         // Switch database if needed (USE statement)
         if let Some(ref db) = req.database
             && state.current_database.as_ref() != Some(db)
@@ -2257,57 +2288,71 @@ impl Connection for MysqlConnection {
             log::debug!("[USE] Switching to database: {}", db);
             state
                 .conn
-                .query_drop(format!("USE `{}`", db))
+                .select_db(db)
                 .map_err(|e| DbError::query_failed(format!("USE database failed: {}", e)))?;
             state.current_database = Some(db.clone());
         }
 
         let statements = QueryLanguage::Sql.split_statements(&req.sql);
 
-        if req.read_only.is_required() {
+        let result = if req.read_only.is_required() {
             if state.table_locks_possible {
                 return Err(DbError::NotSupported(
                     "MySQL/MariaDB: read-only execution cannot run while this session may hold LOCK TABLES locks, which START TRANSACTION would release; run UNLOCK TABLES first. The request was rejected before execution".to_string(),
                 ));
             }
 
-            return mysql_execute_read_only(
+            mysql_execute_read_only(
                 &mut state.conn,
                 &req.sql,
                 &statements,
                 start,
                 &self.cancelled,
                 req.limit,
-            );
-        }
-
-        let in_transaction_before = if statements
-            .iter()
-            .any(|statement| may_open_transaction(statement))
-        {
-            probe_in_transaction(&mut state.conn)
-        } else {
-            None
-        };
-
-        let result = if statements.len() > 1 {
-            mysql_execute_script(
-                &mut state.conn,
-                &statements,
-                start,
-                &self.cancelled,
-                req.limit,
             )
         } else {
-            mysql_execute_request(&mut state.conn, &req.sql, start, &self.cancelled, req.limit)
+            let in_transaction_before = if statements
+                .iter()
+                .any(|statement| may_open_transaction(statement))
+            {
+                probe_in_transaction(&mut state.conn)
+            } else {
+                None
+            };
+
+            let result = if statements.len() > 1 {
+                mysql_execute_script(
+                    &mut state.conn,
+                    &statements,
+                    start,
+                    &self.cancelled,
+                    req.limit,
+                )
+            } else {
+                mysql_execute_request(&mut state.conn, &req.sql, start, &self.cancelled, req.limit)
+            };
+
+            state.table_locks_possible =
+                table_locks_after(state.table_locks_possible, &statements, result.is_ok());
+
+            result.map_err(|error| {
+                settle_failed_transaction(&mut state.conn, in_transaction_before, error)
+            })
         };
 
-        state.table_locks_possible =
-            table_locks_after(state.table_locks_possible, &statements, result.is_ok());
-
-        result.map_err(|error| {
-            settle_failed_transaction(&mut state.conn, in_transaction_before, error)
-        })
+        match result {
+            Ok(mut result) => {
+                if request_names_client_charset(&req.sql)
+                    && let Some(notice) = restore_safe_client_charset(&mut state.conn)?
+                {
+                    let mut notices = result.server_notices();
+                    notices.push(notice);
+                    result.set_server_notices(notices);
+                }
+                Ok(result)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn cancel_active(&self) -> Result<(), DbError> {
@@ -2356,6 +2401,8 @@ impl Connection for MysqlConnection {
             .lock()
             .map_err(|e| DbError::query_failed(format!("Lock error: {}", e)))?;
 
+        ensure_safe_client_charset(&mut conn)?;
+
         // Fetch tables (shallow - without columns/indexes)
         let tables = fetch_tables_shallow(&mut conn, database)?;
         log::debug!("[SCHEMA] Found {} tables in {}", tables.len(), database);
@@ -2388,6 +2435,8 @@ impl Connection for MysqlConnection {
             .catalog_conn
             .lock()
             .map_err(|e| DbError::query_failed(format!("Lock error: {}", e)))?;
+
+        ensure_safe_client_charset(&mut conn)?;
 
         let columns = fetch_columns(&mut conn, database, table)?;
         let indexes = fetch_indexes(&mut conn, database, table)?;
@@ -2440,6 +2489,8 @@ impl Connection for MysqlConnection {
             .catalog_conn
             .lock()
             .map_err(|e| DbError::query_failed(format!("Lock error: {}", e)))?;
+
+        ensure_safe_client_charset(&mut conn)?;
 
         let databases: Vec<String> = conn
             .query("SHOW DATABASES")
@@ -2570,6 +2621,8 @@ impl Connection for MysqlConnection {
             .lock()
             .map_err(|e| DbError::query_failed(format!("Lock error: {}", e)))?;
 
+        ensure_safe_client_charset(&mut conn)?;
+
         fetch_dependents(&mut conn, database, table)
     }
 
@@ -2604,6 +2657,8 @@ impl Connection for MysqlConnection {
             .lock()
             .map_err(|e| DbError::query_failed(format!("Lock error: {}", e)))?;
 
+        ensure_safe_client_charset(&mut state.conn)?;
+
         // Skip if already on the same database
         if state.current_database.as_deref() == database {
             return Ok(());
@@ -2613,7 +2668,7 @@ impl Connection for MysqlConnection {
             log::info!("[USE] Switching to database: {}", db);
             state
                 .conn
-                .query_drop(format!("USE `{}`", db))
+                .select_db(db)
                 .map_err(|e| DbError::query_failed(format!("USE database failed: {}", e)))?;
         }
 
@@ -2644,6 +2699,7 @@ impl Connection for MysqlConnection {
             .catalog_conn
             .lock()
             .map_err(|error| DbError::query_failed(format!("Lock error: {}", error)))?;
+        ensure_safe_client_charset(&mut conn)?;
         let rows: Vec<BulkColumnRow> = conn.exec(
             "SELECT table_name, column_name, column_type, is_nullable, column_default, column_key \
              FROM information_schema.columns WHERE table_schema = ? ORDER BY table_name, ordinal_position",
@@ -2662,6 +2718,8 @@ impl Connection for MysqlConnection {
             .lock()
             .map_err(|e| DbError::query_failed(format!("Lock error: {}", e)))?;
 
+        ensure_safe_client_charset(&mut conn)?;
+
         fetch_schema_indexes(&mut conn, database)
     }
 
@@ -2675,6 +2733,8 @@ impl Connection for MysqlConnection {
             .lock()
             .map_err(|e| DbError::query_failed(format!("Lock error: {}", e)))?;
 
+        ensure_safe_client_charset(&mut conn)?;
+
         fetch_schema_foreign_keys(&mut conn, database)
     }
 
@@ -2687,6 +2747,8 @@ impl Connection for MysqlConnection {
             .catalog_conn
             .lock()
             .map_err(|e| DbError::query_failed(format!("Lock error: {}", e)))?;
+
+        ensure_safe_client_charset(&mut conn)?;
 
         fetch_schema_routines(&mut conn, database)
     }
@@ -2704,6 +2766,8 @@ impl Connection for MysqlConnection {
             .lock()
             .map_err(|e| DbError::query_failed(format!("Lock error: {}", e)))?;
 
+        ensure_safe_client_charset(&mut conn)?;
+
         let type_rows: Vec<mysql::Row> = conn
             .exec(
                 r"SELECT ROUTINE_TYPE FROM information_schema.ROUTINES
@@ -2716,28 +2780,18 @@ impl Connection for MysqlConnection {
             type_rows.first().and_then(|row| row.get("ROUTINE_TYPE"));
 
         let Some(routine_type) = routine_type else {
-            return Ok(format!(
-                "-- Routine `{}` not found in schema `{}`.\n",
-                specific_name, schema
-            ));
+            return Ok(routine_not_found_note(specific_name, schema));
         };
 
-        // Build `SHOW CREATE FUNCTION \`schema\`.\`name\`` or `SHOW CREATE PROCEDURE ...`.
-        // We use a format string here because SHOW CREATE does not support ? placeholders for
-        // identifiers; backtick-escaping prevents SQL injection via identifier names.
-        let escaped_schema = schema.replace('`', "``");
-        let escaped_name = specific_name.replace('`', "``");
+        // SHOW CREATE does not accept ? placeholders for identifiers, so each
+        // name goes in as one quoted identifier; a backtick inside it is
+        // doubled instead of ending the quoting.
+        let routine_ref = mysql_qualified_name_allow_empty(schema, specific_name);
 
         let show_sql = if routine_type == "FUNCTION" {
-            format!(
-                "SHOW CREATE FUNCTION `{}`.`{}`",
-                escaped_schema, escaped_name
-            )
+            format!("SHOW CREATE FUNCTION {}", routine_ref)
         } else {
-            format!(
-                "SHOW CREATE PROCEDURE `{}`.`{}`",
-                escaped_schema, escaped_name
-            )
+            format!("SHOW CREATE PROCEDURE {}", routine_ref)
         };
 
         let def_rows: Vec<mysql::Row> = conn
@@ -2757,16 +2811,10 @@ impl Connection for MysqlConnection {
 
             match definition {
                 Some(def) => Ok(def),
-                None => Ok(format!(
-                    "-- Definition for `{}` could not be retrieved (insufficient privileges?).\n",
-                    specific_name
-                )),
+                None => Ok(routine_definition_missing_note(specific_name)),
             }
         } else {
-            Ok(format!(
-                "-- Routine `{}` not found in schema `{}`.\n",
-                specific_name, schema
-            ))
+            Ok(routine_not_found_note(specific_name, schema))
         }
     }
 
@@ -2795,13 +2843,15 @@ impl Connection for MysqlConnection {
             .lock()
             .map_err(|e| DbError::query_failed(format!("Lock error: {}", e)))?;
 
+        ensure_safe_client_charset(&mut state.conn)?;
+
         if let Some(ref db) = patch.schema
             && state.current_database.as_ref() != Some(db)
         {
             log::debug!("[USE] Switching to database: {}", db);
             state
                 .conn
-                .query_drop(format!("USE `{}`", db))
+                .select_db(db)
                 .map_err(|e| DbError::query_failed(format!("USE database failed: {}", e)))?;
             state.current_database = Some(db.clone());
         }
@@ -2822,6 +2872,10 @@ impl Connection for MysqlConnection {
             .ok_or_else(|| DbError::query_failed("Failed to build SELECT query".to_string()))?;
 
         log::debug!("[UPDATE] Re-querying: {}", select_sql);
+
+        // A trigger can change the client charset during the write, so the
+        // follow-up read gets its own check.
+        ensure_safe_client_charset(&mut state.conn)?;
 
         let rows: Vec<mysql::Row> = state
             .conn
@@ -2861,13 +2915,15 @@ impl Connection for MysqlConnection {
             .lock()
             .map_err(|e| DbError::query_failed(format!("Lock error: {}", e)))?;
 
+        ensure_safe_client_charset(&mut state.conn)?;
+
         if let Some(ref db) = insert.schema
             && state.current_database.as_ref() != Some(db)
         {
             log::debug!("[USE] Switching to database: {}", db);
             state
                 .conn
-                .query_drop(format!("USE `{}`", db))
+                .select_db(db)
                 .map_err(|e| DbError::query_failed(format!("USE database failed: {}", e)))?;
             state.current_database = Some(db.clone());
         }
@@ -2899,6 +2955,10 @@ impl Connection for MysqlConnection {
         };
 
         log::debug!("[INSERT] Re-querying: {}", select_sql);
+
+        // A trigger can change the client charset during the write, so the
+        // follow-up read gets its own check.
+        ensure_safe_client_charset(&mut state.conn)?;
 
         let rows: Vec<mysql::Row> = state
             .conn
@@ -2938,13 +2998,15 @@ impl Connection for MysqlConnection {
             .lock()
             .map_err(|e| DbError::query_failed(format!("Lock error: {}", e)))?;
 
+        ensure_safe_client_charset(&mut state.conn)?;
+
         if let Some(ref db) = delete.schema
             && state.current_database.as_ref() != Some(db)
         {
             log::debug!("[USE] Switching to database: {}", db);
             state
                 .conn
-                .query_drop(format!("USE `{}`", db))
+                .select_db(db)
                 .map_err(|e| DbError::query_failed(format!("USE database failed: {}", e)))?;
             state.current_database = Some(db.clone());
         }
@@ -4037,12 +4099,197 @@ fn mysql_quote_ident(ident: &str) -> String {
     format!("`{}`", ident.replace('`', "``"))
 }
 
+/// `mysql_quote_ident` for a name that may be empty.
+///
+/// An empty name is not a valid identifier and cannot reach the quoting
+/// helper's non-empty assertion. It used to reach the server as an empty pair
+/// of backticks and fail there; keeping that text returns the same error.
+fn mysql_quote_ident_allow_empty(ident: &str) -> String {
+    if ident.is_empty() {
+        "``".to_string()
+    } else {
+        mysql_quote_ident(ident)
+    }
+}
+
 /// Build a qualified table name for MySQL.
 fn mysql_qualified_name(schema: Option<&str>, name: &str) -> String {
     match schema {
         Some(s) => format!("{}.{}", mysql_quote_ident(s), mysql_quote_ident(name)),
         None => mysql_quote_ident(name),
     }
+}
+
+/// `mysql_qualified_name` for names that may be empty; see
+/// [`mysql_quote_ident_allow_empty`].
+fn mysql_qualified_name_allow_empty(schema: &str, name: &str) -> String {
+    format!(
+        "{}.{}",
+        mysql_quote_ident_allow_empty(schema),
+        mysql_quote_ident_allow_empty(name)
+    )
+}
+
+/// Quote a server-provided name for a `--` note in generated SQL.
+///
+/// The same doubling as `mysql_quote_ident`, with two differences a comment
+/// needs: a line break becomes a space, because it would end the comment and
+/// leave the rest of the name as SQL, and an empty name still reads as a
+/// quoted identifier without tripping the non-empty assertion.
+fn mysql_comment_ident(ident: &str) -> String {
+    let one_line: String = ident
+        .chars()
+        .map(|character| {
+            if matches!(character, '\n' | '\r') {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect();
+
+    mysql_quote_ident_allow_empty(&one_line)
+}
+
+/// The note `routine_definition` returns when no routine has that name.
+fn routine_not_found_note(specific_name: &str, schema: &str) -> String {
+    format!(
+        "-- Routine {} not found in schema {}.\n",
+        mysql_comment_ident(specific_name),
+        mysql_comment_ident(schema)
+    )
+}
+
+/// The note `routine_definition` returns when the server would not show the
+/// definition.
+fn routine_definition_missing_note(specific_name: &str) -> String {
+    format!(
+        "-- Definition for {} could not be retrieved (insufficient privileges?).\n",
+        mysql_comment_ident(specific_name)
+    )
+}
+
+/// SQL text of `SHOW INDEX` for one table, kept pure so the quoting is
+/// testable without a server.
+fn show_index_statement(database: &str, table: &str) -> String {
+    format!(
+        "SHOW INDEX FROM {}",
+        mysql_qualified_name_allow_empty(database, table)
+    )
+}
+
+/// Client character sets whose lexer reads a UTF-8 trail byte as the lead byte
+/// of a two-byte character. The backtick after such a byte is then swallowed
+/// as the character's second byte and stops closing the identifier.
+const UNSAFE_CLIENT_CHARSETS: [&str; 5] = ["gbk", "gb18030", "big5", "sjis", "cp932"];
+
+#[cfg(test)]
+fn is_unsafe_client_charset(charset: &str) -> bool {
+    UNSAFE_CLIENT_CHARSETS
+        .iter()
+        .any(|unsafe_charset| charset.eq_ignore_ascii_case(unsafe_charset))
+}
+
+/// One statement that warns only when `@@character_set_client` is one of the
+/// unsafe charsets. `DO` returns no result set, so `character_set_results`
+/// cannot transcode anything and `sql_select_limit` cannot hide a row. A cast
+/// of `'unsafe'` adds one warning, which [`Conn::warnings`] reads from the OK
+/// packet; a safe charset casts `'1'` and adds none.
+static CLIENT_CHARSET_PROBE: LazyLock<String> = LazyLock::new(|| {
+    let charsets = UNSAFE_CLIENT_CHARSETS
+        .iter()
+        .map(|charset| format!("'{charset}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    format!("DO CAST(IF(@@character_set_client IN ({charsets}), 'unsafe', '1') AS UNSIGNED)")
+});
+
+fn client_charset_is_unsafe(conn: &mut Conn) -> Result<bool, DbError> {
+    conn.query_drop(CLIENT_CHARSET_PROBE.as_str())
+        .map_err(|error| format_mysql_query_error(&error))?;
+
+    Ok(conn.warnings() > 0)
+}
+
+/// Names the unsafe charset for the warning. Only reached after the one-
+/// statement probe already found one, so the ordinary path never pays for it.
+fn unsafe_client_charset_name(conn: &mut Conn) -> Result<&'static str, DbError> {
+    for charset in UNSAFE_CLIENT_CHARSETS {
+        let probe =
+            format!("DO CAST(IF(@@character_set_client = '{charset}', 'unsafe', '1') AS UNSIGNED)");
+
+        conn.query_drop(probe)
+            .map_err(|error| format_mysql_query_error(&error))?;
+
+        if conn.warnings() > 0 {
+            return Ok(charset);
+        }
+    }
+
+    Err(DbError::query_failed(
+        "Cannot identify the unsafe session client character set".to_string(),
+    ))
+}
+
+fn set_safe_client_charset(conn: &mut Conn) -> Result<(), DbError> {
+    conn.query_drop("SET character_set_client = 'utf8mb4'")
+        .map_err(|error| {
+            DbError::query_failed(format!(
+                "Cannot set the session client character set to utf8mb4: {}",
+                error
+            ))
+        })?;
+
+    if client_charset_is_unsafe(conn)? {
+        return Err(DbError::query_failed(
+            "Cannot verify that the session client character set is utf8mb4".to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
+/// Puts the session on utf8mb4 before an operation when its client charset is
+/// one whose lexer can read a UTF-8 trail byte as the lead byte of a two-byte
+/// character and so swallow an identifier's closing backtick.
+///
+/// The check and any reset are session statements, so an open transaction is
+/// neither committed nor rolled back. If the charset cannot be checked, set or
+/// verified, the operation fails before its own SQL runs.
+fn ensure_safe_client_charset(conn: &mut Conn) -> Result<(), DbError> {
+    if client_charset_is_unsafe(conn)? {
+        set_safe_client_charset(conn)?;
+    }
+    Ok(())
+}
+
+/// True when the request text names a character set, so only such a request
+/// can have changed `character_set_client` and needs the post-execute check.
+fn request_names_client_charset(sql: &str) -> bool {
+    let sql = sql.to_ascii_lowercase();
+    ["names", "charset", "character"]
+        .iter()
+        .any(|needle| sql.contains(needle))
+}
+
+/// Puts the session back on utf8mb4 when the request just run changed its
+/// client charset to an unsafe one, and returns the notice that result carries.
+/// The changed charset is not restored: DataTab only resets the client side.
+fn restore_safe_client_charset(conn: &mut Conn) -> Result<Option<ServerNotice>, DbError> {
+    if !client_charset_is_unsafe(conn)? {
+        return Ok(None);
+    }
+
+    let charset = unsafe_client_charset_name(conn)?;
+    set_safe_client_charset(conn)?;
+
+    Ok(Some(ServerNotice {
+        severity: "WARNING".to_string(),
+        message: format!(
+            "DataTab set character_set_client back to utf8mb4 after this request changed it to {charset}: under {charset} a name from the server can end an identifier and run a second statement, and DataTab always sends UTF-8."
+        ),
+    }))
 }
 
 /// Renders a MySQL string literal that is safe under ALL `sql_mode` settings,
@@ -4192,7 +4439,7 @@ fn bulk_column_rows(rows: Vec<BulkColumnRow>) -> Vec<datatab_core::SchemaColumnI
 }
 
 fn fetch_indexes(conn: &mut Conn, database: &str, table: &str) -> Result<Vec<IndexInfo>, DbError> {
-    let query = format!("SHOW INDEX FROM `{}`.`{}`", database, table);
+    let query = show_index_statement(database, table);
 
     let rows: Vec<mysql::Row> = conn
         .query(&query)
@@ -4316,6 +4563,8 @@ impl MysqlConnection {
             .catalog_conn
             .lock()
             .map_err(|e| DbError::query_failed(format!("Lock error: {}", e)))?;
+
+        ensure_safe_client_charset(&mut conn)?;
 
         let table_ref = MysqlDialect.qualified_table(table.schema.as_deref(), &table.name);
         let query = format!("SHOW CREATE TABLE {}", table_ref);
@@ -4926,7 +5175,7 @@ mod tests {
         MysqlSslPaths, build_mysql_opts, classify_mysql_grant_line, classify_mysql_grants,
         dependents_from_rows, index_key_part_label, initial_database_from_opts,
         inject_password_into_mysql_uri, may_open_transaction, mysql_routine_type_to_kind,
-        mysql_text_literal, normalize_mysql_tcp_host, plan_mysql_semantic_request,
+        mysql_text_literal, normalize_mysql_tcp_host, parse_uri_opts, plan_mysql_semantic_request,
         resolve_write_privilege, syntax_error_line,
     };
     use datatab_core::{
@@ -4935,7 +5184,7 @@ mod tests {
         OrderByColumn, QueryLanguage, RoutineKind, RowInsert, SemanticRequest, SqlDialect,
         SqlMutationGenerator, TableBrowseRequest, TableRef, TransferFamily, Value, WritePrivilege,
     };
-    use mysql::{Conn, Opts, OptsBuilder};
+    use mysql::{Conn, Opts};
 
     #[test]
     fn dependents_from_rows_lists_views_then_deduplicated_foreign_key_children() {
@@ -5264,14 +5513,8 @@ mod tests {
 
     #[test]
     fn uri_opts_send_client_identity_program_name() {
-        let opts = Opts::from_url("mysql://root@localhost:3306/app")
+        let opts = parse_uri_opts("mysql://root@localhost:3306/app", None)
             .expect("uri should parse into mysql Opts");
-        let opts: Opts = OptsBuilder::from_opts(opts)
-            .connect_attrs(Some(std::collections::HashMap::from([(
-                "program_name".to_string(),
-                datatab_core::client_identity().to_string(),
-            )])))
-            .into();
 
         let program_name = opts
             .get_connect_attrs()
@@ -6222,3 +6465,6 @@ fn is_tls_negotiation_failure(error: &mysql::Error) -> bool {
 
 #[cfg(test)]
 mod preferred_fallback_tests;
+
+#[cfg(test)]
+mod identifier_quoting_tests;

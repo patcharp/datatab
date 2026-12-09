@@ -1,0 +1,19 @@
+diff --git a/src/focus_trap.rs b/src/focus_trap.rs
+index bb311f6..c0a3088 100644
+--- a/src/focus_trap.rs
++++ b/src/focus_trap.rs
+@@ -198,6 +198,14 @@ impl<E: InteractiveElement + ParentElement + Styled + Element + 'static> Element
+         self.base.a11y_synthetic_children(prepaint, builder);
+     }
+ 
++    fn frame_node(&self) -> Option<gpui::FrameNodeData> {
++        self.base.frame_node()
++    }
++
++    fn frame_text(&self) -> Option<&str> {
++        self.base.frame_text()
++    }
++
+     fn request_layout(
+         &mut self,
+         global_id: Option<&gpui::GlobalElementId>,

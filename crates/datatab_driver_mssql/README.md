@@ -17,6 +17,8 @@ Microsoft SQL Server driver for DataTab, built on the
 - Bulk schema column reads use one catalog query per schema; no table-count batching is needed.
 - SQL Server / Azure SQL relational driver with SQL query execution and schema
   discovery.
+- Query results display `sql_variant` values using the base type of each row's
+  value.
 - Native console (`NATIVE_CONSOLE`): tables dock a console, and a database's sidebar menu opens one in its own tab, that runs one SQL statement line at a time through `Connection::execute` with the editor's validation, dangerous-query confirmation, audit rows and query history. The driver enforces `QueryRequest::limit` (`REQUEST_ROW_LIMIT`), so console commands carry the editor row limit.
 - Authentication via SQL Server logins (username + password); URI mode accepts
   ADO, JDBC, and `sqlserver://user:<password>@host:port/db` connection strings.
@@ -32,11 +34,9 @@ Microsoft SQL Server driver for DataTab, built on the
     the certificate chain and hostname checks.
   - `required` — encrypted, validates the cert chain. Use against
     servers with a real CA-signed cert (Azure SQL, etc.). Selecting
-    `required` reveals the **CA certificate** path; when set, the chain
-    is validated against that CA (tiberius `trust_cert_ca`), so servers
-    signed by a private or corporate CA connect without trusting every
-    certificate. Left empty, the system trust store is used. The `on`
-    mode ignores the path.
+    `required` reveals the **CA certificate** path. A certificate file at
+    that path extends the system trust store. The `on` mode ignores the
+    path.
   In URI mode, `?trust=true|false` explicitly overrides the derived
   value if you need an unusual combination (e.g. `?encrypt=required&trust=true`).
 - Optional SQL Server named instances (`SQLEXPRESS`, `MSSQLSERVER2019`,
@@ -44,9 +44,11 @@ Microsoft SQL Server driver for DataTab, built on the
   (enabled via tiberius's `sql-browser-tokio` feature). The form's
   Instance field, the SSMS-style `host\instance` form in URI mode, and
   the `?instance=` URI query parameter all set the same `instance_name`
-  on the tiberius config.
-- SSH tunnel support for connecting through bastion hosts (named instance
-  lookup is not available through a TCP-only tunnel).
+  on the tiberius config. The server must accept the requested instance
+  during prelogin.
+- SSH tunnel support through bastion hosts in Fields mode and for URIs with
+  one TCP destination. URI mode with SSH requires a host and rejects named
+  instances.
 - Per-tab database switching via `USE [database]`; session state (SET options,
   temp tables, transactions) persists across `execute()` calls on the same
   connection.
@@ -112,9 +114,9 @@ Requires the `VIEW SERVER STATE` permission.
 ### Query cancellation
 
 - Cancellation is implemented as `KILL <spid>` issued from a fresh
-  side-channel connection. tiberius does not currently expose the TDS
-  Attention primitive that SSMS uses, so the next best option is to ask
-  the server to terminate the session running the query.
+  side-channel connection. Tiberius exposes TDS Attention through
+  `Client::cancel_query`, which needs mutable access to the client held
+  by the running query.
 - At connect time the driver captures `@@SPID` and caches a clone of the
   tiberius `Config` (with the login already baked in). The cancel handle
   opens a second connection on demand, runs `KILL <spid>`, and marks the
@@ -297,16 +299,12 @@ Requires the `VIEW SERVER STATE` permission.
 
 - Unknown TLS modes are refused.
 
-- The `required` mode's CA certificate replaces the system trust store
-  rather than extending it, must hold exactly one certificate, and must
-  use a `.pem`, `.crt` or `.der` extension (tiberius with rustls).
-  `sqlserver://` URLs have no CA certificate parameter; ADO and JDBC
-  connection strings accept tiberius's `TrustServerCertificateCA=<path>`
-  key instead. Do not combine it with `TrustServerCertificate=true` —
-  tiberius panics when both trust settings are set.
-- Through an SSH tunnel the driver connects to `127.0.0.1`, so that is the
-  server name verified in `required` mode: a private-CA certificate issued
-  for the real hostname fails hostname verification.
+- A CA file must have a `.pem`, `.crt`, or `.der` extension. ADO and JDBC
+  connection strings accept `TrustServerCertificateCA=<path>`. DataTab
+  rejects strings that also set `TrustServerCertificate=true`. The
+  `sqlserver://` URL form has no CA certificate parameter.
+- Through an SSH tunnel, certificate verification uses `127.0.0.1` as
+  the server name.
 - Faithful `CREATE TABLE` generation (schema diff) refuses, rather than
   flattening, tables whose creation semantics it cannot reproduce: computed
   columns, user-defined/CLR (and alias) column types, sparse columns,
@@ -359,12 +357,10 @@ Requires the `VIEW SERVER STATE` permission.
   enabled triggers if the statement contains an OUTPUT clause without
   INTO"). The error is surfaced as `ConstraintViolation`.
 - SQL-only driver; it does not expose document or key-value APIs.
-- Cancellation kills the underlying session and transparently reconnects;
-  it is not the surgical TDS-Attention cancel that SSMS uses (tiberius does
-  not currently expose that primitive). In practice the only user-visible
-  difference is that any session-local state (`SET` options, temp tables,
-  open transactions) is reset by the cancel. The active database is
-  restored automatically.
+- Cancellation sends `KILL <spid>` because the running query holds the client
+  that `Client::cancel_query` would need. Reconnecting resets session-local
+  state such as `SET` options, temp tables, and open transactions. The driver
+  restores the active database automatically.
 - A cancel targets the session that was live when it was issued. Session
   recovery first waits for every pending `KILL` (a `KILL` aimed at the old
   session is finished, or abandoned at its deadline). Only then does it drop

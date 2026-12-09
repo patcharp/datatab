@@ -351,9 +351,28 @@ pub(crate) fn rpc_services_duplicate_socket_id(id: &str) -> String {
     datatab_i18n::t!("settings.rpc_services.error.duplicate_socket_id", id = id)
 }
 
-/// Formats the delete-confirmation body for a named SSH tunnel.
-pub(crate) fn ssh_tunnels_delete_body(name: &str) -> String {
-    datatab_i18n::t!("settings.ssh_tunnels.delete_dialog.body", name = name)
+/// Formats the delete-confirmation body for a named SSH tunnel, naming the
+/// connections that will connect directly when there are three or fewer.
+pub(crate) fn ssh_tunnels_delete_body(name: &str, connections: &[String]) -> String {
+    match connections.len() {
+        0 => datatab_i18n::t!("settings.ssh_tunnels.delete_dialog.body", name = name),
+        1 => datatab_i18n::t!(
+            "settings.ssh_tunnels.delete_dialog.body_one",
+            name = name,
+            connections = join_connection_names(connections)
+        ),
+        count @ 2..=3 => datatab_i18n::t!(
+            "settings.ssh_tunnels.delete_dialog.body_few",
+            name = name,
+            count = count,
+            connections = join_connection_names(connections)
+        ),
+        count => datatab_i18n::t!(
+            "settings.ssh_tunnels.delete_dialog.body_many",
+            name = name,
+            count = count
+        ),
+    }
 }
 
 /// Formats the delete-confirmation body for a named RPC service.
@@ -361,18 +380,33 @@ pub(crate) fn rpc_services_delete_body(name: &str) -> String {
     datatab_i18n::t!("settings.rpc_services.delete_dialog.body", name = name)
 }
 
-/// Builds the delete-confirmation body for a proxy profile, embedding the
-/// proxy name and pluralizing the affected-connections count.
-pub(crate) fn proxies_delete_body(name: &str, affected_connections: usize) -> String {
-    match affected_connections {
+/// Builds the delete-confirmation body for a proxy profile, naming the
+/// connections that will connect directly when there are three or fewer.
+pub(crate) fn proxies_delete_body(name: &str, connections: &[String]) -> String {
+    match connections.len() {
         0 => datatab_i18n::t!("settings.proxies.delete_dialog.body_none", name = name),
-        1 => datatab_i18n::t!("settings.proxies.delete_dialog.body_one", name = name),
+        1 => datatab_i18n::t!(
+            "settings.proxies.delete_dialog.body_one",
+            name = name,
+            connections = join_connection_names(connections)
+        ),
+        count @ 2..=3 => datatab_i18n::t!(
+            "settings.proxies.delete_dialog.body_few",
+            name = name,
+            count = count,
+            connections = join_connection_names(connections)
+        ),
         count => datatab_i18n::t!(
             "settings.proxies.delete_dialog.body_many",
             name = name,
             count = count
         ),
     }
+}
+
+/// Joins connection names for the delete-confirmation body, in list order.
+fn join_connection_names(connections: &[String]) -> String {
+    connections.join(", ")
 }
 
 /// Formats the copy-action text for the audit "Failed to save" toast,
@@ -851,6 +885,11 @@ pub(crate) fn settings_discard_body(section: &str) -> String {
     datatab_i18n::t!("settings.discard.body", section = section)
 }
 
+/// Body of the settings unsaved-changes dialog shown when the window closes.
+pub(crate) fn settings_close_discard_body() -> String {
+    datatab_i18n::t!("settings.discard.close_body")
+}
+
 /// Formats the "Warning: <message>" export-result line.
 pub(crate) fn export_result_warning_line(message: &str) -> String {
     datatab_i18n::t!(
@@ -965,7 +1004,7 @@ mod tests {
     };
     use super::{
         connection_manager_window_title_edit, connection_manager_window_title_new,
-        form_unknown_hook, settings_discard_body,
+        form_unknown_hook, settings_close_discard_body, settings_discard_body,
     };
     use super::{
         export_error_cannot_determine_output_path, export_error_failed, export_error_write_failed,
@@ -1065,6 +1104,14 @@ mod tests {
         let message = settings_discard_body("Audit");
 
         assert!(message.contains("Audit"));
+    }
+
+    #[test]
+    fn settings_close_discard_body_is_translated() {
+        let message = settings_close_discard_body();
+
+        assert_ne!(message, "settings.discard.close_body");
+        assert!(message.contains("Settings"));
     }
 
     #[test]
@@ -1334,11 +1381,47 @@ mod tests {
         assert!(message.contains('2'));
     }
 
-    #[test]
-    fn ssh_tunnels_delete_body_embeds_tunnel_name() {
-        let message = ssh_tunnels_delete_body("bastion-prod");
+    fn connection_names(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_string()).collect()
+    }
 
-        assert!(message.contains("bastion-prod"));
+    #[test]
+    fn ssh_tunnels_delete_body_without_connections_keeps_todays_text() {
+        let message = ssh_tunnels_delete_body("bastion-prod", &[]);
+
+        assert_eq!(message, "Are you sure you want to delete \"bastion-prod\"?");
+    }
+
+    #[test]
+    fn ssh_tunnels_delete_body_names_one_connection_and_says_it_connects_directly() {
+        let message = ssh_tunnels_delete_body("bastion-prod", &connection_names(&["reporting"]));
+
+        assert_eq!(
+            message,
+            "Are you sure you want to delete \"bastion-prod\"? 1 connection uses this SSH tunnel and will connect directly: reporting."
+        );
+    }
+
+    #[test]
+    fn ssh_tunnels_delete_body_names_three_connections() {
+        let connections = connection_names(&["reporting", "billing", "analytics"]);
+        let message = ssh_tunnels_delete_body("bastion-prod", &connections);
+
+        assert_eq!(
+            message,
+            "Are you sure you want to delete \"bastion-prod\"? 3 connections use this SSH tunnel and will connect directly: reporting, billing, analytics."
+        );
+    }
+
+    #[test]
+    fn ssh_tunnels_delete_body_counts_four_or_more_without_names() {
+        let connections = connection_names(&["reporting", "billing", "analytics", "ops"]);
+        let message = ssh_tunnels_delete_body("bastion-prod", &connections);
+
+        assert_eq!(
+            message,
+            "Are you sure you want to delete \"bastion-prod\"? 4 connections use this SSH tunnel and will connect directly."
+        );
     }
 
     #[test]
@@ -1349,27 +1432,45 @@ mod tests {
     }
 
     #[test]
-    fn proxies_delete_body_uses_singular_form_for_one_connection() {
-        let message = proxies_delete_body("corporate-proxy", 1);
+    fn proxies_delete_body_says_connections_will_connect_directly() {
+        let message = proxies_delete_body("corporate-proxy", &connection_names(&["reporting"]));
 
-        assert!(message.contains("corporate-proxy"));
-        assert!(message.contains('1'));
+        assert_eq!(
+            message,
+            "Are you sure you want to delete \"corporate-proxy\"? 1 connection uses this proxy and will connect directly: reporting."
+        );
     }
 
     #[test]
-    fn proxies_delete_body_embeds_name_and_count_for_many_connections() {
-        let message = proxies_delete_body("corporate-proxy", 3);
+    fn proxies_delete_body_without_connections_keeps_todays_text() {
+        let message = proxies_delete_body("corporate-proxy", &[]);
 
-        assert!(message.contains("corporate-proxy"));
-        assert!(message.contains('3'));
+        assert_eq!(
+            message,
+            "Are you sure you want to delete \"corporate-proxy\"?"
+        );
     }
 
     #[test]
-    fn proxies_delete_body_omits_count_when_no_connections_affected() {
-        let message = proxies_delete_body("corporate-proxy", 0);
+    fn proxies_delete_body_names_three_connections() {
+        let connections = connection_names(&["reporting", "billing", "analytics"]);
+        let message = proxies_delete_body("corporate-proxy", &connections);
 
-        assert!(message.contains("corporate-proxy"));
-        assert!(!message.contains('0'));
+        assert_eq!(
+            message,
+            "Are you sure you want to delete \"corporate-proxy\"? 3 connections use this proxy and will connect directly: reporting, billing, analytics."
+        );
+    }
+
+    #[test]
+    fn proxies_delete_body_counts_four_or_more_without_names() {
+        let connections = connection_names(&["reporting", "billing", "analytics", "ops"]);
+        let message = proxies_delete_body("corporate-proxy", &connections);
+
+        assert_eq!(
+            message,
+            "Are you sure you want to delete \"corporate-proxy\"? 4 connections use this proxy and will connect directly."
+        );
     }
 
     #[test]

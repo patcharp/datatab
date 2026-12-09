@@ -177,6 +177,42 @@ fn mssql_live_connect_ping_query_and_schema() -> Result<(), DbError> {
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn mssql_live_sql_variant() -> Result<(), DbError> {
+    containers::with_mssql_url(|uri| {
+        let connection = connect_form_mode(&uri, "on", true)?;
+        let result =
+            connection.execute(&QueryRequest::new("SELECT CAST(1 AS sql_variant) AS v"))?;
+        assert_eq!(result.rows, vec![vec![Value::Int(1)]]);
+
+        let result = connection.execute(&QueryRequest::new(
+            "SELECT v FROM (VALUES
+                (1, CAST(NULL AS sql_variant)),
+                (2, CAST(N'variant text' AS sql_variant)),
+                (3, CAST(CAST(12.34 AS decimal(5, 2)) AS sql_variant)),
+                (4, CAST(CAST('2026-12-08T12:34:56.123456' AS datetime2(6)) AS sql_variant)),
+                (5, CAST(CAST('2026-12-08' AS date) AS sql_variant))
+             ) AS variants (position, v) ORDER BY position",
+        ))?;
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 12, 8).expect("valid date fixture");
+        let datetime = date
+            .and_hms_micro_opt(12, 34, 56, 123_456)
+            .expect("valid datetime fixture");
+        assert_eq!(
+            result.rows,
+            vec![
+                vec![Value::Null],
+                vec![Value::Text("variant text".into())],
+                vec![Value::Decimal("12.34".into())],
+                vec![Value::DateTime(datetime.and_utc())],
+                vec![Value::Date(date)],
+            ]
+        );
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn mssql_fetch_dependents_lists_views_and_foreign_key_children() -> Result<(), DbError> {
     containers::with_mssql_url(|uri| {
         let (connection, _) = connect_mssql(uri)?;

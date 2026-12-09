@@ -173,10 +173,13 @@ impl AppState {
         ssh_tunnels: Vec<SshTunnelProfile>,
     ) -> Result<Self, datatab_storage::error::StorageError> {
         let mut scripts_directory_diagnostics = Vec::new();
-        // An in-memory runtime keeps its scripts inside its own temporary
-        // directory, so tests never create files in the user's scripts folder.
-        let opened_scripts_directory = match storage_runtime.temp_root() {
-            Some(temp_root) => ScriptsDirectory::new_at(temp_root.join("scripts")),
+        // The scripts folder sits beside the runtime's database, so a test
+        // runtime keeps its scripts in its own temporary directory instead of
+        // creating `~/.local/share/datatab/scripts` in the developer's home.
+        // A real runtime's database is `<data dir>/datatab.db`, so this is the
+        // same folder the app has always used.
+        let opened_scripts_directory = match storage_runtime.datatab_db_path().parent() {
+            Some(data_dir) => ScriptsDirectory::new_at(data_dir.join("scripts")),
             None => ScriptsDirectory::new(),
         };
         let scripts_directory = match opened_scripts_directory {
@@ -194,8 +197,8 @@ impl AppState {
             }
         };
 
-        let (audit_service, audit_degraded, audit_emitter) =
-            Self::init_audit_backend(storage_runtime.datatab_db_path());
+        let (audit_service, audit_degraded, audit_emitter, pending_execution_store) =
+            Self::init_audit_backend(&storage_runtime);
 
         if !services.is_empty() {
             Self::launch_rpc_services(
@@ -223,7 +226,20 @@ impl AppState {
         history_manager.set_max_entries(general_settings.max_history_entries);
 
         #[cfg(feature = "mcp")]
-        let mcp_runtime = Self::init_mcp_runtime(&audit_service, &storage_runtime);
+        let mcp_runtime = Self::init_mcp_runtime(&audit_service, pending_execution_store);
+        #[cfg(not(feature = "mcp"))]
+        let _ = pending_execution_store;
+        // The snapshot's reader gets its own connection: a read that waits on
+        // the database lock then runs beside the runtime's writer instead of
+        // on it.
+        #[cfg(feature = "mcp")]
+        let pending_approvals = match storage_runtime.pending_executions() {
+            Ok(store) => crate::pending_approvals::PendingApprovalsCache::new(Arc::new(store)),
+            Err(error) => {
+                log::debug!("Failed to open the pending approvals reader: {error}");
+                crate::pending_approvals::PendingApprovalsCache::empty()
+            }
+        };
 
         let (
             saved_charts_repo,
@@ -264,6 +280,10 @@ impl AppState {
             remembered_connection_passwords: HashMap::new(),
             #[cfg(feature = "mcp")]
             mcp_runtime,
+            #[cfg(feature = "mcp")]
+            pending_approvals,
+            #[cfg(all(feature = "mcp", feature = "test-support"))]
+            mcp_pending_list_reads: std::sync::atomic::AtomicUsize::new(0),
             saved_charts_repo,
             saved_chart_series_repo,
             saved_chart_binding_y_repo,
@@ -316,24 +336,36 @@ impl AppState {
                   that failure policy rather than changing audit initialization"
     )]
     fn init_audit_backend(
-        db_path: &std::path::Path,
+        storage_runtime: &datatab_storage::bootstrap::StorageRuntime,
     ) -> (
         datatab_audit::AuditService,
         bool,
         Arc<dyn datatab_ipc::ExternalAuditEmitter>,
+        Option<datatab_storage::pending_executions::SqlitePendingExecutionStore>,
     ) {
-        let (audit_service, audit_degraded) = match datatab_audit::AuditService::new_sqlite(db_path)
-        {
-            Ok(service) => (service, false),
-            Err(e) => {
-                log::error!("Failed to initialize audit service at {:?}: {}", db_path, e);
-                let store = datatab_audit::store::sqlite::SqliteAuditStore::new(":memory:")
-                    .expect("in-memory audit store must work: rusqlite :memory: unavailable");
-                let svc = datatab_audit::AuditService::new(store);
-                svc.set_enabled(false);
-                (svc, true)
-            }
-        };
+        let (audit_service, audit_degraded, pending_store) =
+            match storage_runtime.audit_and_pending_executions() {
+                Ok((repo, store, writer)) => {
+                    let service = datatab_audit::AuditService::from_repository(
+                        repo,
+                        storage_runtime.datatab_db_path().to_path_buf(),
+                    )
+                    .with_decision_writer(writer);
+                    (service, false, Some(store))
+                }
+                Err(e) => {
+                    log::error!(
+                        "Failed to initialize audit service at {:?}: {}",
+                        storage_runtime.datatab_db_path(),
+                        e
+                    );
+                    let store = datatab_audit::store::sqlite::SqliteAuditStore::in_memory()
+                        .expect("in-memory audit store must work: rusqlite :memory: unavailable");
+                    let svc = datatab_audit::AuditService::new(store);
+                    svc.set_enabled(false);
+                    (svc, true, None)
+                }
+            };
 
         let drop_counter = audit_service.external_audit_drop_counter();
         let audit_emitter: Arc<dyn datatab_ipc::ExternalAuditEmitter> =
@@ -344,7 +376,7 @@ impl AppState {
                 crate::rpc_services::external_audit::ExternalAuditConfig::default(),
             ));
 
-        (audit_service, audit_degraded, audit_emitter)
+        (audit_service, audit_degraded, audit_emitter, pending_store)
     }
 
     /// Builds the auth-provider registry from RPC-backed auth providers
@@ -413,19 +445,18 @@ impl AppState {
     #[cfg(feature = "mcp")]
     fn init_mcp_runtime(
         audit_service: &datatab_audit::AuditService,
-        storage_runtime: &datatab_storage::bootstrap::StorageRuntime,
+        store: Option<datatab_storage::pending_executions::SqlitePendingExecutionStore>,
     ) -> McpRuntime {
-        let approval_store: Box<dyn datatab_approval::PendingExecutionStore> =
-            match storage_runtime.pending_executions() {
-                Ok(store) => Box::new(store),
-                Err(e) => {
-                    log::error!(
-                        "Failed to open pending executions store; \
-                         approvals will not survive restart: {e}"
-                    );
-                    Box::new(datatab_approval::InMemoryPendingExecutionStore::default())
-                }
-            };
+        let approval_store: Box<dyn datatab_approval::PendingExecutionStore> = match store {
+            Some(store) => Box::new(store),
+            None => {
+                log::error!(
+                    "Failed to open the pending executions store; \
+                     approvals will not survive restart"
+                );
+                Box::new(datatab_approval::InMemoryPendingExecutionStore::default())
+            }
+        };
         McpRuntime::new(audit_service.clone(), approval_store)
     }
 

@@ -996,8 +996,7 @@ impl DashboardManager {
             })?;
 
         // Normalize: empty string → None.
-        panel.title_override =
-            override_text.and_then(|s| if s.is_empty() { None } else { Some(s) });
+        panel.title_override = override_text.filter(|s| !s.is_empty());
 
         let dtos: Vec<DashboardPanelDto> = panels.iter().map(panel_to_dto).collect();
         self.panels_repo

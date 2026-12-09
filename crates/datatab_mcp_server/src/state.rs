@@ -271,8 +271,7 @@ impl ServerState {
         let (profiles, profile_load_errors) = load_profiles(&storage_runtime)?;
         let stored_auth_profiles = load_auth_profiles(&storage_runtime)?;
         let services = datatab_storage::load_service_configs(&storage_runtime);
-        let (runtime, governance_settings) =
-            build_runtime(&storage_runtime, config_dir.as_deref())?;
+        let (runtime, governance_settings) = build_runtime(&storage_runtime)?;
 
         // Validate that the client_id exists as a trusted client
         validate_client_id(&runtime, &client_id, config_dir.as_deref())?;
@@ -369,43 +368,31 @@ fn load_driver_settings(
 
 fn build_runtime(
     storage_runtime: &StorageRuntime,
-    config_dir: Option<&std::path::Path>,
 ) -> Result<(McpRuntime, GovernanceSettings), String> {
-    // Use the unified datatab.db path for audit service regardless of config_dir.
-    let datatab_db_path = storage_paths::datatab_db_path()
-        .map_err(|e| error_messages::config_error("resolve unified datatab.db path", None, e))?;
+    let (repo, store, writer) = storage_runtime
+        .audit_and_pending_executions()
+        .map_err(|e| {
+            error_messages::config_error(
+                "initialize audit database",
+                Some(storage_runtime.datatab_db_path()),
+                e,
+            )
+        })?;
 
-    let audit_service = datatab_audit::AuditService::new_sqlite(&datatab_db_path).map_err(|e| {
-        error_messages::config_error("initialize audit database", Some(&datatab_db_path), e)
-    })?;
+    let audit_service = datatab_audit::AuditService::from_repository(
+        repo,
+        storage_runtime.datatab_db_path().to_path_buf(),
+    )
+    .with_decision_writer(writer);
 
-    let mut runtime = McpRuntime::new(audit_service, pending_execution_store(storage_runtime));
+    let mut runtime = McpRuntime::new(audit_service, Box::new(store));
 
-    // Pass config_dir for CLI compatibility only; governance state is read from SQLite.
-    let governance_settings = load_governance_into_runtime(&mut runtime, config_dir)?;
+    let governance_settings = load_governance_into_runtime(&mut runtime, storage_runtime)?;
 
     // Drain startup events — governance load is not observable to callers.
     runtime.drain_events();
 
     Ok((runtime, governance_settings))
-}
-
-/// The pending execution queue shared with the DataTab app through
-/// `datatab.db`, so a call a policy sends to approval shows up in the app's
-/// Pending Approvals and an approval given there reaches this server.
-fn pending_execution_store(
-    storage_runtime: &StorageRuntime,
-) -> Box<dyn datatab_approval::PendingExecutionStore> {
-    match storage_runtime.pending_executions() {
-        Ok(store) => Box::new(store),
-        Err(error) => {
-            log::error!(
-                "Failed to open the shared pending executions store; calls that need \
-                 approval will be queued in memory and cannot be approved from the app: {error}"
-            );
-            Box::new(datatab_approval::InMemoryPendingExecutionStore::default())
-        }
-    }
 }
 
 fn validate_client_id(
@@ -493,7 +480,7 @@ fn apply_governance_settings(
 
 fn load_governance_into_runtime(
     runtime: &mut McpRuntime,
-    config_dir: Option<&std::path::Path>,
+    storage_runtime: &StorageRuntime,
 ) -> Result<GovernanceSettings, String> {
     for role in builtin_roles() {
         runtime
@@ -507,22 +494,13 @@ fn load_governance_into_runtime(
             .map_err(|e| format!("failed to load built-in policy: {e}"))?;
     }
 
-    let governance = load_governance_settings(config_dir)?;
+    let governance = load_governance_settings(storage_runtime)?;
 
     apply_governance_settings(runtime, &governance)?;
 
     create_global_assignments(runtime)?;
 
     Ok(governance)
-}
-
-fn open_config_db(_config_dir: Option<&std::path::Path>) -> Result<rusqlite::Connection, String> {
-    // Always use the unified datatab.db for governance settings.
-    let path = storage_paths::datatab_db_path()
-        .map_err(|e| format!("Failed to resolve unified datatab.db path: {}", e))?;
-
-    storage_sqlite::open_database(&path)
-        .map_err(|e| error_messages::config_error("open unified database", Some(&path), e))
 }
 
 fn open_storage_runtime() -> Result<StorageRuntime, String> {
@@ -1332,11 +1310,9 @@ fn default_db_config_for_kind(kind: datatab_core::DbKind) -> Option<datatab_core
 }
 
 fn load_governance_settings(
-    config_dir: Option<&std::path::Path>,
+    storage_runtime: &StorageRuntime,
 ) -> Result<GovernanceSettings, String> {
-    let conn = open_config_db(config_dir)?;
-    #[allow(clippy::arc_with_non_send_sync)]
-    let repo = GovernanceSettingsRepository::new(Arc::new(conn));
+    let repo = GovernanceSettingsRepository::new(storage_runtime.datatab_db());
 
     // Load governance settings (mcp_enabled_by_default)
     let dto = repo
@@ -1943,6 +1919,32 @@ mod tests {
         let runtime =
             StorageRuntime::for_path(temp_dir.path().join("datatab.db")).expect("runtime");
         (temp_dir, runtime)
+    }
+
+    /// The MCP server reads governance from the storage runtime it was given.
+    /// Resolving the default data folder here opens a second, empty
+    /// `datatab.db` when a test runs with a temporary runtime.
+    #[test]
+    fn build_runtime_reads_governance_from_the_runtime_it_was_given() {
+        use datatab_storage::repositories::governance_settings::GovernanceSettingsDto;
+
+        let (_temp_dir, runtime) = temp_runtime();
+        runtime
+            .governance_settings()
+            .upsert(&GovernanceSettingsDto {
+                id: 1,
+                mcp_enabled_by_default: 1,
+                updated_at: String::new(),
+            })
+            .expect("seed governance settings");
+
+        let (_runtime, governance) = build_runtime(&runtime).expect("build runtime");
+
+        assert!(
+            governance.mcp_enabled_by_default,
+            "build_runtime read the default data folder instead of {}",
+            runtime.datatab_db_path().display()
+        );
     }
 
     fn insert_profile(runtime: &StorageRuntime, name: &str) -> uuid::Uuid {

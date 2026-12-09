@@ -1,0 +1,363 @@
+diff --git a/src/input/base/element.rs b/src/input/base/element.rs
+index 7c9ae40..4a096e3 100644
+--- a/src/input/base/element.rs
++++ b/src/input/base/element.rs
+@@ -4085,6 +4085,145 @@ mod tests {
+         assert_eq!(displayed_line_number(10_000_000), 9_999_999);
+     }
+ 
++    struct FieldHarness(Entity<crate::input::InputState>);
++
++    impl Render for FieldHarness {
++        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
++            div().size_full().child(self.0.clone())
++        }
++    }
++
++    fn decoration_field(
++        cx: &mut TestAppContext,
++        text: &str,
++        masked: bool,
++    ) -> (
++        Entity<crate::input::InputState>,
++        gpui::WindowHandle<FieldHarness>,
++    ) {
++        cx.update(crate::init);
++        let mut field = None;
++        let window = cx.open_window(size(px(240.), px(40.)), |window, cx| {
++            let state = cx.new(|cx| {
++                crate::input::InputState::new(window, cx)
++                    .masked(masked)
++                    .default_value(text)
++            });
++            field = Some(state.clone());
++            FieldHarness(state)
++        });
++        (field.unwrap(), window)
++    }
++
++    /// The styles the single-line field turns into text runs this frame.
++    fn field_styles(
++        field: &Entity<crate::input::InputState>,
++        window: &mut Window,
++        cx: &mut App,
++    ) -> Option<Vec<(Range<usize>, HighlightStyle)>> {
++        window.draw(cx).clear(cx);
++        let len = field.read(cx).text.len();
++        TextElement::new(field.clone()).highlight_lines(&[0], px(0.), 0..len, cx)
++    }
++
++    fn reference_style() -> HighlightStyle {
++        HighlightStyle {
++            color: Some(gpui::red()),
++            background_color: Some(gpui::blue()),
++            underline: Some(gpui::UnderlineStyle {
++                thickness: px(1.),
++                color: Some(gpui::green()),
++                wavy: false,
++            }),
++            ..Default::default()
++        }
++    }
++
++    fn styled_ranges(styles: &[(Range<usize>, HighlightStyle)]) -> Vec<Range<usize>> {
++        styles
++            .iter()
++            .filter(|(_, style)| *style == reference_style())
++            .map(|(range, _)| range.clone())
++            .collect()
++    }
++
++    #[gpui::test]
++    fn single_line_decorations_style_runs_while_editing_and_follow_edits(cx: &mut TestAppContext) {
++        let (field, window) = decoration_field(cx, "a {{x}} b", false);
++        let mut cx = VisualTestContext::from_window(window.into(), cx);
++        cx.update(|window, cx| {
++            let collection = field.update(cx, |state, cx| {
++                state.focus(window, cx);
++                state.create_decorations_collection(
++                    vec![crate::input::TextDecoration::new(2..7, reference_style())],
++                    cx,
++                )
++            });
++            let styles = field_styles(&field, window, cx).expect("decorated runs");
++            assert_eq!(styled_ranges(&styles), vec![2..7]);
++            assert_eq!(styles.first().map(|(range, _)| range.clone()), Some(0..2));
++            assert_eq!(styles.last().map(|(range, _)| range.clone()), Some(7..9));
++
++            let type_at = |offset: usize, text: &str, window: &mut Window, cx: &mut App| {
++                field.update(cx, |state, cx| {
++                    state.set_selected_range(offset..offset, cx);
++                    state.replace_text_in_range(None, text, window, cx);
++                });
++            };
++            // Before: the range shifts.
++            type_at(0, "XY", window, cx);
++            assert_eq!(collection.get_ranges(cx), vec![4..9]);
++            // Inside: the range grows.
++            type_at(6, "z", window, cx);
++            assert_eq!(collection.get_ranges(cx), vec![4..10]);
++            // At either edge: the range does not grow.
++            type_at(10, "!", window, cx);
++            type_at(4, "?", window, cx);
++            assert_eq!(collection.get_ranges(cx), vec![5..11]);
++            assert_eq!(field.read(cx).value(), "XYa ?{{zx}}! b");
++            let styles = field_styles(&field, window, cx).expect("decorated runs");
++            assert_eq!(styled_ranges(&styles), vec![5..11]);
++
++            collection.set(
++                vec![crate::input::TextDecoration::new(0..1, reference_style())],
++                cx,
++            );
++            let styles = field_styles(&field, window, cx).expect("decorated runs");
++            assert_eq!(styled_ranges(&styles), vec![0..1]);
++            collection.clear(cx);
++            assert_eq!(field_styles(&field, window, cx), None);
++        });
++    }
++
++    #[gpui::test]
++    fn single_line_decorations_are_not_drawn_while_masked(cx: &mut TestAppContext) {
++        let (field, window) = decoration_field(cx, "secret", true);
++        let mut cx = VisualTestContext::from_window(window.into(), cx);
++        cx.update(|window, cx| {
++            let collection = field.update(cx, |state, cx| {
++                state.create_decorations_collection(
++                    vec![crate::input::TextDecoration::new(0..3, reference_style())],
++                    cx,
++                )
++            });
++            assert_eq!(field_styles(&field, window, cx), None);
++            assert_eq!(collection.get_ranges(cx), vec![0..3]);
++
++            field.update(cx, |state, cx| state.set_masked(false, window, cx));
++            let styles = field_styles(&field, window, cx).expect("decorated runs");
++            assert_eq!(styled_ranges(&styles), vec![0..3]);
++        });
++    }
++
++    #[gpui::test]
++    fn single_line_field_without_decorations_keeps_plain_runs(cx: &mut TestAppContext) {
++        let (field, window) = decoration_field(cx, "plain {{x}}", false);
++        let mut cx = VisualTestContext::from_window(window.into(), cx);
++        cx.update(|window, cx| {
++            assert_eq!(field_styles(&field, window, cx), None);
++        });
++    }
++
+     struct DecorationHarness(Entity<EditorState>);
+ 
+     impl Render for DecorationHarness {
+diff --git a/src/input/base/kind.rs b/src/input/base/kind.rs
+index f3c7eff..2123cc3 100644
+--- a/src/input/base/kind.rs
++++ b/src/input/base/kind.rs
+@@ -334,11 +334,37 @@ pub trait InputModeKind: sealed::Sealed + Sized + 'static {
+ impl InputModeKind for InputMode {
+     const MULTI_LINE: bool = false;
+ 
+-    /// A single-line field needs nothing beyond the shared engine. Masking,
+-    /// validation and number stepping live there: together they are ~120 bytes
+-    /// and their access sites sit inside the shared edit path, so separating
+-    /// them would cost more in dispatch than it saves.
+-    type Extras = ();
++    /// Masking, validation and number stepping live in the shared engine:
++    /// together they are ~120 bytes and their access sites sit inside the
++    /// shared edit path, so separating them would cost more in dispatch than it
++    /// saves. Only host text decorations are kept here.
++    type Extras = FieldExtras;
++
++    fn reset_annotations(state: &mut InputBaseState<Self>) {
++        state.extras.decorations.clear();
++    }
++
++    fn adjust_annotations(
++        state: &mut InputBaseState<Self>,
++        range: &std::ops::Range<usize>,
++        new_len: usize,
++    ) {
++        state.extras.decorations.adjust_for_edit(range, new_len);
++    }
++}
++
++/// What a single-line field adds on top of the shared engine: the text
++/// decorations a host installs with
++/// [`InputBaseState::<InputMode>::create_decorations_collection`].
++#[derive(Default)]
++pub struct FieldExtras {
++    pub(crate) decorations: DecorationCollections,
++}
++
++impl InputExtras for FieldExtras {
++    fn decoration_layers(&self) -> Vec<&[TextDecoration]> {
++        self.decorations.iter().collect()
++    }
+ }
+ impl InputModeKind for TextareaMode {
+     const MULTI_LINE: bool = true;
+diff --git a/src/input/editor/decorations.rs b/src/input/editor/decorations.rs
+index e3965f0..99c9939 100644
+--- a/src/input/editor/decorations.rs
++++ b/src/input/editor/decorations.rs
+@@ -1,4 +1,4 @@
+-use crate::input::EditorMode;
++use crate::input::{EditorMode, InputMode};
+ use std::{collections::BTreeMap, ops::Range};
+ 
+ use gpui::{App, Context, HighlightStyle, Hsla, WeakEntity};
+@@ -90,21 +90,65 @@ struct DecorationCollectionId(usize);
+ /// [`IEditorDecorationsCollection`](https://microsoft.github.io/monaco-editor/typedoc/interfaces/editor_editor_api.editor.IEditorDecorationsCollection.html).
+ #[derive(Clone, Debug)]
+ pub struct TextDecorationCollection {
+-    state: WeakEntity<InputBaseState<EditorMode>>,
++    owner: TextDecorationOwner,
+     id: DecorationCollectionId,
+ }
+ 
++/// The input a [`TextDecorationCollection`] belongs to. Code editors and
++/// single-line fields keep their own collections; the handle is one type so a
++/// host can style either without naming the mode.
++#[derive(Clone, Debug)]
++enum TextDecorationOwner {
++    Editor(WeakEntity<InputBaseState<EditorMode>>),
++    Field(WeakEntity<InputBaseState<InputMode>>),
++}
++
++impl TextDecorationCollection {
++    fn update(&self, cx: &mut App, f: impl FnOnce(&Rope, &mut DecorationCollections) -> bool) {
++        // A dropped input leaves nothing to decorate, so the update is a no-op.
++        let _updated = match &self.owner {
++            TextDecorationOwner::Editor(state) => state.update(cx, |state, cx| {
++                if f(&state.text, &mut state.extras.decorations) {
++                    cx.notify();
++                }
++            }),
++            TextDecorationOwner::Field(state) => state.update(cx, |state, cx| {
++                if f(&state.text, &mut state.extras.decorations) {
++                    cx.notify();
++                }
++            }),
++        };
++    }
++
++    fn ranges(&self, cx: &App) -> Vec<Range<usize>> {
++        let collect = |collections: &DecorationCollections| {
++            collections
++                .get(self.id)
++                .unwrap_or_default()
++                .iter()
++                .map(|decoration| decoration.range.clone())
++                .collect()
++        };
++        match &self.owner {
++            TextDecorationOwner::Editor(state) => {
++                state.read_with(cx, |state, _| collect(&state.extras.decorations))
++            }
++            TextDecorationOwner::Field(state) => {
++                state.read_with(cx, |state, _| collect(&state.extras.decorations))
++            }
++        }
++        .unwrap_or_default()
++    }
++}
++
+ impl TextDecorationCollection {
+     /// Replace all decorations in this collection.
+     ///
+     /// This corresponds to Monaco's
+     /// [`IEditorDecorationsCollection.set`](https://microsoft.github.io/monaco-editor/typedoc/interfaces/editor_editor_api.editor.IEditorDecorationsCollection.html#set).
+     pub fn set(&self, decorations: Vec<TextDecoration>, cx: &mut App) {
+-        let _ = self.state.update(cx, |state, cx| {
+-            let decorations = normalize(&state.text, decorations);
+-            if state.extras.decorations.set(self.id, decorations) {
+-                cx.notify();
+-            }
++        self.update(cx, |text, collections| {
++            collections.set(self.id, normalize(text, decorations))
+         });
+     }
+ 
+@@ -113,11 +157,8 @@ impl TextDecorationCollection {
+     /// This corresponds to Monaco's
+     /// [`IEditorDecorationsCollection.append`](https://microsoft.github.io/monaco-editor/typedoc/interfaces/editor_editor_api.editor.IEditorDecorationsCollection.html#append).
+     pub fn append(&self, decorations: Vec<TextDecoration>, cx: &mut App) {
+-        let _ = self.state.update(cx, |state, cx| {
+-            let decorations = normalize(&state.text, decorations);
+-            if state.extras.decorations.append(self.id, decorations) {
+-                cx.notify();
+-            }
++        self.update(cx, |text, collections| {
++            collections.append(self.id, normalize(text, decorations))
+         });
+     }
+ 
+@@ -134,18 +175,7 @@ impl TextDecorationCollection {
+     /// This corresponds to Monaco's
+     /// [`IEditorDecorationsCollection.getRanges`](https://microsoft.github.io/monaco-editor/typedoc/interfaces/editor_editor_api.editor.IEditorDecorationsCollection.html#getRanges).
+     pub fn get_ranges(&self, cx: &App) -> Vec<Range<usize>> {
+-        self.state
+-            .read_with(cx, |state, _| {
+-                state
+-                    .extras
+-                    .decorations
+-                    .get(self.id)
+-                    .unwrap_or_default()
+-                    .iter()
+-                    .map(|decoration| decoration.range.clone())
+-                    .collect()
+-            })
+-            .unwrap_or_default()
++        self.ranges(cx)
+     }
+ }
+ 
+@@ -548,7 +578,34 @@ impl InputBaseState<EditorMode> {
+         let id = self.extras.decorations.create(decorations);
+         cx.notify();
+         TextDecorationCollection {
+-            state: cx.entity().downgrade(),
++            owner: TextDecorationOwner::Editor(cx.entity().downgrade()),
++            id,
++        }
++    }
++}
++
++impl InputBaseState<InputMode> {
++    /// Create an independently managed collection of text decorations for a
++    /// single-line field.
++    ///
++    /// The same contract as the code editor's
++    /// [`InputBaseState::<EditorMode>::create_decorations_collection`]: ranges
++    /// are UTF-8 byte offsets into [`Self::value`], follow edits, do not grow
++    /// when typing at an edge, and are not rendered while the field is masked.
++    /// The styles are drawn while the field is being edited as well as at rest.
++    /// Replacing the whole value with [`Self::set_value`] transforms the ranges
++    /// as one edit, which usually removes them; set them again afterwards.
++    /// A mask pattern that rewrites the text clears every collection.
++    pub fn create_decorations_collection(
++        &mut self,
++        decorations: Vec<TextDecoration>,
++        cx: &mut Context<Self>,
++    ) -> TextDecorationCollection {
++        let decorations = normalize(&self.text, decorations);
++        let id = self.extras.decorations.create(decorations);
++        cx.notify();
++        TextDecorationCollection {
++            owner: TextDecorationOwner::Field(cx.entity().downgrade()),
+             id,
+         }
+     }
+diff --git a/src/input/mod.rs b/src/input/mod.rs
+index d1dd58e..1237308 100644
+--- a/src/input/mod.rs
++++ b/src/input/mod.rs
+@@ -99,7 +99,8 @@ pub use highlighting::{
+ pub use indent::TabSize;
+ pub use input::{Input, InputState};
+ pub use kind::{
+-    EditorExtras, EditorMode, InputExtras, InputMode, InputModeKind, MultiLineMode, TextareaMode,
++    EditorExtras, EditorMode, FieldExtras, InputExtras, InputMode, InputModeKind, MultiLineMode,
++    TextareaMode,
+ };
+ pub(crate) use language::EditorLanguage;
+ pub use language::{LanguageProvider, set_language_config, set_language_provider};

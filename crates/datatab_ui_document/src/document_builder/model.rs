@@ -173,8 +173,8 @@ impl BuilderDraft {
         }
     }
 
-    pub(crate) fn value_syntax(&self) -> ValueSyntax {
-        self.syntax
+    pub(crate) fn value_syntax(&self) -> &ValueSyntax {
+        &self.syntax
     }
 
     #[cfg(test)]
@@ -269,7 +269,7 @@ impl BuilderDraft {
             (DocumentValue::Bool(flag), ValueEditor::Toggle) => Operand::Toggle(*flag),
             (DocumentValue::List(items), ValueEditor::Chips(_)) => Operand::Chips(items.clone()),
             (value, _) => Operand::Text {
-                text: format_value(value, kind, self.syntax),
+                text: format_value(value, kind, &self.syntax, &condition.path),
                 value: Ok(value.clone()),
             },
         };
@@ -395,6 +395,14 @@ impl BuilderDraft {
         scope_in_group(&self.filter, id, "")
     }
 
+    /// Full field path of a condition: its scope in an `ElemMatch` body
+    /// joined onto its own path.
+    fn condition_field_path(&self, id: NodeId) -> Option<String> {
+        let condition = self.condition(id)?;
+        let scope = self.condition_scope(id)?;
+        Some(join_field_path(&scope, &condition.path))
+    }
+
     /// Conditions on the document itself, nested groups included and the
     /// sub-conditions of an `ElemMatch` left out.
     pub(crate) fn condition_count(&self) -> usize {
@@ -500,7 +508,10 @@ impl BuilderDraft {
 
     /// Reads typed text as the condition's value.
     pub(crate) fn set_text(&mut self, id: NodeId, text: &str) -> bool {
-        let syntax = self.syntax;
+        let Some(field_path) = self.condition_field_path(id) else {
+            return false;
+        };
+        let syntax = self.syntax.clone();
         let Some(condition) = self.condition_mut(id) else {
             return false;
         };
@@ -512,7 +523,7 @@ impl BuilderDraft {
                 value,
             } => {
                 *current = text.to_string();
-                *value = read_text(editor, text, syntax);
+                *value = read_text(editor, text, &syntax, &field_path);
                 true
             }
             _ => false,
@@ -548,7 +559,10 @@ impl BuilderDraft {
 
     /// Adds a typed chip to a list operand.
     pub(crate) fn add_chip(&mut self, id: NodeId, text: &str) -> Result<(), ValueProblem> {
-        let syntax = self.syntax;
+        let Some(field_path) = self.condition_field_path(id) else {
+            return Err(ValueProblem::Empty);
+        };
+        let syntax = self.syntax.clone();
         let Some(condition) = self.condition_mut(id) else {
             return Err(ValueProblem::Empty);
         };
@@ -558,7 +572,7 @@ impl BuilderDraft {
             return Err(ValueProblem::Empty);
         };
 
-        let value = parse_scalar(kind, text, syntax)?;
+        let value = parse_scalar(kind, text, &syntax, &field_path)?;
         items.push(value);
         Ok(())
     }
@@ -583,6 +597,9 @@ impl BuilderDraft {
     /// Converts a condition's operand to the shape its editor needs, keeping
     /// what it can of the old one.
     fn reshape_operand(&mut self, id: NodeId) {
+        let Some(field_path) = self.condition_field_path(id) else {
+            return;
+        };
         let Some(condition) = self.condition(id) else {
             return;
         };
@@ -590,7 +607,7 @@ impl BuilderDraft {
         let editor = condition.editor();
         let kind = condition.kind;
         let current = condition.operand.clone();
-        let syntax = self.syntax;
+        let syntax = self.syntax.clone();
 
         let reshaped = match (editor, current) {
             (ValueEditor::Nested, Operand::Nested(body)) => Operand::Nested(body),
@@ -611,41 +628,43 @@ impl BuilderDraft {
             (ValueEditor::Chips(_), Operand::Chips(items)) => {
                 let text = items
                     .iter()
-                    .map(|item| format_value(item, kind, syntax))
+                    .map(|item| format_value(item, kind, &syntax, &field_path))
                     .collect::<Vec<_>>();
                 Operand::Chips(
                     text.iter()
-                        .filter_map(|text| parse_scalar(kind, text, syntax).ok())
+                        .filter_map(|text| parse_scalar(kind, text, &syntax, &field_path).ok())
                         .collect(),
                 )
             }
-            (ValueEditor::Chips(_), Operand::Text { text, .. }) => {
-                Operand::Chips(parse_scalar(kind, &text, syntax).into_iter().collect())
-            }
+            (ValueEditor::Chips(_), Operand::Text { text, .. }) => Operand::Chips(
+                parse_scalar(kind, &text, &syntax, &field_path)
+                    .into_iter()
+                    .collect(),
+            ),
             (ValueEditor::Chips(_), _) => Operand::Chips(Vec::new()),
             (editor, Operand::Text { text, .. }) => Operand::Text {
-                value: read_text(editor, &text, syntax),
+                value: read_text(editor, &text, &syntax, &field_path),
                 text,
             },
             (editor, Operand::Chips(items)) => {
                 let text = items
                     .first()
-                    .map(|item| format_value(item, kind, syntax))
+                    .map(|item| format_value(item, kind, &syntax, &field_path))
                     .unwrap_or_default();
                 Operand::Text {
-                    value: read_text(editor, &text, syntax),
+                    value: read_text(editor, &text, &syntax, &field_path),
                     text,
                 }
             }
             (editor, Operand::Toggle(flag)) => {
                 let text = flag.to_string();
                 Operand::Text {
-                    value: read_text(editor, &text, syntax),
+                    value: read_text(editor, &text, &syntax, &field_path),
                     text,
                 }
             }
             (editor, Operand::Nested(_)) => Operand::Text {
-                value: read_text(editor, "", syntax),
+                value: read_text(editor, "", &syntax, &field_path),
                 text: String::new(),
             },
         };
@@ -924,14 +943,15 @@ fn empty_condition(id: NodeId) -> ConditionDraft {
 fn read_text(
     editor: ValueEditor,
     text: &str,
-    syntax: ValueSyntax,
+    syntax: &ValueSyntax,
+    field_path: &str,
 ) -> Result<DocumentValue, ValueProblem> {
     match editor {
-        ValueEditor::Scalar(kind) => parse_scalar(kind, text, syntax),
+        ValueEditor::Scalar(kind) => parse_scalar(kind, text, syntax, field_path),
         ValueEditor::Pattern => parse_pattern(text),
         ValueEditor::Count => parse_count(text),
-        ValueEditor::Toggle => parse_scalar(ScalarKind::Bool, text, syntax),
-        ValueEditor::Chips(kind) => parse_scalar(kind, text, syntax),
+        ValueEditor::Toggle => parse_scalar(ScalarKind::Bool, text, syntax, field_path),
+        ValueEditor::Chips(kind) => parse_scalar(kind, text, syntax, field_path),
         ValueEditor::Nested => Err(ValueProblem::Empty),
     }
 }
@@ -1122,6 +1142,16 @@ fn remove_from_group(group: &mut GroupDraft, id: NodeId) -> bool {
         }) => remove_from_group(body, id),
         NodeDraft::Condition(_) => false,
     })
+}
+
+/// A condition's own path inside the scope of the `ElemMatch` bodies it sits
+/// in; the scope itself when the condition tests the element.
+fn join_field_path(scope: &str, path: &str) -> String {
+    match (scope.is_empty(), path.is_empty()) {
+        (true, _) => path.to_string(),
+        (false, true) => scope.to_string(),
+        (false, false) => format!("{scope}.{path}"),
+    }
 }
 
 fn scope_in_group(group: &GroupDraft, id: NodeId, scope: &str) -> Option<String> {

@@ -275,13 +275,14 @@ impl DataGridPanel {
                     };
                     let spec_json = serde_json::to_value(&spec).unwrap_or_default();
                     let connection_id = profile_id.to_string();
-                    let enqueue_result = self.app_state.update(cx, |app, _| {
-                        app.request_mcp_execution(
+                    let enqueue_result = self.app_state.update(cx, |app, cx| {
+                        app.request_mcp_execution_and_emit(
                             "user".to_string(),
                             connection_id,
                             "mutation.run".to_string(),
                             classification,
                             spec_json,
+                            cx,
                         )
                     });
                     match enqueue_result {
@@ -426,13 +427,14 @@ impl DataGridPanel {
             };
             let spec_json = serde_json::to_value(&pending.spec).unwrap_or_default();
             let connection_id = pending.profile_id.to_string();
-            let enqueue_result = self.app_state.update(cx, |app, _| {
-                app.request_mcp_execution(
+            let enqueue_result = self.app_state.update(cx, |app, cx| {
+                app.request_mcp_execution_and_emit(
                     "user".to_string(),
                     connection_id,
                     "mutation.run".to_string(),
                     classification,
                     spec_json,
+                    cx,
                 )
             });
             match enqueue_result {

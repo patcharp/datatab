@@ -175,6 +175,32 @@ impl DocumentBuilderPanel {
         self.rail.menu_is_open()
     }
 
+    /// Puts the rail cursor on a row and field, so the highlight follows a
+    /// pointer click or the condition a button adds.
+    pub(crate) fn place_rail_cursor(
+        &mut self,
+        row: &str,
+        field: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let rows = self.rail_rows(cx);
+        self.rail.place_on(&rows, row, field);
+        cx.notify();
+    }
+
+    /// [`Self::place_rail_cursor`] and the keyboard with it, for a pointer
+    /// click inside the rail that is not on a text field.
+    pub(crate) fn focus_rail_cursor(
+        &mut self,
+        row: &str,
+        field: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_handle(cx).focus(window, cx);
+        self.place_rail_cursor(row, field, cx);
+    }
+
     /// Id of the row the keyboard cursor is on, once a key moved it.
     #[cfg(test)]
     pub(crate) fn rail_cursor_for_test(&self) -> Option<String> {

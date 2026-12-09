@@ -64,7 +64,7 @@ struct SecondaryTitle;
 impl Render for SecondaryTitle {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         use gpui::ParentElement;
-        div().children(super::render_shell_title_bar(window, cx, "Settings"))
+        div().children(super::render_shell_title_bar(window, cx, "Settings", None))
     }
 }
 

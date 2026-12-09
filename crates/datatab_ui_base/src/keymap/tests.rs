@@ -423,13 +423,13 @@ fn panel_letters_are_typed_in_a_focused_field() {
         let mut gated = 0;
 
         for letter in 'a'..='z' {
-            let keys = letter.to_string();
-            let Some(in_panel) = top_action(&keymap, &keys, &panel) else {
+            let keys: &'static str = letter.to_string().leak();
+            let Some(in_panel) = top_action(&keymap, keys, &panel) else {
                 continue;
             };
 
             gated += 1;
-            let in_field = top_action(&keymap, &keys, &field);
+            let in_field = top_action(&keymap, keys, &field);
             assert!(
                 in_field
                     .as_ref()
@@ -793,7 +793,7 @@ fn native_keymap() -> gpui::Keymap {
     keymap
 }
 
-fn parse_keys(text: &str) -> Vec<Keystroke> {
+fn parse_keys(text: &'static str) -> Vec<Keystroke> {
     text.split(' ')
         .map(|keystroke| Keystroke::parse(keystroke).expect("valid keystroke"))
         .collect()
@@ -810,7 +810,11 @@ fn element_stack(root: KeyContext, elements: &[&str]) -> Vec<KeyContext> {
 }
 
 /// The action the top-ranked binding of `keys` runs in `stack`.
-fn top_action(keymap: &gpui::Keymap, keys: &str, stack: &[KeyContext]) -> Option<Box<dyn Action>> {
+fn top_action(
+    keymap: &gpui::Keymap,
+    keys: &'static str,
+    stack: &[KeyContext],
+) -> Option<Box<dyn Action>> {
     let (matches, _pending) = keymap.bindings_for_input(&parse_keys(keys), stack);
     matches
         .first()
@@ -874,10 +878,10 @@ fn every_root_default_resolves_to_the_same_command_natively() {
         let roots = roots_reported_for(*context);
 
         for (keys, command, _) in default_keymap().bindings_for_context(*context) {
-            let typed = gpui_keystrokes(&keys);
+            let typed: &'static str = gpui_keystrokes(&keys).leak();
             let actions: Vec<Box<dyn Action>> = roots
                 .iter()
-                .filter_map(|root| top_action(&keymap, &typed, std::slice::from_ref(root)))
+                .filter_map(|root| top_action(&keymap, typed, std::slice::from_ref(root)))
                 .collect();
 
             assert!(
@@ -903,24 +907,25 @@ fn every_root_default_resolves_to_the_same_command_natively() {
 #[test]
 fn global_bindings_stop_at_capturing_contexts_and_modals() {
     let keymap = native_keymap();
-    let palette = gpui_keystrokes(
+    let palette: &'static str = gpui_keystrokes(
         default_keymap()
             .keys_for_command(ContextId::Global, Command::ToggleCommandPalette)
             .expect("the palette has a default shortcut"),
-    );
+    )
+    .leak();
 
     let editor = root_key_context(WORKSPACE_KEY_CONTEXT, ContextId::Editor, &[]);
     assert!(
-        top_action(&keymap, &palette, std::slice::from_ref(&editor))
+        top_action(&keymap, palette, std::slice::from_ref(&editor))
             .is_some_and(|action| runs_command(action.as_ref(), Command::ToggleCommandPalette))
     );
 
     let confirm = root_key_context(WORKSPACE_KEY_CONTEXT, ContextId::ConfirmModal, &[]);
-    assert!(top_action(&keymap, &palette, &[confirm]).is_none());
+    assert!(top_action(&keymap, palette, &[confirm]).is_none());
 
     let inside_modal = element_stack(editor, &["Modal"]);
     assert!(
-        top_action(&keymap, &palette, &inside_modal).is_none(),
+        top_action(&keymap, palette, &inside_modal).is_none(),
         "the panels behind an open modal do not see the keys"
     );
 }
@@ -1575,18 +1580,14 @@ fn code_editor_inputs_move_focus_with_ctrl_h_j_k() {
 fn run_query_wins_over_the_inputs_own_primary_enter() {
     gpui::actions!(datatab_test_only, [PriorEnterBinding]);
 
-    let mut keymap = gpui::Keymap::default();
-    keymap.add_bindings([KeyBinding::new(
-        "secondary-enter",
-        PriorEnterBinding,
-        Some("Input"),
-    )]);
-    keymap.add_bindings(keymap_keybindings());
-
     #[cfg(target_os = "macos")]
     let run = "cmd-enter";
     #[cfg(not(target_os = "macos"))]
     let run = "ctrl-enter";
+
+    let mut keymap = gpui::Keymap::default();
+    keymap.add_bindings([KeyBinding::new(run, PriorEnterBinding, Some("Input"))]);
+    keymap.add_bindings(keymap_keybindings());
 
     let stack = element_stack(
         root_key_context(WORKSPACE_KEY_CONTEXT, ContextId::Editor, &[]),
@@ -2979,8 +2980,9 @@ fn default_leader_sequences_run_their_commands_where_the_leader_is_active() {
         ("l", Command::NextPanelTab),
         ("p", Command::ToggleCommandPalette),
     ] {
-        let action = top_action(&keymap, &format!("space {key}"), &stack)
-            .unwrap_or_else(|| panic!("`space {key}` is bound"));
+        let chord: &'static str = format!("space {key}").leak();
+        let action =
+            top_action(&keymap, chord, &stack).unwrap_or_else(|| panic!("`space {key}` is bound"));
         assert!(
             runs_ahead_of_vim(action.as_ref(), command),
             "`space {key}` must run {command:?} ahead of Vim, got {}",

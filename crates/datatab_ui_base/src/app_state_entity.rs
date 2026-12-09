@@ -688,6 +688,40 @@ impl EventEmitter<crate::updates::UpdateDialogRequested> for AppStateEntity {}
 #[cfg(feature = "mcp")]
 impl EventEmitter<McpRuntimeEventRaised> for AppStateEntity {}
 
+#[cfg(feature = "mcp")]
+impl AppStateEntity {
+    /// Queues an in-app MCP execution and raises the runtime event and the
+    /// app-state change that make the status bar and notifications refresh
+    /// and repaint at once, as an in-app decision does.
+    pub fn request_mcp_execution_and_emit(
+        &mut self,
+        actor_id: String,
+        connection_id: String,
+        tool_id: String,
+        classification: datatab_core::ExecutionClassification,
+        payload: serde_json::Value,
+        cx: &mut gpui::Context<Self>,
+    ) -> Result<datatab_mcp::PendingExecutionSummary, String> {
+        let result = self.inner.request_mcp_execution(
+            actor_id,
+            connection_id,
+            tool_id,
+            classification,
+            payload,
+        );
+
+        if result.is_ok() {
+            for event in self.inner.drain_mcp_runtime_events() {
+                cx.emit(McpRuntimeEventRaised { event });
+            }
+
+            cx.emit(AppStateChanged);
+        }
+
+        result
+    }
+}
+
 // ============================================================================
 // AppStateGlobal — GPUI global wrapper for the AppStateEntity
 // ============================================================================

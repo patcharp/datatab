@@ -18,6 +18,7 @@ use std::rc::Rc;
 mod close_flush;
 mod connection_edit;
 mod document_focus;
+mod document_json_close;
 mod sidebar_seam;
 
 fn new_workspace(
@@ -618,6 +619,7 @@ fn dispatch_resolves_a_visible_unsaved_changes_modal(cx: &mut TestAppContext) {
                             name: "query.sql".to_string(),
                             summary: "1 pending change".to_string(),
                             action: CloseAction::Save,
+                            write_in_flight: false,
                         }],
                     },
                     cx,
@@ -1195,6 +1197,39 @@ fn the_status_tasks_chip_expands_the_tasks_panel(cx: &mut TestAppContext) {
     assert!(tasks_panel_rendered(window));
 }
 
+#[gpui::test]
+fn command_palette_scrim_click_closes_without_activating_tasks_chip(cx: &mut TestAppContext) {
+    let (workspace, _, window) = new_workspace(cx);
+    window.run_until_parked();
+    let chip = window
+        .debug_bounds("tasks-toggle")
+        .expect("tasks chip is laid out");
+    assert!(!tasks_expanded(window, &workspace));
+    window.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.toggle_command_palette(window, cx)
+        });
+    });
+    window.run_until_parked();
+    let panel = window
+        .debug_bounds("command-palette-container")
+        .expect("palette is laid out");
+    assert!(
+        !panel.contains(&chip.center()),
+        "chip must be outside the card"
+    );
+    window.simulate_click(chip.center(), gpui::Modifiers::none());
+    window.run_until_parked();
+    assert!(
+        !window.update(|_, cx| workspace.read(cx).command_palette.read(cx).is_visible()),
+        "scrim click closes the palette"
+    );
+    assert!(
+        !tasks_expanded(window, &workspace),
+        "scrim click must not activate the tasks chip"
+    );
+}
+
 /// Focus Background Tasks expands the collapsed panel so focus lands on
 /// something drawn.
 #[gpui::test]
@@ -1300,6 +1335,33 @@ fn the_sidebar_filter_keeps_the_letters_typed_into_it(cx: &mut TestAppContext) {
         "`q` typed in the filter does not switch the sidebar tab"
     );
     assert!(window.update(|window, cx| sidebar.read(cx).search_input_is_focused(window, cx)));
+}
+
+#[gpui::test]
+fn command_palette_overlay_and_panel_are_inside_the_window(cx: &mut TestAppContext) {
+    let (workspace, _, window) = new_workspace(cx);
+    window.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.toggle_command_palette(window, cx)
+        });
+    });
+    window.run_until_parked();
+
+    let viewport = window.update(|window, _| window.viewport_size());
+    for selector in ["command-palette-overlay", "command-palette-container"] {
+        let bounds = window
+            .debug_bounds(selector)
+            .expect("palette element is laid out");
+        assert!(
+            bounds.origin.x >= gpui::px(0.0)
+                && bounds.origin.y >= gpui::px(0.0)
+                && bounds.size.width > gpui::px(0.0)
+                && bounds.size.height > gpui::px(0.0)
+                && bounds.origin.x + bounds.size.width <= viewport.width
+                && bounds.origin.y + bounds.size.height <= viewport.height,
+            "{selector} bounds {bounds:?} must be inside viewport {viewport:?}"
+        );
+    }
 }
 
 /// The palette opens from the keyboard and Escape closes it.

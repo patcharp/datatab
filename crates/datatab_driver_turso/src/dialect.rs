@@ -101,6 +101,73 @@ pub(crate) fn escape_string(s: &str) -> String {
     s.replace('\'', "''")
 }
 
+/// NUL bytes per `char()` call. SQLite's default `SQLITE_MAX_FUNCTION_ARG` is
+/// 127, so a run folds into several calls well below that limit.
+const NULS_PER_CHAR_CALL: usize = 100;
+
+/// Renders text as a SQLite text expression.
+///
+/// SQLite and libSQL stop reading a statement at a NUL byte, so a value that
+/// holds one cannot travel as a single quoted literal: the statement would
+/// silently truncate at the NUL. Such a value is written as quoted segments
+/// joined with `char(0)`, and a long run of NULs folds into one `char(0, ...)`
+/// call, keeping the statement well inside SQLite's limit on function
+/// arguments. The segments are joined in a balanced tree, so a value with many
+/// text/NUL alternations stays inside SQLite's expression depth limit too.
+fn text_literal(s: &str) -> String {
+    if !s.contains('\0') {
+        return format!("'{}'", escape_string(s));
+    }
+
+    let mut terms = Vec::new();
+    let mut rest = s;
+    while let Some(index) = rest.find('\0') {
+        if index > 0 {
+            terms.push(format!("'{}'", escape_string(&rest[..index])));
+        }
+        let run = rest[index..].chars().take_while(|c| *c == '\0').count();
+        let mut remaining = run;
+        while remaining > 0 {
+            let count = remaining.min(NULS_PER_CHAR_CALL);
+            let mut call = String::from("char(");
+            for i in 0..count {
+                if i > 0 {
+                    call.push(',');
+                }
+                call.push('0');
+            }
+            call.push(')');
+            terms.push(call);
+            remaining -= count;
+        }
+        rest = &rest[index + run..];
+    }
+    if !rest.is_empty() {
+        terms.push(format!("'{}'", escape_string(rest)));
+    }
+
+    concatenate_balanced(terms)
+}
+
+/// Joins SQL expressions with `||` in a balanced tree. A flat chain would give
+/// SQLite a left-deep tree one level per segment, which overflows its expression
+/// depth limit on long alternating values.
+fn concatenate_balanced(mut terms: Vec<String>) -> String {
+    debug_assert!(!terms.is_empty(), "a text literal has at least one term");
+    while terms.len() > 1 {
+        let mut joined = Vec::with_capacity(terms.len().div_ceil(2));
+        let mut iter = terms.into_iter();
+        while let Some(left) = iter.next() {
+            match iter.next() {
+                Some(right) => joined.push(format!("({left} || {right})")),
+                None => joined.push(left),
+            }
+        }
+        terms = joined;
+    }
+    terms.pop().unwrap_or_default()
+}
+
 /// Renders a value as a SQLite literal for statements that inline values.
 pub(crate) fn value_to_literal(value: &Value) -> String {
     match value {
@@ -115,13 +182,13 @@ pub(crate) fn value_to_literal(value: &Value) -> String {
             }
         }
         Value::Decimal(s) => format!("'{}'", escape_string(s)),
-        Value::Text(s) => format!("'{}'", escape_string(s)),
-        Value::Json(s) => format!("'{}'", escape_string(s)),
+        Value::Text(s) => text_literal(s),
+        Value::Json(s) => text_literal(s),
         Value::Bytes(b) => format!("X'{}'", hex::encode(b)),
         Value::DateTime(dt) => format!("'{}'", dt.to_rfc3339()),
         Value::Date(d) => format!("'{}'", d.format("%Y-%m-%d")),
         Value::Time(t) => format!("'{}'", t.format("%H:%M:%S%.f")),
-        Value::ObjectId(id) => format!("'{}'", escape_string(id)),
+        Value::ObjectId(id) => text_literal(id),
         Value::Unsupported(_) => "NULL".to_string(),
         Value::Array(_) | Value::Document(_) => {
             format!("'{}'", escape_string(&value.to_json_string()))
@@ -192,7 +259,7 @@ pub(crate) fn kind_from_decltype(decl: Option<&str>) -> ColumnKind {
     {
         return ColumnKind::Float;
     }
-    if decl.contains("DATE") || decl.contains("TIME") || decl.contains("STAMP") {
+    if decl.contains("DATE") || decl.contains("STAMP") {
         return ColumnKind::Timestamp;
     }
     if decl.contains("CHAR") || decl.contains("TEXT") || decl.contains("CLOB") {
@@ -385,7 +452,24 @@ mod tests {
         assert_eq!(kind_from_decltype(Some("bigint")), ColumnKind::Integer);
         assert_eq!(kind_from_decltype(Some("REAL")), ColumnKind::Float);
         assert_eq!(kind_from_decltype(Some("DECIMAL(10,2)")), ColumnKind::Float);
+        assert_eq!(kind_from_decltype(Some("DATE")), ColumnKind::Timestamp);
         assert_eq!(kind_from_decltype(Some("DATETIME")), ColumnKind::Timestamp);
+        assert_eq!(kind_from_decltype(Some("TIMESTAMP")), ColumnKind::Timestamp);
+        assert_eq!(
+            kind_from_decltype(Some("TIMESTAMP(3)")),
+            ColumnKind::Timestamp
+        );
+        assert_eq!(
+            kind_from_decltype(Some("TIMESTAMP WITH TIME ZONE")),
+            ColumnKind::Timestamp
+        );
+        assert_eq!(kind_from_decltype(Some("TIME")), ColumnKind::Unknown);
+        assert_eq!(kind_from_decltype(Some("TIME(3)")), ColumnKind::Unknown);
+        assert_eq!(kind_from_decltype(Some("TIMETZ")), ColumnKind::Unknown);
+        assert_eq!(
+            kind_from_decltype(Some("TIME WITH TIME ZONE")),
+            ColumnKind::Unknown
+        );
         assert_eq!(kind_from_decltype(Some("VARCHAR(20)")), ColumnKind::Text);
         assert_eq!(kind_from_decltype(Some("BLOB")), ColumnKind::Unknown);
         assert_eq!(kind_from_decltype(Some("")), ColumnKind::Unknown);
@@ -436,10 +520,78 @@ mod tests {
 
     #[test]
     fn literals_escape_quotes_and_encode_bytes() {
+        assert_eq!(value_to_literal(&Value::Text("plain".into())), "'plain'");
         assert_eq!(value_to_literal(&Value::Text("it's".into())), "'it''s'");
         assert_eq!(value_to_literal(&Value::Bytes(vec![0xAB])), "X'ab'");
         assert_eq!(value_to_literal(&Value::Float(f64::INFINITY)), "NULL");
         assert_eq!(quote_ident("we\"ird"), "\"we\"\"ird\"");
+    }
+
+    fn sqlite_text_bytes(expression: &str) -> Vec<u8> {
+        let connection = rusqlite::Connection::open_in_memory().expect("open in-memory SQLite");
+        let mut statement = connection
+            .prepare(&format!("SELECT {expression}"))
+            .expect("prepare literal expression");
+        statement
+            .query_row([], |row| match row.get_ref(0)? {
+                rusqlite::types::ValueRef::Text(bytes) => Ok(bytes.to_vec()),
+                other => panic!("expected text, got {other:?}"),
+            })
+            .expect("read literal value")
+    }
+
+    #[test]
+    fn nul_bytes_round_trip_through_sqlite() {
+        let long_run = "\0".repeat(5_000);
+        let alternating = "x\0".repeat(2_000);
+        let cases = vec![
+            "a\0b".to_string(),
+            "\0leading".to_string(),
+            "trailing\0".to_string(),
+            "a\0\0b".to_string(),
+            "\0".to_string(),
+            "\0\0\0".to_string(),
+            "it's\0\"quoted\"".to_string(),
+            "héllo\0世界".to_string(),
+            long_run,
+            alternating,
+        ];
+
+        for text in cases {
+            let literal = value_to_literal(&Value::Text(text.clone()));
+            if text.contains('\0') {
+                assert!(
+                    literal.contains("char(0"),
+                    "literal must carry NULs: {literal}"
+                );
+            }
+            assert!(
+                !literal.contains('\0'),
+                "literal must not carry a raw NUL: {literal:?}"
+            );
+            assert_eq!(
+                sqlite_text_bytes(&literal),
+                text.as_bytes(),
+                "round-trip failed for {literal}"
+            );
+        }
+
+        for value in [Value::Json("a\0b".into()), Value::ObjectId("a\0b".into())] {
+            let literal = value_to_literal(&value);
+            assert!(
+                literal.contains("char(0"),
+                "literal must carry NULs: {literal}"
+            );
+            assert!(
+                !literal.contains('\0'),
+                "literal must not carry a raw NUL: {literal:?}"
+            );
+            assert_eq!(
+                sqlite_text_bytes(&literal),
+                b"a\0b",
+                "round-trip failed for {literal}"
+            );
+        }
     }
 
     #[test]

@@ -339,3 +339,8 @@ fn a_measured_segment_is_revealed_exactly(cx: &mut TestAppContext) {
     assert!(last.left() >= strip.left());
     assert!(last.right() <= strip.right() + px(0.5));
 }
+
+#[test]
+fn scroll_areas_do_not_bounce_by_default() {
+    assert!(!gpui_base::ScrollBounce::enabled_by_default());
+}

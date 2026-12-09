@@ -342,12 +342,8 @@ impl QueryBuilderPanel {
             return;
         }
 
-        let open_picker = || {
-            RailTarget::run(|this: &mut Self, _, cx| {
-                this.column_picker_open = !this.column_picker_open;
-                cx.notify();
-            })
-        };
+        let open_picker =
+            || RailTarget::run(|this: &mut Self, _, cx| this.toggle_column_picker(cx));
 
         for picked in &self.projection_rows {
             let alias = picked.source_alias.clone();

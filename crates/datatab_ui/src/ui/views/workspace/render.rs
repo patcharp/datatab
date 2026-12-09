@@ -719,7 +719,34 @@ impl Render for Workspace {
                                     .into_iter()
                                     .map(|panel| document_side_island(panel, cx)),
                             )
-                            .when(inspector_open, |body| body.child(inspector_entity.clone())),
+                            .when(inspector_open, |body| {
+                                // The inspector rail sits beside the document
+                                // island, not inside it, so the document
+                                // area's own handler never sees its clicks.
+                                // Record that the document owns the input
+                                // without moving the keyboard: the control the
+                                // click hit keeps it. Without this a field in
+                                // a builder rail stayed under the Sidebar key
+                                // context, and its letters ran sidebar
+                                // shortcuts (#642).
+                                body.child(
+                                    div()
+                                        .h_full()
+                                        .flex_shrink_0()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                if this.focus_target != FocusTarget::Document {
+                                                    this.mark_focus_target(
+                                                        FocusTarget::Document,
+                                                        cx,
+                                                    );
+                                                }
+                                            }),
+                                        )
+                                        .child(inspector_entity.clone()),
+                                )
+                            }),
                     )
                     .child(status_bar),
             )

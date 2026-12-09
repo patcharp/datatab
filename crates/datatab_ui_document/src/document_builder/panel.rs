@@ -5,7 +5,7 @@
 //! Aggregate mode the slots are left alone: the rail renders the pipeline
 //! and Run pipeline hands its text to the collection's Aggregate view.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use datatab_components::controls::InputEvent;
@@ -16,12 +16,13 @@ use datatab_core::{
     parse_aggregate_pipeline,
 };
 use gpui::{
-    App, AppContext, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable, Pixels,
-    Subscription, Window,
+    AnyWeakEntity, App, AppContext, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    Pixels, Subscription, Window,
 };
 use gpui_component::input::InputState;
 
 use super::catalog::FieldCatalog;
+use super::keyboard::row_id;
 use super::model::{AccumulatorOp, BuilderDraft, DraftProblem, NodeId, Operand};
 use super::sync::{SlotSync, SlotWrite};
 use super::values::{ScalarKind, ValueEditor, ValueProblem, ValueSyntax, operator_choices};
@@ -124,6 +125,10 @@ pub(crate) struct DocumentBuilderPanel {
     /// Texts to put into value inputs on the next render, which has the
     /// window `set_value` needs.
     pub(super) pending_texts: HashMap<NodeId, String>,
+    /// Inputs inside the rail that hold the keyboard, by weak handle. The
+    /// grid reports the builder's key context while any of them is focused,
+    /// however the keyboard got there (Ctrl+L or a pointer click).
+    focused_inputs: HashSet<AnyWeakEntity>,
     pub(super) limit_input: Entity<InputState>,
     pub(super) skip_input: Entity<InputState>,
     pub(super) limit_problem: bool,
@@ -144,6 +149,10 @@ pub(crate) struct DocumentBuilderPanel {
     pub(super) rail: datatab_components::composites::RailNav<DocumentBuilderPanel>,
     /// Where the cursor is drawn, taken at the start of each render.
     pub(super) rail_mark: datatab_components::composites::RailMark,
+    /// Whether the rail, or a control inside it, holds the keyboard. The grid
+    /// reports the builder's key context while this is true, including after
+    /// a pointer clicked a rail button rather than a text field (#642, #701).
+    rail_focused: bool,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -171,30 +180,69 @@ impl DocumentBuilderPanel {
             ))
         });
 
+        let focus_handle = cx.focus_handle();
+        let focus_in = cx.on_focus_in(&focus_handle, window, |this, _window, cx| {
+            if !this.rail_focused {
+                this.rail_focused = true;
+                cx.notify();
+            }
+        });
+        let focus_out = cx.on_focus_out(&focus_handle, window, |this, _event, _window, cx| {
+            if this.rail_focused {
+                this.rail_focused = false;
+                cx.notify();
+            }
+        });
+
         let subscriptions = vec![
-            cx.subscribe(&name_input, |_this, _input, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    cx.notify();
-                }
-            }),
-            cx.subscribe(&limit_input, |this, input, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    let text = input.read(cx).value().to_string();
-                    this.set_limit_text(&text, cx);
-                }
-            }),
-            cx.subscribe(&skip_input, |this, input, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    let text = input.read(cx).value().to_string();
-                    this.set_skip_text(&text, cx);
-                }
-            }),
+            focus_in,
+            focus_out,
+            cx.subscribe(
+                &name_input,
+                |this, input, event: &InputEvent, cx| match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::Focus => this.note_input_focus(&input, true, cx),
+                    InputEvent::Blur => this.note_input_focus(&input, false, cx),
+                    InputEvent::PressEnter { .. } => {}
+                },
+            ),
+            cx.subscribe(
+                &limit_input,
+                |this, input, event: &InputEvent, cx| match event {
+                    InputEvent::Change => {
+                        let text = input.read(cx).value().to_string();
+                        this.set_limit_text(&text, cx);
+                    }
+                    InputEvent::Focus => this.note_input_focus(&input, true, cx),
+                    InputEvent::Blur => this.note_input_focus(&input, false, cx),
+                    InputEvent::PressEnter { .. } => {}
+                },
+            ),
+            cx.subscribe(
+                &skip_input,
+                |this, input, event: &InputEvent, cx| match event {
+                    InputEvent::Change => {
+                        let text = input.read(cx).value().to_string();
+                        this.set_skip_text(&text, cx);
+                    }
+                    InputEvent::Focus => this.note_input_focus(&input, true, cx),
+                    InputEvent::Blur => this.note_input_focus(&input, false, cx),
+                    InputEvent::PressEnter { .. } => {}
+                },
+            ),
         ];
 
-        let value_syntax = connection
-            .document_query_codec()
-            .map(ValueSyntax::of)
-            .unwrap_or_default();
+        let value_syntax = match connection.document_query_codec() {
+            Some(codec) => {
+                let codec_connection = Arc::clone(&connection);
+                ValueSyntax::of(codec, move |path, text| {
+                    codec_connection
+                        .document_query_codec()
+                        .is_some_and(|codec| codec.text_runs_as_object_id(path, text))
+                })
+            }
+            None => ValueSyntax::default(),
+        };
 
         Self {
             connection,
@@ -216,6 +264,7 @@ impl DocumentBuilderPanel {
             value_inputs: HashMap::new(),
             operator_menu: None,
             pending_texts: HashMap::new(),
+            focused_inputs: HashSet::new(),
             limit_input,
             skip_input,
             limit_problem: false,
@@ -229,7 +278,8 @@ impl DocumentBuilderPanel {
             rail_bounds: None,
             rail: Default::default(),
             rail_mark: Default::default(),
-            focus_handle: cx.focus_handle(),
+            rail_focused: false,
+            focus_handle,
             _subscriptions: subscriptions,
         }
     }
@@ -248,6 +298,52 @@ impl DocumentBuilderPanel {
 
     // ---- state the grid reads --------------------------------------------
 
+    /// Records that `input`, one of the rail's text fields, gained or lost
+    /// the keyboard. The grid reports the builder's key context while any of
+    /// them holds it, so a click that focuses a field does not leave the
+    /// letters under the sidebar's shortcuts.
+    fn note_input_focus<E: 'static>(
+        &mut self,
+        input: &Entity<E>,
+        focused: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let weak = input.downgrade().into();
+        if focused {
+            self.focused_inputs.insert(weak);
+        } else {
+            self.focused_inputs.remove(&weak);
+        }
+        // A field removed while focused never sends its blur; a weak handle
+        // that no longer upgrades is not holding the keyboard.
+        self.focused_inputs
+            .retain(|input| input.upgrade().is_some());
+        cx.notify();
+    }
+
+    /// Forgets which field held the keyboard after a mode switch or a card
+    /// collapse hides it without a blur.
+    fn clear_input_focus(&mut self) {
+        self.focused_inputs.clear();
+    }
+
+    /// Whether one of the rail's text fields holds the keyboard.
+    pub(crate) fn text_input_has_focus(&self) -> bool {
+        self.focused_inputs
+            .iter()
+            .any(|input| input.upgrade().is_some())
+    }
+
+    /// Whether the rail or any control inside it holds the keyboard, with no
+    /// text field focused.
+    pub(crate) fn rail_has_focus(&self) -> bool {
+        self.rail_focused
+    }
+
+    pub(crate) fn focus_rail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_handle.focus(window, cx);
+    }
+
     #[cfg(test)]
     pub(crate) fn draft(&self) -> &BuilderDraft {
         &self.draft
@@ -256,6 +352,11 @@ impl DocumentBuilderPanel {
     #[cfg(test)]
     pub(crate) fn pipeline_text(&self) -> Option<String> {
         self.pipeline.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn value_input_for_test(&self, id: NodeId) -> Option<Entity<InputState>> {
+        self.value_inputs.get(&id).map(|input| input.state.clone())
     }
 
     pub(crate) fn skip(&self) -> Option<u64> {
@@ -683,6 +784,7 @@ impl DocumentBuilderPanel {
         self.picker = None;
         self.operator_menu = None;
         self.filter_expanded = false;
+        self.clear_input_focus();
         self.chip_problems.clear();
         self.pending_paging_texts = true;
         self.limit_problem = false;
@@ -738,14 +840,19 @@ impl DocumentBuilderPanel {
         self.picker = None;
         self.operator_menu = None;
         self.filter_expanded = false;
+        self.clear_input_focus();
         self.sweep_inputs();
         self.recompute(self.draft.mode == DocumentQueryMode::Find, cx);
         cx.emit(DocumentBuilderEvent::ModeChanged);
     }
 
-    /// Opens or closes the Filter card behind the `$match` summary.
+    /// Opens or closes the Filter card behind the `$match` summary. Closing
+    /// it hides the filter fields, which may still hold the keyboard.
     pub(crate) fn toggle_filter_expanded(&mut self, cx: &mut Context<Self>) {
         self.filter_expanded = !self.filter_expanded;
+        if !self.filter_expanded {
+            self.clear_input_focus();
+        }
         cx.notify();
     }
 
@@ -874,8 +981,9 @@ impl DocumentBuilderPanel {
     }
 
     pub(crate) fn add_condition(&mut self, group: NodeId, cx: &mut Context<Self>) {
-        if self.draft.add_condition(group).is_some() {
+        if let Some(id) = self.draft.add_condition(group) {
             self.edited(cx);
+            self.place_rail_cursor(&row_id::condition(id), None, cx);
         }
     }
 
@@ -1214,7 +1322,8 @@ impl DocumentBuilderPanel {
                         this.focus_handle.focus(window, cx);
                     }
                 }
-                InputEvent::Focus | InputEvent::Blur => {}
+                InputEvent::Focus => this.note_input_focus(input, true, cx),
+                InputEvent::Blur => this.note_input_focus(input, false, cx),
             },
         );
 
@@ -1384,7 +1493,8 @@ impl DocumentBuilderPanel {
                             InputEvent::PressEnter { .. } => {
                                 this.value_input_entered(id, &text, cx)
                             }
-                            InputEvent::Focus | InputEvent::Blur => {}
+                            InputEvent::Focus => this.note_input_focus(input, true, cx),
+                            InputEvent::Blur => this.note_input_focus(input, false, cx),
                         }
                     },
                 );
@@ -1440,7 +1550,8 @@ impl DocumentBuilderPanel {
                         this.set_accumulator_name(id, &text, cx);
                     }
                     InputEvent::PressEnter { .. } => this.request_run(cx),
-                    InputEvent::Focus | InputEvent::Blur => {}
+                    InputEvent::Focus => this.note_input_focus(input, true, cx),
+                    InputEvent::Blur => this.note_input_focus(input, false, cx),
                 },
             );
             self.accumulator_inputs.insert(

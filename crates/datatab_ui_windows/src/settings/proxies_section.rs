@@ -1,6 +1,7 @@
 use super::SettingsSection;
 use super::SettingsSectionId;
-use super::form_section::FormSection;
+use super::confirmation::{ConfirmAction, Confirmation};
+use super::form_section::{FormLoad, FormLoadFocus, FormSection, form_discard_confirmation};
 use super::layout;
 use super::proxies::ProxyFormNav;
 use super::section_trait::{SectionFocusEvent, SectionPortabilityEvent};
@@ -15,7 +16,6 @@ use datatab_ui_base::{AppStateChanged, AppStateEntity};
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::ActiveTheme;
-use gpui_component::dialog::{Dialog, DialogButtonProps};
 use uuid::Uuid;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -50,12 +50,6 @@ pub(super) enum ProxyFormField {
     DeleteButton,
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum PendingProxyAction {
-    ClearForm,
-    EditIndex(usize),
-}
-
 pub(super) struct ProxiesSection {
     pub(super) app_state: Entity<AppStateEntity>,
     pub(super) editing_proxy_id: Option<Uuid>,
@@ -77,7 +71,7 @@ pub(super) struct ProxiesSection {
     pub(super) content_focused: bool,
     pub(super) switching_input: bool,
     pub(super) pending_delete_proxy_id: Option<Uuid>,
-    pub(super) pending_discard_action: Option<PendingProxyAction>,
+    pub(super) pending_form_load: Option<FormLoad<Uuid>>,
     pub(super) pending_sync_from_app_state: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -215,7 +209,7 @@ impl ProxiesSection {
             content_focused: false,
             switching_input: false,
             pending_delete_proxy_id: None,
-            pending_discard_action: None,
+            pending_form_load: None,
             pending_sync_from_app_state: false,
             _subscriptions: vec![
                 subscription,
@@ -473,7 +467,7 @@ impl ProxiesSection {
                 .icon(AppIcon::Plus)
                 .focused(is_new_button_focused)
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.request_proxy_action(PendingProxyAction::ClearForm, window, cx);
+                    this.request_form_load(FormLoad::new_form(FormLoadFocus::Form), window, cx);
                 }))
                 .into_any_element(),
             Button::new(
@@ -518,9 +512,11 @@ impl ProxiesSection {
                     cx,
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.request_proxy_action(PendingProxyAction::EditIndex(idx), window, cx);
-                    this.proxy_focus = ProxyFocus::Form;
-                    this.proxy_form_field = ProxyFormField::Name;
+                    this.request_form_load(
+                        FormLoad::entry(proxy_id, FormLoadFocus::Form),
+                        window,
+                        cx,
+                    );
                 }))
                 .into_any_element()
             })
@@ -532,7 +528,13 @@ impl ProxiesSection {
             div().flex().flex_col().children(rows).into_any_element()
         };
 
-        layout::master_list_panel("proxy-list", toolbar, body, cx)
+        layout::master_list_panel(
+            "proxy-list",
+            toolbar,
+            body,
+            cx.listener(|this, _, window, cx| this.focus_list_on_press(window, cx)),
+            cx,
+        )
     }
 
     fn render_proxy_form(
@@ -707,6 +709,55 @@ fn proxy_field_id(field: ProxyFormField) -> &'static str {
 impl FormSection for ProxiesSection {
     type Focus = ProxyFocus;
     type FormField = ProxyFormField;
+    type Entry = Uuid;
+
+    fn loaded_entry(&self) -> Option<Self::Entry> {
+        self.editing_proxy_id
+    }
+
+    fn has_unsaved_form_changes(&self, cx: &App) -> bool {
+        self.has_unsaved_proxy_changes(cx)
+    }
+
+    fn load_form_entry(
+        &mut self,
+        entry: Option<Self::Entry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match entry {
+            Some(proxy_id) => {
+                let proxies = self.app_state.read(cx).proxies().to_vec();
+                if let Some(idx) = proxies.iter().position(|proxy| proxy.id == proxy_id) {
+                    let Some(proxy) = proxies.get(idx).cloned() else {
+                        return;
+                    };
+                    self.proxy_selected_idx = Some(idx);
+                    self.edit_proxy(&proxy, window, cx);
+                }
+            }
+            None => {
+                self.proxy_selected_idx = None;
+                self.clear_proxy_form(window, cx);
+            }
+        }
+    }
+
+    fn discard_dialog_title(&self) -> &'static str {
+        "settings.proxies.discard_dialog_title"
+    }
+
+    fn discard_dialog_body(&self) -> &'static str {
+        "settings.proxies.discard_dialog.body"
+    }
+
+    fn pending_form_load(&self) -> Option<&FormLoad<Self::Entry>> {
+        self.pending_form_load.as_ref()
+    }
+
+    fn set_pending_form_load(&mut self, load: Option<FormLoad<Self::Entry>>) {
+        self.pending_form_load = load;
+    }
 
     fn focus_area(&self) -> Self::Focus {
         self.proxy_focus
@@ -775,26 +826,6 @@ impl FormSection for ProxiesSection {
 
     fn activate_current_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         ProxiesSection::proxy_activate_current_field(self, window, cx);
-    }
-
-    fn tab_next(&mut self) {
-        let mut nav = ProxyFormNav::new(
-            self.proxy_auth_selection,
-            self.editing_proxy_id,
-            self.proxy_form_field,
-        );
-        nav.tab_next();
-        self.proxy_form_field = nav.field();
-    }
-
-    fn tab_prev(&mut self) {
-        let mut nav = ProxyFormNav::new(
-            self.proxy_auth_selection,
-            self.editing_proxy_id,
-            self.proxy_form_field,
-        );
-        nav.tab_prev();
-        self.proxy_form_field = nav.field();
     }
 
     fn validate_form_field(&mut self) {
@@ -876,25 +907,6 @@ impl Render for ProxiesSection {
         };
 
         let editing_id = self.editing_proxy_id;
-        let show_proxy_delete = self.pending_delete_proxy_id.is_some();
-        let show_discard_confirm = self.pending_discard_action.is_some();
-
-        let (proxy_delete_name, proxy_affected_count) = self
-            .pending_delete_proxy_id
-            .map(|proxy_id| {
-                let name = self
-                    .app_state
-                    .read(cx)
-                    .proxies()
-                    .iter()
-                    .find(|proxy| proxy.id == proxy_id)
-                    .map(|proxy| proxy.name.clone())
-                    .unwrap_or_default();
-                let count = self.profiles_using_proxy(proxy_id, cx);
-                (name, count)
-            })
-            .unwrap_or_default();
-
         layout::split_section_shell(
             cx.theme().border,
             datatab_components::composites::page_header(
@@ -905,61 +917,33 @@ impl Render for ProxiesSection {
             self.render_proxy_list(&proxies, editing_id, cx),
             self.render_proxy_form(keyring_available, cx),
         )
-        .when(show_proxy_delete, |element| {
-            let entity = cx.entity().clone();
-            let entity_cancel = entity.clone();
-            let body = proxies_delete_body(&proxy_delete_name, proxy_affected_count);
+    }
+}
 
-            element.child(
-                Dialog::new(cx)
-                    .title(datatab_i18n::t!("settings.proxies.delete_dialog_title"))
-                    .button_props(DialogButtonProps::default().show_cancel(true))
-                    .overlay_closable(false)
-                    .close_button(false)
-                    .on_ok(move |_, _, cx| {
-                        entity.update(cx, |section, cx| {
-                            section.confirm_delete_proxy(cx);
-                        });
-                        true
-                    })
-                    .on_cancel(move |_, _, cx| {
-                        entity_cancel.update(cx, |section, cx| {
-                            section.cancel_delete_proxy(cx);
-                        });
-                        true
-                    })
-                    .child(div().text_sm().child(body)),
-            )
-        })
-        .when(show_discard_confirm, |element| {
-            let entity = cx.entity().clone();
-            let entity_cancel = entity.clone();
+impl ProxiesSection {
+    pub(super) fn confirmation(&self, entity: &Entity<Self>, cx: &App) -> Option<Confirmation> {
+        if let Some(proxy_id) = self.pending_delete_proxy_id {
+            let name = self
+                .app_state
+                .read(cx)
+                .proxies()
+                .iter()
+                .find(|proxy| proxy.id == proxy_id)
+                .map(|proxy| proxy.name.as_str())
+                .unwrap_or_default();
+            let connections = self.app_state.read(cx).connections_using_proxy(proxy_id);
+            return Some(Confirmation::new(
+                entity,
+                datatab_i18n::t!("settings.proxies.delete_dialog_title"),
+                proxies_delete_body(name, &connections),
+                ConfirmAction::Delete,
+                Self::confirm_delete_proxy,
+                Self::cancel_delete_proxy,
+            ));
+        }
 
-            element.child(
-                Dialog::new(cx)
-                    .title(datatab_i18n::t!("settings.proxies.discard_dialog_title"))
-                    .button_props(DialogButtonProps::default().show_cancel(true))
-                    .overlay_closable(false)
-                    .close_button(false)
-                    .on_ok(move |_, window, cx| {
-                        entity.update(cx, |section, cx| {
-                            section.confirm_discard_changes(window, cx);
-                        });
-                        true
-                    })
-                    .on_cancel(move |_, _, cx| {
-                        entity_cancel.update(cx, |section, cx| {
-                            section.cancel_discard_changes(cx);
-                        });
-                        true
-                    })
-                    .child(
-                        div()
-                            .text_sm()
-                            .child(datatab_i18n::t!("settings.proxies.discard_dialog.body")),
-                    ),
-            )
-        })
+        self.pending_form_load.as_ref()?;
+        form_discard_confirmation(entity, self)
     }
 }
 
@@ -999,6 +983,7 @@ mod tests {
         "settings.proxies.delete_dialog_title",
         "settings.proxies.delete_dialog.body_none",
         "settings.proxies.delete_dialog.body_one",
+        "settings.proxies.delete_dialog.body_few",
         "settings.proxies.delete_dialog.body_many",
         "settings.proxies.discard_dialog_title",
         "settings.proxies.discard_dialog.body",

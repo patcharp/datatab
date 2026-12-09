@@ -1,4 +1,11 @@
-use super::utils::{extract_pk_columns, value_to_json};
+use super::mutations::{
+    document_cell_value, insert_document_field, overlapping_written_field,
+    typed_insert_document_json,
+};
+use super::utils::{
+    document_key_columns, document_row_filter, extract_pk_columns, value_to_duplicate_json,
+    value_to_json,
+};
 use super::{
     ContextMenuItem, DataGridEvent, DataGridPanel, DataSource, EditState, PendingDeleteConfirm,
     PendingDocumentPreview, PendingModalOpen, PendingToast, SqlGenerateKind, TableContextMenu,
@@ -6,6 +13,7 @@ use super::{
 use datatab_app::keymap::{Command, ContextId};
 use datatab_components::chart::detect_chart_columns;
 use datatab_components::components::data_table::ROW_NUMBER_WIDTH;
+use datatab_components::components::data_table::selection::CellCoord;
 use datatab_components::components::data_table::{ContextMenuAction, FilterOperator};
 use datatab_components::composites::{MenuItem, render_menu_header};
 use datatab_components::controls::Button;
@@ -15,8 +23,8 @@ use datatab_components::modals::Modal;
 use datatab_components::primitives::{Icon, SurfaceRole, Text, overlay_bg, surface};
 use datatab_components::tokens::{FontSizes, Heights, MenuMetrics, Radii, Spacing};
 use datatab_core::{
-    DocumentDelete, DocumentFilter, DocumentInsert, DocumentUpdate, MutationRequest, RowDelete,
-    RowIdentity, RowInsert, RowPatch, Value,
+    DocumentDelete, DocumentFeatures, DocumentFilter, DocumentInsert, DocumentUpdate,
+    MutationRequest, RowDelete, RowIdentity, RowInsert, RowPatch, Value,
 };
 use datatab_export::ExportFormat;
 use datatab_ui_base::toast::{Toast, copy_action, now_hms};
@@ -891,6 +899,7 @@ impl DataGridPanel {
             .unwrap_or_default();
 
         // Determine count of items in the active submenu
+        let copy_query_forms = self.copy_query_forms();
         let active_submenu_count = if let Some(menu) = &self.context_menu {
             if menu.filter_submenu_open {
                 filter_submenu_actions.len()
@@ -899,7 +908,7 @@ impl DataGridPanel {
             } else if menu.sql_submenu_open {
                 4 // SELECT WHERE, INSERT, UPDATE, DELETE
             } else if menu.copy_query_submenu_open {
-                3 // INSERT, UPDATE, DELETE
+                copy_query_forms.len()
             } else if menu.toolbar_submenu_open {
                 toolbar_actions.len()
             } else {
@@ -1043,12 +1052,10 @@ impl DataGridPanel {
                         };
                         self.handle_context_menu_action(action, window, cx);
                     } else if menu.copy_query_submenu_open {
-                        let action = match menu.submenu_selected_index {
-                            0 => ContextMenuAction::CopyAsInsert,
-                            1 => ContextMenuAction::CopyAsUpdate,
-                            _ => ContextMenuAction::CopyAsDelete,
-                        };
-                        self.handle_context_menu_action(action, window, cx);
+                        if let Some((_, action)) = copy_query_forms.get(menu.submenu_selected_index)
+                        {
+                            self.handle_context_menu_action(*action, window, cx);
+                        }
                     } else if filter_trigger_idx == Some(menu.selected_index) {
                         menu.close_submenus();
                         menu.filter_submenu_open = true;
@@ -1560,6 +1567,26 @@ impl DataGridPanel {
         }
     }
 
+    /// The document a pending tree delete will remove: its tree row label and
+    /// the key values `confirm_delete` resolves the delete against, so the
+    /// confirmation names the document rather than a bare row.
+    fn pending_delete_document(&self, index: usize) -> Option<(String, String)> {
+        let row = self.result.rows.get(index)?;
+        let identity = document_key_columns(&self.result.columns)
+            .filter_map(|(column_index, column)| {
+                let value = row.get(column_index)?;
+                let text = value.as_display_string_truncated(40);
+                (!text.is_empty()).then(|| format!("{}: {}", column.name, text))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        Some((
+            datatab_i18n::t!("document_tree.document_label", index = index),
+            identity,
+        ))
+    }
+
     pub(super) fn render_delete_confirm_modal(
         &self,
         _theme: &gpui_component::theme::Theme,
@@ -1571,7 +1598,22 @@ impl DataGridPanel {
             .map(|c| c.row_indices.len())
             .unwrap_or(1);
 
-        let (title, description) = crate::labels::delete_confirm_copy(count);
+        // A tree delete resolves against one document of the page; name it so
+        // a menu left open over another row cannot be confirmed by mistake.
+        let document = self
+            .pending_delete_confirm
+            .as_ref()
+            .filter(|confirm| !confirm.is_table && confirm.row_indices.len() == 1)
+            .and_then(|confirm| confirm.row_indices.first().copied())
+            .and_then(|index| self.pending_delete_document(index));
+
+        let (title, description) = match document {
+            Some((label, identity)) => crate::labels::delete_document_confirm_copy(
+                &label,
+                (!identity.is_empty()).then_some(identity.as_str()),
+            ),
+            None => crate::labels::delete_confirm_copy(count),
+        };
 
         let footer = div()
             .flex()
@@ -1843,11 +1885,40 @@ impl DataGridPanel {
         let backend = self.filter_backend(cx);
         let has_row_target = self.has_context_menu_row_target(menu.row, menu.is_document_view, cx);
 
+        if self.document_save_running(cx)
+            && matches!(
+                action,
+                ContextMenuAction::Paste
+                    | ContextMenuAction::Edit
+                    | ContextMenuAction::EditInModal
+                    | ContextMenuAction::SetDefault
+                    | ContextMenuAction::SetNull
+                    | ContextMenuAction::AddRow
+                    | ContextMenuAction::DuplicateRow
+                    | ContextMenuAction::DeleteRow
+                    | ContextMenuAction::FilterByValue(_)
+                    | ContextMenuAction::FilterIsNull
+                    | ContextMenuAction::FilterIsNotNull
+                    | ContextMenuAction::RemoveFilter
+                    | ContextMenuAction::Order(_)
+                    | ContextMenuAction::RemoveOrdering
+                    | ContextMenuAction::UnsetField
+                    | ContextMenuAction::RevertCell
+                    | ContextMenuAction::FindSimilarRows
+            )
+        {
+            self.restore_focus_after_context_menu(is_document_view, window, cx);
+            cx.notify();
+            return;
+        }
+
         if Self::context_menu_action_requires_row_target(action) && !has_row_target {
             self.restore_focus_after_context_menu(is_document_view, window, cx);
             cx.notify();
             return;
         }
+
+        let mut new_grid_row = None;
 
         match action {
             ContextMenuAction::Copy => {
@@ -1873,7 +1944,9 @@ impl DataGridPanel {
             ContextMenuAction::UnsetField => self.handle_unset_field(menu.row, menu.col, cx),
             ContextMenuAction::RevertCell => self.handle_revert_cell(menu.row, menu.col, cx),
             ContextMenuAction::SetNull => self.handle_set_null(menu.row, menu.col, cx),
-            ContextMenuAction::AddRow => self.handle_add_row(menu.row, is_document_view, cx),
+            ContextMenuAction::AddRow => {
+                new_grid_row = self.handle_add_row(menu.row, is_document_view, cx);
+            }
             ContextMenuAction::DuplicateRow => {
                 self.handle_duplicate_row(menu.row, is_document_view, cx)
             }
@@ -1970,6 +2043,20 @@ impl DataGridPanel {
 
         // Restore focus to the active view after action
         self.restore_focus_after_context_menu(is_document_view, window, cx);
+
+        // Add row lands on its new row with the keyboard in the table, so
+        // Ctrl+S saves it at once, as it does after a click on a cell.
+        if let Some(row) = new_grid_row
+            && let Some(table_state) = &self.grid_table.table_state
+            && !self.result.columns.is_empty()
+        {
+            table_state.update(cx, |state, cx| {
+                state.select_cell(CellCoord::new(row, 0), cx);
+            });
+            let focus_handle = table_state.read(cx).focus_handle().clone();
+            window.focus(&focus_handle, cx);
+        }
+
         cx.notify();
     }
 
@@ -2752,8 +2839,9 @@ impl DataGridPanel {
     }
 
     /// In a document grid the column-default entry has no meaning: it becomes
-    /// "Unset field", and "Revert change" follows "Set NULL".
-    fn adapt_menu_items_for_documents(
+    /// "Unset field", and "Revert change" follows "Set NULL". Inside a nested
+    /// value a row is not a document, so the row operations are not offered.
+    pub(super) fn adapt_menu_items_for_documents(
         &self,
         items: Vec<ContextMenuItem>,
         is_document_view: bool,
@@ -2764,9 +2852,15 @@ impl DataGridPanel {
         }
 
         let mut adapted = Vec::with_capacity(items.len() + 1);
+        let stepped_into = self.is_stepped_into();
 
         for item in items {
             match item.action {
+                Some(
+                    ContextMenuAction::AddRow
+                    | ContextMenuAction::DuplicateRow
+                    | ContextMenuAction::DeleteRow,
+                ) if stepped_into => {}
                 Some(ContextMenuAction::SetDefault) => adapted.push(ContextMenuItem {
                     label: datatab_i18n::t!("document.collection.menu.unset_field").into(),
                     action: Some(ContextMenuAction::UnsetField),
@@ -2869,16 +2963,39 @@ impl DataGridPanel {
         value: &str,
         cx: &mut Context<Self>,
     ) {
+        use datatab_components::components::data_table::model::{CellValue, VisualRowSource};
+
         let Some(table_state) = &self.grid_table.table_state else {
             return;
         };
 
+        // A nested cell is copied and edited as a JSON document, so saving it
+        // must keep that kind: staging its text would store the JSON string
+        // instead of the value it spells (#791). A text cell that merely
+        // looks like JSON is not JSON here and stays text.
+        let is_json = matches!(self.source, DataSource::Collection { .. }) && {
+            let state = table_state.read(cx);
+            let buffer = state.edit_buffer();
+            match buffer.compute_visual_order().get(row).copied() {
+                Some(VisualRowSource::Insert(insert_idx)) => buffer
+                    .get_pending_insert_by_idx(insert_idx)
+                    .and_then(|cells| cells.get(col))
+                    .is_some_and(CellValue::is_json),
+                Some(VisualRowSource::Base(base_idx)) => state
+                    .model()
+                    .cell(base_idx, col)
+                    .is_some_and(CellValue::is_json),
+                None => false,
+            }
+        };
+        let cell = if is_json {
+            CellValue::json(value)
+        } else {
+            CellValue::text(value)
+        };
+
         table_state.update(cx, |state, cx| {
-            state.stage_cell_value(
-                row,
-                col,
-                datatab_components::components::data_table::model::CellValue::text(value),
-            );
+            state.stage_cell_value(row, col, cell);
 
             cx.notify();
         });
@@ -2950,11 +3067,20 @@ impl DataGridPanel {
                     return;
                 }
             };
+            let doc_map = if conn
+                .document_features()
+                .contains(DocumentFeatures::TYPED_INSERT_NUMBERS)
+            {
+                typed_insert_document_json(doc_map)
+            } else {
+                doc_map
+            };
 
             let insert = DocumentInsert::one(collection.name.clone(), doc_map.into())
                 .with_database(collection.database.clone());
 
             let entity = cx.entity().clone();
+            self.collection.insert_in_flight = true;
 
             cx.spawn(async move |_this, cx| {
                 let result = cx
@@ -2964,6 +3090,8 @@ impl DataGridPanel {
 
                 cx.update(|cx| {
                     entity.update(cx, |panel, cx| {
+                        panel.collection.insert_in_flight = false;
+
                         match result {
                             Ok(mut crud_result) => {
                                 crate::result_warnings::handoff_crud_returning_result(
@@ -2979,8 +3107,14 @@ impl DataGridPanel {
                                     is_error: false,
                                 });
                                 panel.queue_reload_after_mutation(cx);
+                                panel.finish_close_after_document_save(cx);
                             }
                             Err(e) => {
+                                // The insert did not land, so a close waiting on
+                                // it keeps the tab open with its error.
+                                if std::mem::take(&mut panel.close_after_document_save) {
+                                    cx.emit(DataGridEvent::MutationFinished { landed: false });
+                                }
                                 panel.pending.toast = Some(PendingToast {
                                     message:
                                         crate::labels::context_menu_document_insert_failed_error(
@@ -3133,20 +3267,33 @@ impl DataGridPanel {
         .detach();
     }
 
+    /// Staged insert's visual row, for a caller that wants to put the
+    /// keyboard there; `None` when no insert was staged (a document-view
+    /// collection opens its preview modal instead) or there is no grid.
     pub(super) fn handle_add_row(
         &mut self,
         after_visual_row: usize,
         is_document_view: bool,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<usize> {
         use datatab_components::components::data_table::model::VisualRowSource;
         use datatab_components::modals::document_preview::DOC_INDEX_NEW;
+
+        // Rows inside a nested value are not documents: this would write or
+        // remove a whole one.
+        if self.is_stepped_into() {
+            return None;
+        }
+
+        if self.document_save_running(cx) {
+            return None;
+        }
 
         let is_table = matches!(self.source, DataSource::Table { .. });
         let is_collection = matches!(self.source, DataSource::Collection { .. });
 
         if !is_table && !is_collection {
-            return;
+            return None;
         }
 
         // In document view, open the modal with a pre-seeded document so the user
@@ -3159,11 +3306,11 @@ impl DataGridPanel {
                 document_json: new_doc,
             });
             cx.notify();
-            return;
+            return None;
         }
 
         let Some(table_state) = &self.grid_table.table_state else {
-            return;
+            return None;
         };
 
         let insert_after_base = {
@@ -3216,12 +3363,22 @@ impl DataGridPanel {
                 .collect()
             };
 
-        table_state.update(cx, |state, cx| {
+        let insert_ix = table_state.update(cx, |state, cx| {
             let buffer = state.edit_buffer_mut();
             buffer.set_base_row_count(self.result.rows.len());
-            buffer.add_pending_insert_after(insert_after_base, new_row);
+            let insert_ix = buffer.add_pending_insert_after(insert_after_base, new_row);
             cx.notify();
+            insert_ix
         });
+
+        // The insert's index in the pending list tells the caller where the
+        // row landed in the visual order, so it can select it.
+        table_state
+            .read(cx)
+            .edit_buffer()
+            .compute_visual_order()
+            .iter()
+            .position(|row| *row == VisualRowSource::Insert(insert_ix))
     }
 
     /// Build an empty document JSON template pre-seeded with generated PK values.
@@ -3259,6 +3416,16 @@ impl DataGridPanel {
         use datatab_components::components::data_table::model::VisualRowSource;
         use datatab_components::modals::document_preview::DOC_INDEX_NEW;
 
+        // Rows inside a nested value are not documents: this would write or
+        // remove a whole one.
+        if self.is_stepped_into() {
+            return;
+        }
+
+        if self.document_save_running(cx) {
+            return;
+        }
+
         let is_table = matches!(self.source, DataSource::Table { .. });
         let is_collection = matches!(self.source, DataSource::Collection { .. });
 
@@ -3272,7 +3439,11 @@ impl DataGridPanel {
             if let Some(tree_state) = &self.document_view.document_tree_state
                 && let Some(raw_doc) = tree_state.read(cx).get_raw_document(visual_row)
             {
-                let mut doc_json = value_to_json(raw_doc);
+                let mut doc_json = if self.reads_typed_insert_numbers(cx) {
+                    value_to_duplicate_json(raw_doc)
+                } else {
+                    value_to_json(raw_doc)
+                };
 
                 // Replace PK values with freshly generated IDs.
                 if let serde_json::Value::Object(ref mut map) = doc_json {
@@ -3335,6 +3506,8 @@ impl DataGridPanel {
             }
         };
 
+        let typed_numbers = self.reads_typed_insert_numbers(cx);
+
         let (source_values, insert_after_base): (
             Vec<datatab_components::components::data_table::model::CellValue>,
             usize,
@@ -3362,6 +3535,20 @@ impl DataGridPanel {
                                         // For collections, generate new ID
                                         datatab_components::components::data_table::model::CellValue::text(&new_id_for_column(col_name))
                                     }
+                                } else if typed_numbers && let Value::Decimal(decimal) = val {
+                                    // A copied Decimal128 keeps its exact text,
+                                    // including exponent forms a typed decimal
+                                    // would not produce.
+                                    datatab_components::components::data_table::model::CellValue::decimal(decimal)
+                                } else if typed_numbers
+                                    && matches!(val, Value::Document(_) | Value::Array(_))
+                                {
+                                    // A copied nested value carries its decimals
+                                    // as extended JSON so their BSON type survives
+                                    // the copy, at any depth.
+                                    datatab_components::components::data_table::model::CellValue::json(
+                                        &value_to_duplicate_json(val).to_string(),
+                                    )
                                 } else {
                                     datatab_components::components::data_table::model::CellValue::from(val)
                                 }
@@ -3425,6 +3612,16 @@ impl DataGridPanel {
 
     pub(super) fn handle_delete_row(&mut self, row: usize, cx: &mut Context<Self>) {
         use datatab_components::components::data_table::model::VisualRowSource;
+
+        // Rows inside a nested value are not documents: this would write or
+        // remove a whole one.
+        if self.is_stepped_into() {
+            return;
+        }
+
+        if self.document_save_running(cx) {
+            return;
+        }
 
         let is_table = matches!(self.source, DataSource::Table { .. });
         let is_collection = matches!(self.source, DataSource::Collection { .. });
@@ -3941,6 +4138,20 @@ impl DataGridPanel {
         )
     }
 
+    /// The Copy as query forms offered. Inside a nested value a row is not a
+    /// document, so a copied update or delete would name another one.
+    pub(super) fn copy_query_forms(&self) -> &'static [(&'static str, ContextMenuAction)] {
+        if self.is_stepped_into() {
+            &[("INSERT", ContextMenuAction::CopyAsInsert)]
+        } else {
+            &[
+                ("INSERT", ContextMenuAction::CopyAsInsert),
+                ("UPDATE", ContextMenuAction::CopyAsUpdate),
+                ("DELETE", ContextMenuAction::CopyAsDelete),
+            ]
+        }
+    }
+
     pub(super) fn handle_copy_as_query(
         &mut self,
         visual_row: usize,
@@ -3948,6 +4159,14 @@ impl DataGridPanel {
         cx: &mut Context<Self>,
     ) {
         use datatab_components::components::data_table::model::VisualRowSource;
+
+        if !self
+            .copy_query_forms()
+            .iter()
+            .any(|(_, offered)| *offered == action)
+        {
+            return;
+        }
 
         let profile_id = match &self.source {
             DataSource::Table { profile_id, .. } => *profile_id,
@@ -4136,61 +4355,7 @@ impl DataGridPanel {
         }
     }
 
-    /// Extracts primary key columns from result using `is_primary_key` flag.
-    /// Falls back to `_id` if no PK columns are found.
-    fn extract_pk_filter_for_document(&self, row_values: &[Value]) -> Option<DocumentFilter> {
-        // Try to find PK columns from ColumnMeta
-        let pk_columns: Vec<(usize, &str)> = self
-            .result
-            .columns
-            .iter()
-            .enumerate()
-            .filter(|(_, col)| col.is_primary_key)
-            .map(|(idx, col)| (idx, col.name.as_str()))
-            .collect();
-
-        if !pk_columns.is_empty() {
-            // Build filter from PK columns
-            let mut filter_obj = serde_json::Map::new();
-            for (idx, col_name) in pk_columns {
-                if let Some(value) = row_values.get(idx) {
-                    let json_val = match value {
-                        Value::ObjectId(oid) => serde_json::json!({"$oid": oid}),
-                        Value::Text(s) => serde_json::json!(s),
-                        Value::Int(i) => serde_json::json!(i),
-                        Value::Float(f) => serde_json::json!(f),
-                        Value::Bool(b) => serde_json::json!(b),
-                        _ => continue,
-                    };
-                    filter_obj.insert(col_name.to_string(), json_val);
-                }
-            }
-
-            if !filter_obj.is_empty() {
-                return Some(DocumentFilter::new(serde_json::Value::Object(filter_obj)));
-            }
-        }
-
-        // Fallback to _id column if no PK columns found
-        let id_col_idx = self
-            .result
-            .columns
-            .iter()
-            .position(|c| c.name == "_id")
-            .unwrap_or(0);
-
-        let id_value = row_values.get(id_col_idx).cloned().unwrap_or(Value::Null);
-
-        match &id_value {
-            Value::ObjectId(oid) => Some(DocumentFilter::new(
-                serde_json::json!({"_id": {"$oid": oid}}),
-            )),
-            Value::Text(s) => Some(DocumentFilter::new(serde_json::json!({"_id": s}))),
-            _ => None,
-        }
-    }
-
-    fn build_document_mutation(
+    pub(super) fn build_document_mutation(
         &self,
         visual_row: usize,
         collection: &datatab_core::CollectionRef,
@@ -4210,7 +4375,19 @@ impl DataGridPanel {
             }
             Some(VisualRowSource::Insert(insert_idx)) => buffer
                 .get_pending_insert_by_idx(insert_idx)
-                .map(|cells| cells.iter().map(|c| self.cell_value_to_value(c)).collect())
+                .map(|cells| {
+                    // A pending row's cells hold an ObjectId as text; take the
+                    // type back with the rule a write uses, so an insert and an
+                    // update name the object, and a text field stays text.
+                    cells
+                        .iter()
+                        .enumerate()
+                        .map(|(col_idx, cell)| match self.result.columns.get(col_idx) {
+                            Some(col) => document_cell_value(&col.name, cell, None),
+                            None => self.cell_value_to_value(cell),
+                        })
+                        .collect()
+                })
                 .unwrap_or_default(),
             None => return None,
         };
@@ -4223,22 +4400,80 @@ impl DataGridPanel {
             .iter()
             .any(|value| matches!(value, Value::Unsupported(_)));
 
-        // Extract filter dynamically from PK columns or fallback to _id
-        let filter = self.extract_pk_filter_for_document(&row_values)?;
+        let columns = &self.result.columns;
+        let filter = document_row_filter(columns, &row_values, None);
+        // Judged before a pending row's decimal text takes its type back, so
+        // the eligibility is the one it always had.
+        let copyable_projection = document_key_columns(columns).next().is_none()
+            && matches!(
+                row_values.first(),
+                Some(Value::Text(_) | Value::ObjectId(_))
+            );
+
+        // A pending row's copied Decimal128 is held as its exact text, so the
+        // copy takes the type back and writes `$numberDecimal` like a saved
+        // row's decimal does. The filter above still reads the text it did.
+        let typed_numbers = self.reads_typed_insert_numbers(cx);
+        let mut row_values = row_values;
+        if typed_numbers
+            && let Some(VisualRowSource::Insert(insert_idx)) = visual_order.get(visual_row).copied()
+            && let Some(cells) = buffer.get_pending_insert_by_idx(insert_idx)
+        {
+            for (col_idx, cell) in cells.iter().enumerate() {
+                if cell.has_decimal_origin()
+                    && let Some(slot) = row_values.get_mut(col_idx)
+                    && let Value::Text(text) = slot
+                {
+                    *slot = Value::Decimal(text.clone());
+                }
+            }
+        }
+
+        let copied_json = |value: &Value| {
+            if typed_numbers {
+                value_to_duplicate_json(value)
+            } else {
+                value_to_json(value)
+            }
+        };
 
         match action {
             ContextMenuAction::CopyAsInsert => {
-                if has_unsupported {
+                // Keep the existing eligibility for copying an insert from
+                // a projection without a key. The insert carries no filter.
+                if has_unsupported || (filter.is_none() && !copyable_projection) {
                     return None;
                 }
 
                 let mut doc = serde_json::Map::new();
+                let mut written_paths: Vec<Vec<String>> = Vec::new();
                 for (col_idx, val) in row_values.iter().enumerate() {
-                    if let Some(col) = self.result.columns.get(col_idx)
-                        && !matches!(val, Value::Null)
-                    {
-                        doc.insert(col.name.clone(), value_to_json(val));
+                    let Some(col) = self.result.columns.get(col_idx) else {
+                        continue;
+                    };
+                    if matches!(val, Value::Null) {
+                        continue;
                     }
+
+                    // The path the #748 insert writes: an expanded object
+                    // column reaches the grid as one column per child field,
+                    // whose column name is the dotted label.
+                    let path = self
+                        .collection
+                        .flat
+                        .columns
+                        .get(col_idx)
+                        .map(|column| column.path.clone())
+                        .unwrap_or_else(|| vec![col.name.clone()]);
+
+                    // A parent column beside a kept child column would lose
+                    // one of the two typed values, so that row is not copied.
+                    if overlapping_written_field(&written_paths, &path).is_some() {
+                        return None;
+                    }
+
+                    insert_document_field(&mut doc, &path, copied_json(val));
+                    written_paths.push(path);
                 }
 
                 let insert = DocumentInsert::one(collection.name.clone(), doc.into())
@@ -4251,37 +4486,18 @@ impl DataGridPanel {
                     return None;
                 }
 
-                // Get PK column indices to exclude from update
-                let pk_indices: std::collections::HashSet<usize> = self
-                    .result
-                    .columns
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, col)| col.is_primary_key)
-                    .map(|(idx, _)| idx)
+                let filter = filter?;
+                let key_indices: std::collections::HashSet<usize> = document_key_columns(columns)
+                    .map(|(index, _)| index)
                     .collect();
-
-                // Fallback to _id if no PK columns
-                let id_col_idx = if pk_indices.is_empty() {
-                    Some(
-                        self.result
-                            .columns
-                            .iter()
-                            .position(|c| c.name == "_id")
-                            .unwrap_or(0),
-                    )
-                } else {
-                    None
-                };
 
                 let mut set_fields = serde_json::Map::new();
                 for (col_idx, val) in row_values.iter().enumerate() {
-                    // Skip PK columns or _id column
-                    if pk_indices.contains(&col_idx) || Some(col_idx) == id_col_idx {
+                    if key_indices.contains(&col_idx) {
                         continue;
                     }
                     if let Some(col) = self.result.columns.get(col_idx) {
-                        set_fields.insert(col.name.clone(), value_to_json(val));
+                        set_fields.insert(col.name.clone(), copied_json(val));
                     }
                 }
 
@@ -4292,7 +4508,7 @@ impl DataGridPanel {
             }
 
             ContextMenuAction::CopyAsDelete => {
-                let delete = DocumentDelete::new(collection.name.clone(), filter)
+                let delete = DocumentDelete::new(collection.name.clone(), filter?)
                     .with_database(collection.database.clone());
                 Some(MutationRequest::DocumentDelete(delete))
             }

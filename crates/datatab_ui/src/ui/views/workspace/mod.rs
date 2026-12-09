@@ -389,6 +389,9 @@ pub struct Workspace {
 
     focus_target: FocusTarget,
     focus_handle: FocusHandle,
+    /// This window: the quit prompts opened by a Settings discard belong to
+    /// it, and the Settings window events carry no window of their own.
+    main_window: AnyWindowHandle,
     /// Tab stop of the title bar's command search, which opens the palette.
     command_search_focus: FocusHandle,
     /// The notifications popover under the title-bar bell.
@@ -1432,6 +1435,9 @@ impl Workspace {
             this.app_state.update(cx, |_state, cx| {
                 cx.emit(AppStateChanged);
             });
+            // An in-app approval or rejection takes effect at once, without
+            // waiting for the next background refresh.
+            this.refresh_pending_approvals_now(cx);
             cx.notify();
         })
         .detach();
@@ -1442,6 +1448,18 @@ impl Workspace {
             |this, _, event: &TabBarEvent, window, cx| match event {
                 TabBarEvent::NewTabRequested => {
                     this.new_query_tab(window, cx);
+                }
+                TabBarEvent::ActiveTabClicked(id) => {
+                    // The click's mouse-down moved the keyboard to the
+                    // focusable workspace root. Give it back to the tab, and
+                    // put a query tab's editor — not its results — in front
+                    // of the typing.
+                    this.set_focus(FocusTarget::Document, window, cx);
+                    this.tab_manager.update(cx, |mgr, cx| {
+                        if let Some(tab) = mgr.document(*id) {
+                            tab.dispatch_command(Command::FocusEditor, window, cx);
+                        }
+                    });
                 }
                 TabBarEvent::CloseTab(id) => {
                     this.close_tab(*id, window, cx);
@@ -1726,6 +1744,7 @@ impl Workspace {
             _pipeline_subscription: None,
             focus_target: FocusTarget::default(),
             focus_handle,
+            main_window: window.window_handle(),
             command_search_focus: cx.focus_handle(),
             notifications: notifications::NotificationsPopoverState::new(cx),
             pane_actions_menu: None,

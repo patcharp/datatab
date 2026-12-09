@@ -22,7 +22,7 @@ use datatab_core::secrecy::SecretString;
 use datatab_core::{Connection, ConnectionProfile, DbConfig, DbDriver, DbError, QueryRequest};
 use datatab_driver_postgres::PostgresDriver;
 use datatab_test_support::containers;
-use native_tls::{Identity, TlsAcceptor};
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -139,8 +139,7 @@ impl TlsPostgres {
             fs::read(self.certificates.join(format!("{file_stem}.{extension}")))
                 .expect("read impostor certificate")
         };
-        let identity = Identity::from_pkcs8(&read("crt"), &read("key")).expect("load identity");
-        Route::Impostor(TlsAcceptor::new(identity).expect("build acceptor"))
+        Route::Impostor(rustls_server_config(&read("crt"), &read("key")))
     }
 }
 
@@ -199,11 +198,33 @@ fn ended_normally(result: io::Result<()>) -> io::Result<()> {
     }
 }
 
+fn rustls_server_config(cert_pem: &[u8], key_pem: &[u8]) -> Arc<ServerConfig> {
+    let mut cert_reader = cert_pem;
+    let certificates = rustls_pemfile::certs(&mut cert_reader)
+        .collect::<Result<Vec<_>, _>>()
+        .expect("parse impostor certificate");
+    let mut key_reader = key_pem;
+    let key = rustls_pemfile::private_key(&mut key_reader)
+        .expect("parse impostor key")
+        .expect("impostor key present");
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+    Arc::new(
+        ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("usable protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(certificates, key)
+            .expect("server certificate and key"),
+    )
+}
+
 #[derive(Clone)]
 enum Route {
     Forward,
     RefuseTls,
-    Impostor(TlsAcceptor),
+    Impostor(Arc<ServerConfig>),
 }
 
 /// Sits between the client and the server. A connection takes the route set
@@ -266,9 +287,10 @@ impl RecordingProxy {
         recording.lock().unwrap().extend_from_slice(&first_message);
         let asked_for_tls = first_message == SSL_REQUEST;
 
-        if let (Route::Impostor(acceptor), true) = (route, asked_for_tls) {
+        if let (Route::Impostor(config), true) = (route, asked_for_tls) {
             client.write_all(b"S")?;
-            let mut session = acceptor.accept(client).map_err(io::Error::other)?;
+            let connection = ServerConnection::new(config).map_err(io::Error::other)?;
+            let mut session = StreamOwned::new(connection, client);
             let mut decrypted = [0u8; 8];
             session.read_exact(&mut decrypted)?;
             let saw_cancel = decrypted == CANCEL_REQUEST;

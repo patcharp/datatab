@@ -5,9 +5,9 @@ use datatab_core::{
     CollectionSchemaSample, DocumentAccumulator, DocumentAccumulatorKind, DocumentCombinator,
     DocumentCondition, DocumentFieldType, DocumentFilterGroup, DocumentFilterNode,
     DocumentFindSlots, DocumentGroupStage, DocumentOperator, DocumentProjection,
-    DocumentProjectionMode, DocumentQueryMode, DocumentQuerySpec, DocumentSlot, DocumentSlotParse,
-    DocumentSortDirection, DocumentSortKey, DocumentSpecProblem, DocumentValue, FieldSchemaStats,
-    FieldTypeShare, FieldValueSummary, UnrepresentableClause,
+    DocumentProjectionMode, DocumentQueryCodec, DocumentQueryMode, DocumentQuerySpec, DocumentSlot,
+    DocumentSlotParse, DocumentSortDirection, DocumentSortKey, DocumentSpecProblem, DocumentValue,
+    FieldSchemaStats, FieldTypeShare, FieldValueSummary, UnrepresentableClause,
 };
 use datatab_driver_mongodb::MongoDocumentCodec;
 
@@ -22,7 +22,9 @@ use super::values::{
 use DocumentOperator::*;
 
 fn mongo() -> ValueSyntax {
-    ValueSyntax::of(&MongoDocumentCodec)
+    ValueSyntax::of(&MongoDocumentCodec, |path, text| {
+        MongoDocumentCodec.text_runs_as_object_id(path, text)
+    })
 }
 
 const OBJECT_ID: &str = "66f0c2a1b2c3d4e5f6a7b8c9";
@@ -162,36 +164,39 @@ fn the_value_editor_follows_the_operator_and_the_kind() {
 
 #[test]
 fn typed_text_reads_as_the_value_of_its_kind() {
+    let syntax = mongo();
+    let path = "note";
+
     assert_eq!(
-        parse_scalar(ScalarKind::Number, "100", mongo()),
+        parse_scalar(ScalarKind::Number, "100", &syntax, path),
         Ok(DocumentValue::Integer(100))
     );
     assert_eq!(
-        parse_scalar(ScalarKind::Number, " 2500.5 ", mongo()),
+        parse_scalar(ScalarKind::Number, " 2500.5 ", &syntax, path),
         Ok(DocumentValue::Decimal(2500.5))
     );
     assert_eq!(
-        parse_scalar(ScalarKind::Number, "ten", mongo()),
+        parse_scalar(ScalarKind::Number, "ten", &syntax, path),
         Err(ValueProblem::NotANumber)
     );
 
     let midnight = Utc.with_ymd_and_hms(2026, 9, 1, 0, 0, 0).unwrap();
     assert_eq!(
-        parse_scalar(ScalarKind::Date, "2026-09-01 00:00 UTC", mongo()),
+        parse_scalar(ScalarKind::Date, "2026-09-01 00:00 UTC", &syntax, path),
         Ok(DocumentValue::Date(midnight))
     );
     assert_eq!(
-        parse_scalar(ScalarKind::Date, "2026-09-01", mongo()),
+        parse_scalar(ScalarKind::Date, "2026-09-01", &syntax, path),
         Ok(DocumentValue::Date(midnight))
     );
     assert_eq!(
-        parse_scalar(ScalarKind::Date, "2026-09-01T10:20:30Z", mongo()),
+        parse_scalar(ScalarKind::Date, "2026-09-01T10:20:30Z", &syntax, path),
         Ok(DocumentValue::Date(
             Utc.with_ymd_and_hms(2026, 9, 1, 10, 20, 30).unwrap()
         ))
     );
     assert_eq!(
-        parse_scalar(ScalarKind::Date, "yesterday", mongo()),
+        parse_scalar(ScalarKind::Date, "yesterday", &syntax, path),
         Err(ValueProblem::NotADate)
     );
 
@@ -199,7 +204,8 @@ fn typed_text_reads_as_the_value_of_its_kind() {
         parse_scalar(
             ScalarKind::ObjectId,
             &format!("ObjectId(\"{OBJECT_ID}\")"),
-            mongo()
+            &syntax,
+            path
         ),
         Ok(DocumentValue::ObjectId(OBJECT_ID.to_string()))
     );
@@ -207,51 +213,68 @@ fn typed_text_reads_as_the_value_of_its_kind() {
         parse_scalar(
             ScalarKind::ObjectId,
             &OBJECT_ID.to_ascii_uppercase(),
-            mongo()
+            &syntax,
+            path
         ),
         Ok(DocumentValue::ObjectId(OBJECT_ID.to_string()))
     );
     assert_eq!(
-        parse_scalar(ScalarKind::ObjectId, "66f0", mongo()),
+        parse_scalar(ScalarKind::ObjectId, "66f0", &syntax, path),
         Err(ValueProblem::NotAnObjectId)
     );
 
     assert_eq!(
-        parse_scalar(ScalarKind::Text, OBJECT_ID, mongo()),
+        parse_scalar(ScalarKind::Text, OBJECT_ID, &syntax, "note"),
+        Ok(text(OBJECT_ID))
+    );
+    assert_eq!(
+        parse_scalar(ScalarKind::Text, OBJECT_ID, &syntax, "_id"),
         Err(ValueProblem::LooksLikeObjectId)
     );
     assert_eq!(
-        parse_scalar(ScalarKind::Text, "\"\"", mongo()),
+        parse_scalar(ScalarKind::Text, OBJECT_ID, &syntax, "author._id"),
+        Err(ValueProblem::LooksLikeObjectId)
+    );
+    assert_eq!(
+        parse_scalar(ScalarKind::Text, "\"\"", &syntax, path),
         Ok(text(""))
     );
     assert_eq!(
-        parse_scalar(ScalarKind::Text, "", mongo()),
+        parse_scalar(ScalarKind::Text, "", &syntax, path),
         Err(ValueProblem::Empty)
     );
     assert_eq!(
-        parse_scalar(ScalarKind::Text, "failed", mongo()),
+        parse_scalar(ScalarKind::Text, "failed", &syntax, path),
         Ok(text("failed"))
     );
 
     assert_eq!(
-        parse_scalar(ScalarKind::Auto, "true", mongo()),
+        parse_scalar(ScalarKind::Auto, "true", &syntax, path),
         Ok(DocumentValue::Bool(true))
     );
     assert_eq!(
-        parse_scalar(ScalarKind::Auto, "42", mongo()),
+        parse_scalar(ScalarKind::Auto, "42", &syntax, path),
         Ok(DocumentValue::Integer(42))
     );
     assert_eq!(
-        parse_scalar(ScalarKind::Auto, "\"42\"", mongo()),
+        parse_scalar(ScalarKind::Auto, "\"42\"", &syntax, path),
         Ok(text("42"))
     );
     assert_eq!(
-        parse_scalar(ScalarKind::Auto, "Ada", mongo()),
+        parse_scalar(ScalarKind::Auto, "Ada", &syntax, path),
         Ok(text("Ada"))
     );
     assert_eq!(
-        parse_scalar(ScalarKind::Auto, "null", mongo()),
+        parse_scalar(ScalarKind::Auto, "null", &syntax, path),
         Ok(DocumentValue::Null)
+    );
+    assert_eq!(
+        parse_scalar(ScalarKind::Auto, OBJECT_ID, &syntax, "note"),
+        Ok(text(OBJECT_ID))
+    );
+    assert_eq!(
+        parse_scalar(ScalarKind::Auto, OBJECT_ID, &syntax, "_id"),
+        Err(ValueProblem::LooksLikeObjectId)
     );
 }
 
@@ -261,15 +284,15 @@ fn without_a_driver_syntax_values_have_no_object_id_spelling() {
     let object_id = DocumentValue::ObjectId(OBJECT_ID.to_string());
 
     assert_eq!(
-        parse_scalar(ScalarKind::Text, OBJECT_ID, neutral),
+        parse_scalar(ScalarKind::Text, OBJECT_ID, &neutral, "_id"),
         Ok(text(OBJECT_ID))
     );
     assert_eq!(
-        format_value(&object_id, ScalarKind::Auto, neutral),
+        format_value(&object_id, ScalarKind::Auto, &neutral, "note"),
         OBJECT_ID
     );
     assert_eq!(
-        format_value(&object_id, ScalarKind::Auto, mongo()),
+        format_value(&object_id, ScalarKind::Auto, &mongo(), "note"),
         format!("ObjectId(\"{OBJECT_ID}\")")
     );
 }
@@ -280,6 +303,7 @@ fn formatted_values_read_back_unchanged() {
         (text("failed"), ScalarKind::Text),
         (text(""), ScalarKind::Text),
         (text("\"quoted\""), ScalarKind::Text),
+        (text(OBJECT_ID), ScalarKind::Text),
         (text("42"), ScalarKind::Auto),
         (text("true"), ScalarKind::Auto),
         (text("Ada"), ScalarKind::Auto),
@@ -305,9 +329,11 @@ fn formatted_values_read_back_unchanged() {
         ),
     ];
 
+    let syntax = mongo();
     for (value, kind) in cases {
+        let text = format_value(&value, kind, &syntax, "note");
         assert_eq!(
-            parse_scalar(kind, &format_value(&value, kind, mongo()), mongo()),
+            parse_scalar(kind, &text, &syntax, "note"),
             Ok(value.clone()),
             "{value:?} as {kind:?}"
         );
@@ -318,7 +344,10 @@ fn formatted_values_read_back_unchanged() {
         options: "i".to_string(),
     };
     assert_eq!(parse_pattern("/^KB-/i"), Ok(pattern.clone()));
-    assert_eq!(format_value(&pattern, ScalarKind::Text, mongo()), "/^KB-/i");
+    assert_eq!(
+        format_value(&pattern, ScalarKind::Text, &syntax, "note"),
+        "/^KB-/i"
+    );
     assert_eq!(
         parse_pattern("abc"),
         Ok(DocumentValue::Regex {
@@ -586,8 +615,110 @@ fn elem_match_holds_sub_conditions_on_the_array_element() {
 }
 
 #[test]
-fn a_hexadecimal_text_value_can_be_retyped_as_an_object_id() {
-    let (mut draft, id) = draft_with_condition("ref", &[DocumentFieldType::String]);
+fn hexadecimal_text_on_a_field_other_than_id_stays_text() {
+    let (mut draft, id) = draft_with_condition("note", &[DocumentFieldType::String]);
+    assert!(draft.set_text(id, OBJECT_ID));
+
+    assert_eq!(
+        draft.to_spec().unwrap().filter.children,
+        vec![condition("note", Eq, text(OBJECT_ID))]
+    );
+}
+
+#[test]
+fn hexadecimal_text_under_id_behaves_as_before() {
+    for path in ["_id", "author._id"] {
+        let (mut draft, id) = draft_with_condition(path, &[DocumentFieldType::String]);
+        assert!(draft.set_text(id, OBJECT_ID));
+
+        assert_eq!(
+            draft.to_spec().unwrap_err(),
+            vec![DraftProblem {
+                node: id,
+                kind: ProblemKind::Value(ValueProblem::LooksLikeObjectId),
+            }],
+            "text under `{path}` still asks for an ObjectId"
+        );
+
+        assert!(draft.set_kind(id, ScalarKind::ObjectId));
+        assert_eq!(
+            draft.to_spec().unwrap().filter.children,
+            vec![condition(
+                path,
+                Eq,
+                DocumentValue::ObjectId(OBJECT_ID.to_string())
+            )],
+            "an ObjectId under `{path}` still reads as one"
+        );
+    }
+}
+
+#[test]
+fn hexadecimal_text_loaded_from_query_text_on_a_field_stays_text() {
+    let parsed = MongoDocumentCodec.parse_find(&slots(
+        r#"{"note": "66f0c2a1b2c3d4e5f6a7b8c9"}"#,
+        "",
+        "",
+        None,
+    ));
+    assert!(parsed.is_complete(), "{:?}", parsed.unrepresentable);
+    assert_eq!(
+        parsed.spec.filter.children,
+        vec![condition("note", Eq, text(OBJECT_ID))]
+    );
+
+    let mut draft = BuilderDraft::with_value_syntax(mongo());
+    draft.load(&parsed.spec);
+    assert_eq!(draft.to_spec().unwrap(), parsed.spec);
+}
+
+#[test]
+fn hexadecimal_list_values_on_a_field_stay_text() {
+    let (mut draft, id) = draft_with_condition("note", &[DocumentFieldType::String]);
+    assert!(draft.set_operator(id, In));
+    assert_eq!(draft.add_chip(id, OBJECT_ID), Ok(()));
+
+    assert_eq!(
+        draft.to_spec().unwrap().filter.children,
+        vec![condition(
+            "note",
+            In,
+            DocumentValue::List(vec![text(OBJECT_ID)])
+        )]
+    );
+}
+
+#[test]
+fn hexadecimal_text_inside_an_elem_match_uses_the_full_path() {
+    let (mut draft, id) = draft_with_condition("author", &[DocumentFieldType::Array]);
+    let Operand::Nested(body) = &draft.condition(id).unwrap().operand else {
+        panic!("expected a nested group");
+    };
+    let NodeDraft::Condition(sub) = &body.children[0] else {
+        panic!("expected a sub-condition");
+    };
+    let sub = sub.id;
+    assert_eq!(draft.condition_scope(sub).as_deref(), Some("author"));
+
+    assert!(draft.set_path(sub, "note", &[DocumentFieldType::String]));
+    assert!(draft.set_text(sub, OBJECT_ID));
+    assert!(draft.to_spec().is_ok());
+
+    assert!(draft.set_path(sub, "_id", &[DocumentFieldType::String]));
+    assert!(draft.set_text(sub, OBJECT_ID));
+    assert_eq!(
+        draft.to_spec().unwrap_err(),
+        vec![DraftProblem {
+            node: sub,
+            kind: ProblemKind::Value(ValueProblem::LooksLikeObjectId),
+        }],
+        "`author._id` is still an object id path"
+    );
+}
+
+#[test]
+fn hexadecimal_text_under_id_can_be_retyped_as_an_object_id() {
+    let (mut draft, id) = draft_with_condition("_id", &[DocumentFieldType::String]);
     draft.set_text(id, OBJECT_ID);
 
     assert_eq!(
@@ -602,7 +733,7 @@ fn a_hexadecimal_text_value_can_be_retyped_as_an_object_id() {
     assert_eq!(
         draft.to_spec().unwrap().filter.children,
         vec![condition(
-            "ref",
+            "_id",
             Eq,
             DocumentValue::ObjectId(OBJECT_ID.to_string())
         )]

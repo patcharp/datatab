@@ -4,6 +4,7 @@ use super::console::{NativeConsole, NativeConsoleEvent, NativeConsoleTarget};
 use super::data_grid_panel::{DataGridEvent, DataGridPanel, DataSource};
 use super::handle::DocumentEvent;
 use super::types::{DataSourceKind, DocumentId, DocumentState};
+use crate::pane::QuitDisposition;
 use datatab_app::keymap::{Command, ContextId};
 use datatab_components::result_panel::{ResultPanel, ResultPanelEvent};
 use datatab_core::{CollectionRef, ExecutionClassification, QueryResult, RefreshPolicy, TableRef};
@@ -25,6 +26,8 @@ pub struct DataDocument {
     /// Native command console of a collection whose driver offers one.
     console: Option<Entity<NativeConsole>>,
     focus_handle: FocusHandle,
+    /// A quit apply has not reported: its close events answer the quit.
+    quit_apply_pending: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -244,6 +247,7 @@ impl DataDocument {
             result_panel,
             console: None,
             focus_handle: cx.focus_handle(),
+            quit_apply_pending: false,
             _subscriptions: vec![grid_sub, panel_sub],
         }
     }
@@ -254,7 +258,7 @@ impl DataDocument {
     /// and `ViewHandle::current_mode` closures are called by `ResultPanel` on every
     /// render frame, so the chrome row always reflects the current state.
     fn on_grid_event(
-        _this: &mut Self,
+        this: &mut Self,
         _grid: Entity<DataGridPanel>,
         event: &DataGridEvent,
         cx: &mut Context<Self>,
@@ -311,10 +315,22 @@ impl DataDocument {
                 });
             }
             DataGridEvent::MutationFinished { landed } => {
-                cx.emit(DocumentEvent::MutationFinished { landed: *landed });
+                // A quit apply reports through `SaveFinished`; a landed run is
+                // answered by the `RequestClose` that follows it.
+                if !landed && std::mem::take(&mut this.quit_apply_pending) {
+                    cx.emit(DocumentEvent::SaveFinished { succeeded: false });
+                } else {
+                    cx.emit(DocumentEvent::MutationFinished { landed: *landed });
+                }
             }
             DataGridEvent::RequestClose => {
-                cx.emit(DocumentEvent::RequestClose);
+                // A quit never closes its tab: the landed apply is the save it
+                // waits for.
+                if std::mem::take(&mut this.quit_apply_pending) {
+                    cx.emit(DocumentEvent::SaveFinished { succeeded: true });
+                } else {
+                    cx.emit(DocumentEvent::RequestClose);
+                }
             }
             _ => {}
         }
@@ -345,6 +361,40 @@ impl DataDocument {
     /// Short summary of pending edits for the dirty-dot tooltip.
     pub fn change_summary(&self, cx: &App) -> Option<String> {
         self.data_grid.read(cx).change_summary(cx)
+    }
+
+    /// What quitting means for the grid's pending edits. Nothing flushes a
+    /// database grid on shutdown, so whatever close would ask about is asked
+    /// about before the quit too (#768).
+    pub fn quit_disposition(&self, cx: &App) -> QuitDisposition {
+        if self.change_summary(cx).is_some() {
+            QuitDisposition::NeedsDecision
+        } else {
+            QuitDisposition::Clean
+        }
+    }
+
+    /// Applies the pending edits for a quit the user confirmed, keeping the tab
+    /// open and reporting through `DocumentEvent::SaveFinished`. Returns
+    /// whether an apply started.
+    pub fn save_for_quit(&mut self, cx: &mut Context<Self>) -> bool {
+        // Armed first: a synchronous report must not leave the quit waiting.
+        self.quit_apply_pending = true;
+        let started = self
+            .data_grid
+            .update(cx, |grid, cx| grid.apply_for_close(cx));
+
+        if !started {
+            self.quit_apply_pending = false;
+        }
+
+        started
+    }
+
+    /// Drops the grid's pending edits for a confirmed quit without applying.
+    pub fn discard_for_quit(&mut self, cx: &mut Context<Self>) {
+        self.data_grid
+            .update(cx, |grid, cx| grid.discard_for_quit(cx));
     }
 
     pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -388,6 +438,36 @@ impl DataDocument {
     pub fn set_row_inspector_tracking(&mut self, tracking: bool, cx: &mut Context<Self>) {
         self.data_grid
             .update(cx, |grid, cx| grid.set_row_inspector_tracking(tracking, cx));
+    }
+
+    /// Opens a collection's JSON view with its editor loaded, for a test in
+    /// another crate that follows a real close route.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn open_collection_json_view_for_test(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.data_grid
+            .update(cx, |grid, cx| grid.open_json_view_for_test(window, cx));
+    }
+
+    /// Replaces a collection's JSON view text as typing would.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_collection_json_text_for_test(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.data_grid
+            .update(cx, |grid, cx| grid.set_json_text_for_test(text, window, cx));
+    }
+
+    /// A collection's JSON view text.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn collection_json_text_for_test(&self, cx: &App) -> String {
+        self.data_grid.read(cx).json_text_for_test(cx)
     }
 
     pub fn refresh_policy(&self, cx: &App) -> RefreshPolicy {

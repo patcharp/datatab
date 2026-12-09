@@ -11,8 +11,10 @@ use std::sync::Arc;
 
 use bson::{Bson, Document, doc};
 use datatab_core::secrecy::{ExposeSecret, SecretString};
+use datatab_core::ssh_refusal::TUNNEL_NOT_OPENED;
 
 use crate::language_service::MongoLanguageService;
+use crate::uri_tunnel;
 use datatab_core::{
     CollectionAggregateRequest, CollectionBrowseRequest, CollectionCountEstimate,
     CollectionCountRequest, CollectionIndexInfo, CollectionSchemaRequest, CollectionSchemaSample,
@@ -535,6 +537,10 @@ impl DbDriver for MongoDriver {
         Some(values)
     }
 
+    fn validate_profile(&self, profile: &ConnectionProfile) -> Result<(), DbError> {
+        uri_tunnel::validate_profile(profile)
+    }
+
     fn connect_with_secrets(
         &self,
         profile: &ConnectionProfile,
@@ -558,8 +564,21 @@ impl DbDriver for MongoDriver {
         let (ssl_params, pem_guard) = prepare_mongo_tls(&config)?;
 
         if config.use_uri {
+            let base_uri = config.uri.as_deref().unwrap_or("");
+            if let Some(tunnel_config) = &config.ssh_tunnel {
+                return self.connect_with_uri_tunnel(
+                    &config,
+                    tunnel_config,
+                    ssh_secret,
+                    password,
+                    schema_settings,
+                );
+            }
+            if uri_tunnel::has_saved_ssh(profile) {
+                return Err(DbError::InvalidProfile(TUNNEL_NOT_OPENED.into()));
+            }
             self.connect_with_uri(
-                config.uri.as_deref().unwrap_or(""),
+                base_uri,
                 config.user.as_deref(),
                 password,
                 config.database,
@@ -619,6 +638,36 @@ impl MongoDriver {
             schema_sample_size,
             show_system_databases,
         }
+    }
+
+    fn connect_with_uri_tunnel(
+        &self,
+        config: &ExtractedMongoConfig,
+        tunnel_config: &SshTunnelConfig,
+        ssh_secret: Option<&str>,
+        password: Option<&str>,
+        schema_settings: MongoSchemaSettings,
+    ) -> Result<Box<dyn Connection>, DbError> {
+        let uri = inject_credentials_into_uri(
+            config.uri.as_deref().unwrap_or(""),
+            config.user.as_deref(),
+            password,
+        );
+        let (client, tunnel) = uri_tunnel::connect(&uri, |host, port| {
+            let OpenedSshTunnel { tunnel, .. } =
+                datatab_ssh::open_tunnel(tunnel_config, ssh_secret, host, port)?;
+            Ok((tunnel.local_port(), tunnel))
+        })?;
+        Ok(Box::new(MongoConnection {
+            client: Arc::new(Mutex::new(client)),
+            default_database: config.database.clone(),
+            schema_settings,
+            ssh_tunnel: Some(tunnel),
+            connection_uri: sanitize_uri(&uri),
+            active_query: RwLock::new(None),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            _tls_pem_guard: None,
+        }))
     }
 
     fn connect_with_uri(
@@ -1155,7 +1204,7 @@ fn split_mongodb_uri_secret(uri: &str) -> FieldExportTransform {
     }
 }
 
-fn inject_credentials_into_uri(
+pub(super) fn inject_credentials_into_uri(
     base_uri: &str,
     user: Option<&str>,
     password: Option<&str>,
@@ -1216,7 +1265,7 @@ fn inject_credentials_into_uri(
 
 /// Fills in a default `appName` when the URI did not already set one via `appName=`,
 /// so a user-supplied value always wins over ours.
-fn apply_default_app_name(options: &mut ClientOptions) {
+pub(super) fn apply_default_app_name(options: &mut ClientOptions) {
     if options.app_name.is_none() {
         options.app_name = Some(datatab_core::client_identity().to_string());
     }
@@ -1289,7 +1338,7 @@ fn format_mongo_uri_error(e: &mongodb::error::Error, uri: &str) -> DbError {
     formatted.into_connection_error()
 }
 
-fn format_mongo_error(e: &mongodb::error::Error, host: &str, port: u16) -> DbError {
+pub(super) fn format_mongo_error(e: &mongodb::error::Error, host: &str, port: u16) -> DbError {
     let formatted = MONGO_ERROR_FORMATTER.format_connection_error(e, host, port);
     formatted.into_connection_error()
 }
@@ -2838,7 +2887,7 @@ impl Connection for MongoConnection {
         let docs: Vec<Document> = insert
             .documents
             .iter()
-            .map(json_to_bson_doc)
+            .map(json_to_bson_insert_doc)
             .collect::<Result<Vec<_>, _>>()?;
 
         if docs.len() == 1 {
@@ -2980,6 +3029,7 @@ impl Connection for MongoConnection {
             | DocumentFeatures::FIELD_PATCH
             | DocumentFeatures::AGGREGATE
             | DocumentFeatures::VISUAL_BUILDER
+            | DocumentFeatures::TYPED_INSERT_NUMBERS
     }
 
     fn document_query_codec(&self) -> Option<&dyn datatab_core::DocumentQueryCodec> {
@@ -3399,7 +3449,18 @@ pub enum MongoOperation {
 }
 
 pub fn json_to_bson_doc(val: &serde_json::Value) -> Result<Document, DbError> {
-    let bson = json_to_bson(val)?;
+    let bson = json_to_bson(val, false, false)?;
+    match bson {
+        Bson::Document(doc) => Ok(doc),
+        _ => Err(DbError::query_failed("Expected BSON document".to_string())),
+    }
+}
+
+/// The insert path reads the extended JSON number objects (`$numberInt`,
+/// `$numberLong`, `$numberDecimal`) as that BSON type; filters, updates, the
+/// command editor and scripts keep reading them as plain documents.
+fn json_to_bson_insert_doc(val: &serde_json::Value) -> Result<Document, DbError> {
+    let bson = json_to_bson(val, false, true)?;
     match bson {
         Bson::Document(doc) => Ok(doc),
         _ => Err(DbError::query_failed("Expected BSON document".to_string())),
@@ -3414,7 +3475,15 @@ pub fn json_array_to_bson_docs(val: &serde_json::Value) -> Result<Vec<Document>,
     arr.iter().map(json_to_bson_doc).collect()
 }
 
-fn json_to_bson(val: &serde_json::Value) -> Result<Bson, DbError> {
+pub(crate) fn is_id_path(path: &str) -> bool {
+    path == "_id" || path.ends_with("._id")
+}
+
+fn json_to_bson(
+    val: &serde_json::Value,
+    under_id: bool,
+    mut read_typed_numbers: bool,
+) -> Result<Bson, DbError> {
     match val {
         serde_json::Value::Null => Ok(Bson::Null),
         serde_json::Value::Bool(b) => Ok(Bson::Boolean(*b)),
@@ -3428,8 +3497,8 @@ fn json_to_bson(val: &serde_json::Value) -> Result<Bson, DbError> {
             }
         }
         serde_json::Value::String(s) => {
-            // Check for ObjectId format (24 hex chars)
-            if s.len() == 24
+            if under_id
+                && s.len() == 24
                 && s.chars().all(|c| c.is_ascii_hexdigit())
                 && let Ok(oid) = bson::oid::ObjectId::parse_str(s)
             {
@@ -3438,7 +3507,10 @@ fn json_to_bson(val: &serde_json::Value) -> Result<Bson, DbError> {
             Ok(Bson::String(s.clone()))
         }
         serde_json::Value::Array(arr) => {
-            let bson_arr: Result<Vec<Bson>, _> = arr.iter().map(json_to_bson).collect();
+            let bson_arr: Result<Vec<Bson>, _> = arr
+                .iter()
+                .map(|item| json_to_bson(item, under_id, read_typed_numbers))
+                .collect();
             Ok(Bson::Array(bson_arr?))
         }
         serde_json::Value::Object(obj) => {
@@ -3462,9 +3534,56 @@ fn json_to_bson(val: &serde_json::Value) -> Result<Bson, DbError> {
                 )));
             }
 
+            if read_typed_numbers
+                && let Some(key) = obj.keys().find(|key| {
+                    matches!(
+                        key.as_str(),
+                        "$numberInt" | "$numberLong" | "$numberDecimal"
+                    )
+                })
+            {
+                if obj.len() == 1
+                    && let Some(serde_json::Value::String(text)) = obj.get(key.as_str())
+                {
+                    match key.as_str() {
+                        "$numberInt" => {
+                            return text.parse::<i32>().map(Bson::Int32).map_err(|error| {
+                                DbError::query_failed(format!("Invalid Int32: {error}"))
+                            });
+                        }
+                        "$numberLong" => {
+                            return text.parse::<i64>().map(Bson::Int64).map_err(|error| {
+                                DbError::query_failed(format!("Invalid Int64: {error}"))
+                            });
+                        }
+                        "$numberDecimal" => {
+                            return text
+                                .parse::<bson::Decimal128>()
+                                .map(Bson::Decimal128)
+                                .map_err(|error| {
+                                    DbError::query_failed(format!("Invalid Decimal128: {error}"))
+                                });
+                        }
+                        _ => {}
+                    }
+                }
+
+                // A malformed typed-number object is a plain document, as it
+                // was before: its nested values are not read as typed numbers.
+                read_typed_numbers = false;
+            }
+
             let mut doc = Document::new();
             for (k, v) in obj {
-                doc.insert(k.clone(), json_to_bson(v)?);
+                let child_under_id = if k.starts_with('$') {
+                    under_id
+                } else {
+                    is_id_path(k)
+                };
+                doc.insert(
+                    k.clone(),
+                    json_to_bson(v, child_under_id, read_typed_numbers)?,
+                );
             }
             Ok(Bson::Document(doc))
         }
@@ -4609,6 +4728,43 @@ mod tests {
     }
 
     #[test]
+    fn insert_hex_note_stays_string() {
+        let hex = "507f1f77bcf86cd799439011";
+        let document = json_to_bson_doc(&serde_json::json!({"note": hex})).unwrap();
+        assert_eq!(document.get("note"), Some(&Bson::String(hex.to_string())));
+    }
+
+    #[test]
+    fn json_to_bson_uses_id_paths_and_explicit_object_ids() {
+        let hex = "507f1f77bcf86cd799439011";
+        let id = Bson::ObjectId(bson::oid::ObjectId::parse_str(hex).unwrap());
+        let text = Bson::String(hex.to_string());
+        let doc = json_to_bson_doc(&serde_json::json!({
+            "$unset": hex,
+            "_id": {"$in": [hex, {"part": hex}]},
+            "author._id": hex,
+            "$or": [{"_id": hex}, {"note": hex}],
+            "field": {"$oid": hex}
+        }))
+        .unwrap();
+        assert_eq!(doc.get("$unset"), Some(&text));
+        assert_eq!(doc.get("author._id"), Some(&id));
+        assert_eq!(doc.get("field"), Some(&id));
+        let ids = doc.get_document("_id").unwrap().get_array("$in").unwrap();
+        assert_eq!(ids[0], id);
+        assert_eq!(ids[1].as_document().unwrap().get("part"), Some(&text));
+        let branches = doc.get_array("$or").unwrap();
+        assert_eq!(branches[0].as_document().unwrap().get("_id"), Some(&id));
+        assert_eq!(branches[1].as_document().unwrap().get("note"), Some(&text));
+        let compound =
+            json_to_bson_doc(&serde_json::json!({"_id": {"part": hex, "nested._id": hex}}))
+                .unwrap();
+        let compound = compound.get_document("_id").unwrap();
+        assert_eq!(compound.get("part"), Some(&text));
+        assert_eq!(compound.get("nested._id"), Some(&id));
+    }
+
+    #[test]
     fn json_to_bson_reads_extended_json_dates() {
         let document =
             json_to_bson_doc(&serde_json::json!({"at": {"$date": "2024-03-09T14:30:05.250Z"}}))
@@ -4621,6 +4777,114 @@ mod tests {
         );
 
         assert!(json_to_bson_doc(&serde_json::json!({"at": {"$date": "yesterday"}})).is_err());
+    }
+
+    #[test]
+    fn insert_reads_extended_json_numbers_at_any_depth() {
+        let document = json_to_bson_insert_doc(&serde_json::json!({
+            "small": {"$numberInt": "5"},
+            "wide": {"$numberLong": "3000000000"},
+            "amount": {"$numberDecimal": "12.50"},
+            "nested": {
+                "items": [
+                    {"$numberInt": "-2147483648"},
+                    {"$numberDecimal": "1.25"}
+                ]
+            }
+        }))
+        .unwrap();
+
+        assert_eq!(document.get("small"), Some(&Bson::Int32(5)));
+        assert_eq!(document.get("wide"), Some(&Bson::Int64(3_000_000_000)));
+        assert_eq!(
+            document.get("amount"),
+            Some(&Bson::Decimal128(
+                "12.50".parse::<bson::Decimal128>().unwrap()
+            ))
+        );
+
+        let nested = document.get_document("nested").unwrap();
+        let items = nested.get_array("items").unwrap();
+        assert_eq!(items[0], Bson::Int32(-2_147_483_648));
+        assert_eq!(
+            items[1],
+            Bson::Decimal128("1.25".parse::<bson::Decimal128>().unwrap())
+        );
+    }
+
+    #[test]
+    fn insert_keeps_plain_and_malformed_number_shapes_as_before() {
+        let document = json_to_bson_insert_doc(&serde_json::json!({
+            "plain": 5,
+            "with_other_keys": {"$numberInt": "5", "other": 1},
+            "non_string": {"$numberLong": 5},
+            "nested_shape": {"$numberInt": {"$numberLong": "5"}}
+        }))
+        .unwrap();
+
+        assert_eq!(document.get("plain"), Some(&Bson::Int64(5)));
+        assert!(matches!(
+            document.get("with_other_keys"),
+            Some(Bson::Document(_))
+        ));
+        assert!(matches!(
+            document.get("non_string"),
+            Some(Bson::Document(_))
+        ));
+        let nested_shape = document.get_document("nested_shape").unwrap();
+        assert!(matches!(
+            nested_shape.get("$numberInt"),
+            Some(Bson::Document(_))
+        ));
+    }
+
+    #[test]
+    fn insert_rejects_a_bad_extended_json_number() {
+        assert!(
+            json_to_bson_insert_doc(&serde_json::json!({"n": {"$numberInt": "five"}})).is_err()
+        );
+        assert!(
+            json_to_bson_insert_doc(&serde_json::json!({"n": {"$numberInt": "3000000000"}}))
+                .is_err()
+        );
+        assert!(
+            json_to_bson_insert_doc(&serde_json::json!({"n": {"$numberLong": "five"}})).is_err()
+        );
+        assert!(
+            json_to_bson_insert_doc(&serde_json::json!({"n": {"$numberDecimal": "five"}})).is_err()
+        );
+    }
+
+    #[test]
+    fn filters_keep_reading_a_number_object_as_a_plain_document() {
+        let document =
+            json_to_bson_doc(&serde_json::json!({"field": {"$numberLong": "5"}})).unwrap();
+
+        assert!(matches!(document.get("field"), Some(Bson::Document(_))));
+    }
+
+    #[test]
+    fn mongodb_reports_typed_insert_numbers() {
+        let uri = "mongodb://127.0.0.1:1/?serverSelectionTimeoutMS=200&connectTimeoutMS=200";
+        let client = Client::with_uri_str(uri).expect("client options parse without a server");
+        let connection = MongoConnection {
+            client: Arc::new(Mutex::new(client)),
+            default_database: Some("testdb".to_string()),
+            schema_settings: MongoSchemaSettings {
+                schema_sample_size: 100,
+                show_system_databases: false,
+            },
+            ssh_tunnel: None,
+            connection_uri: uri.to_string(),
+            active_query: RwLock::new(None),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            _tls_pem_guard: None,
+        };
+
+        assert!(
+            datatab_core::Connection::document_features(&connection)
+                .contains(DocumentFeatures::TYPED_INSERT_NUMBERS)
+        );
     }
 
     #[test]

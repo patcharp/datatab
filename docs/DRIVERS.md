@@ -43,7 +43,7 @@ The capability flags listed below are exactly the ones each driver's
 | SQLite | Relational | SQL | Views, indexes, foreign keys, check/unique constraints, prepared statements, insert/update/delete, pagination, sorting, filtering, CSV/JSON export, query cancellation, transactional DDL, multi-statement | Embedded file driver: no network, SSH tunnel, or TLS; no multi-schema namespace. |
 | SQL Server | Relational | SQL | Relational base + schemas, SSH tunnel, SSL, auth, foreign keys, check/unique constraints, transactional DDL, routines, multi-statement | Built on `tiberius`; named-instance lookup unavailable through SSH tunnel; multi-result-set batches return the last set as primary. |
 | MongoDB | Document | MongoQuery | Document base + aggregation, SSH tunnel, indexes | MongoDB shell-style syntax only (no SQL); no query cancellation; parser scoped to supported command patterns. |
-| Redis | Key-Value | RedisCommands | Key-value base + multiple databases, TTL, key types, value size, rename, bulk get, stream range/add/delete, auth, SSH tunnel, SSL | Redis command syntax only (no SQL); no query cancellation; SSH tunneling unavailable in URI mode. |
+| Redis | Key-Value | RedisCommands | Key-value base + multiple databases, TTL, key types, value size, rename, bulk get, stream range/add/delete, auth, SSH tunnel, SSL | Redis command syntax only (no SQL); no query cancellation; SSH tunneling supports standalone servers only, and Cluster and Sentinel are refused when SSH is enabled. |
 | InfluxDB | Time Series | InfluxQuery | Auth, multiple databases, pagination, CSV/JSON export | v1 and v2 in one crate; InfluxQL on both, Flux on v2 only; read-only (no INSERT/UPDATE/DELETE); no transactions. |
 | ClickHouse | Relational | SQL | TLS modes (disable, require, verify-ca, verify-full), private CA and mTLS, multiple databases, views, auth, pagination, sorting, filtering, grouping, joins, CTEs, windows, CSV/JSON export | HTTP(S), including ClickHouse Cloud; read-oriented DataTab integration with no structured mutations, DDL, transactions, SSH tunneling, or query parameters. |
 | TursoDB | Relational | SQL | Auth token, views, indexes, foreign keys, check/unique constraints, prepared statements, insert/update/delete, pagination, sorting, filtering, CSV/JSON export, transactions, transactional DDL, multi-statement | Remote Turso / libSQL over HTTP (`libsql://`, or `http://` for a local `sqld`); interactive transactions run on per-document server streams; no query cancellation, SSH tunnel, replicas, or database switching. |
@@ -107,8 +107,8 @@ supported and query cancellation is unavailable. See
 
 Key-value driver covering strings, hashes, lists, sets, sorted sets, and
 streams, plus key scanning, TTL operations, rename, bulk get, and multiple
-logical databases. SQL is not supported and SSH tunneling is unavailable in URI
-mode. See
+logical databases. SQL is not supported. SSH tunneling supports standalone
+servers only, and Cluster and Sentinel are refused when SSH is enabled. See
 [`crates/datatab_driver_redis/README.md`](../crates/datatab_driver_redis/README.md).
 
 ### InfluxDB

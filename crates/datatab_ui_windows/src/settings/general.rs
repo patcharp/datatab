@@ -1,5 +1,5 @@
 use crate::tokens::{FormMetrics, SettingsMetrics};
-use datatab_app::keymap::{KeyChord, Modifiers};
+use datatab_app::keymap::Modifiers;
 use datatab_components::controls::Button as FluxButton;
 use datatab_components::controls::{Checkbox, Dropdown, Input, InputState};
 use datatab_components::icons::AppIcon;
@@ -277,7 +277,7 @@ impl GeneralSection {
             }
             Some(GeneralFormRow::VimLeader) => {
                 self.dropdown_vim_leader
-                    .update(cx, |dropdown, cx| dropdown.toggle_open(cx));
+                    .update(cx, |dropdown, cx| dropdown.focus_and_open(window, cx));
                 cx.notify();
             }
             Some(GeneralFormRow::TableAlias) => {
@@ -311,12 +311,12 @@ impl GeneralSection {
             }
             Some(GeneralFormRow::DefaultRefreshPolicy) => {
                 self.dropdown_refresh_policy
-                    .update(cx, |dropdown, cx| dropdown.toggle_open(cx));
+                    .update(cx, |dropdown, cx| dropdown.focus_and_open(window, cx));
                 cx.notify();
             }
             Some(GeneralFormRow::ToastTimeout) => {
                 self.dropdown_toast_timeout
-                    .update(cx, |dropdown, cx| dropdown.toggle_open(cx));
+                    .update(cx, |dropdown, cx| dropdown.focus_and_open(window, cx));
                 cx.notify();
             }
             Some(GeneralFormRow::SendErrorReports) => {
@@ -479,46 +479,27 @@ impl GeneralSection {
         }
     }
 
-    fn handle_open_dropdown(
+    pub(super) fn accept_open_dropdown_on_tab(
         &mut self,
-        chord: &KeyChord,
+        forward: bool,
+        owner: &FocusHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(dropdown_entity) = self.current_dropdown().cloned() else {
+        let Some(dropdown) = self
+            .current_dropdown()
+            .filter(|dropdown| dropdown.read(cx).is_open())
+        else {
             return false;
         };
-
-        if !dropdown_entity.read(cx).is_open() {
-            return false;
+        dropdown.update(cx, |dropdown, cx| dropdown.accept_selection(cx));
+        owner.focus(window, cx);
+        if forward {
+            self.gen_move_down();
+        } else {
+            self.gen_move_up();
         }
-
-        match (chord.key.as_str(), chord.modifiers) {
-            ("j", modifiers) | ("down", modifiers) if modifiers == Modifiers::none() => {
-                dropdown_entity.update(cx, |dropdown, cx| dropdown.select_next_item(cx));
-            }
-            ("k", modifiers) | ("up", modifiers) if modifiers == Modifiers::none() => {
-                dropdown_entity.update(cx, |dropdown, cx| dropdown.select_prev_item(cx));
-            }
-            ("enter", modifiers) if modifiers == Modifiers::none() => {
-                dropdown_entity.update(cx, |dropdown, cx| dropdown.accept_selection(cx));
-            }
-            ("escape", modifiers) if modifiers == Modifiers::none() => {
-                dropdown_entity.update(cx, |dropdown, cx| dropdown.close(cx));
-            }
-            ("tab", modifiers) if modifiers == Modifiers::none() => {
-                dropdown_entity.update(cx, |dropdown, cx| dropdown.accept_selection(cx));
-                self.gen_move_down();
-                self.gen_focus_current_input(window, cx);
-            }
-            ("tab", modifiers) if modifiers == Modifiers::shift() => {
-                dropdown_entity.update(cx, |dropdown, cx| dropdown.accept_selection(cx));
-                self.gen_move_up();
-                self.gen_focus_current_input(window, cx);
-            }
-            _ => return false,
-        }
-
+        self.gen_focus_current_input(window, cx);
         cx.notify();
         true
     }
@@ -563,10 +544,6 @@ impl GeneralSection {
             return;
         }
 
-        if self.handle_open_dropdown(&chord, window, cx) {
-            return;
-        }
-
         match (chord.key.as_str(), chord.modifiers) {
             ("j", modifiers) | ("down", modifiers) if modifiers == Modifiers::none() => {
                 self.gen_move_down();
@@ -603,7 +580,8 @@ impl GeneralSection {
                 self.gen_move_first();
                 cx.notify();
             }
-            ("G", modifiers) if modifiers == Modifiers::none() => {
+            // `G` arrives as `g` with Shift, not as an uppercase key.
+            ("g", modifiers) if modifiers == Modifiers::shift() => {
                 self.gen_move_last();
                 cx.notify();
             }
@@ -1448,6 +1426,8 @@ impl GeneralSection {
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
                     this.select_row(row);
+                    this.gen_editing_field = false;
+                    this.switching_input = false;
                     cx.notify();
                 }),
             ),

@@ -387,6 +387,12 @@ pub struct PaneHandle {
     /// [`PaneHandle::has_close_policy`] rather than reading the field directly.
     pub decides_own_close: Option<Box<dyn Fn(&App) -> bool>>,
 
+    /// Reports whether a write this document already sent to its store is
+    /// still in flight. Such a write lands whatever the tab does, so the
+    /// unsaved-changes dialog offers no discard for it. `None` for documents
+    /// that never send one.
+    pub write_in_flight: Option<Box<dyn Fn(&App) -> bool>>,
+
     /// Reports what quitting means for the document's pending edits (see
     /// [`QuitDisposition`]). `None` for documents that do not take part in
     /// the quit check.
@@ -481,6 +487,7 @@ impl PaneHandle {
             apply_for_close: None,
             resolve_close: None,
             decides_own_close: None,
+            write_in_flight: None,
             quit_disposition: None,
             save_for_quit: None,
             discard_for_quit: None,
@@ -665,6 +672,16 @@ impl PaneHandle {
                 .decides_own_close
                 .as_ref()
                 .is_none_or(|decides| decides(cx))
+    }
+
+    /// Whether a write this document already sent has not landed yet.
+    ///
+    /// A sent write lands whatever the tab does, so a close cannot take it
+    /// back.
+    pub fn write_in_flight(&self, cx: &App) -> bool {
+        self.write_in_flight
+            .as_ref()
+            .is_some_and(|in_flight| in_flight(cx))
     }
 
     /// Asks the document what closing means now.

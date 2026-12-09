@@ -12,7 +12,7 @@ The first commit that added this directory carries the published source unchange
 
 ## Local patch list
 
-- `src/linux/wayland/client.rs`: a `wl_keyboard` `Keymap` event keeps the held modifiers.
+- `patches/l01-keymap-keeps-modifiers.patch` — `src/linux/wayland/client.rs`: a `wl_keyboard` `Keymap` event keeps the held modifiers.
   Upstream replaces the xkb state with `xkb::State::new`, which starts with no modifiers, and
   only a later `Modifiers` event sets them again. A compositor that switches between keyboards
   sends the new keymap while keys are held, and Hyprland then delivers the next key before any
@@ -24,11 +24,11 @@ The first commit that added this directory carries the published source unchange
   latched and locked modifier masks and the locked layout from the previous one. The masks
   are copied bit for bit, which assumes both keymaps order their modifiers the same way, as
   keymaps compiled from xkeyboard-config do. Covered by
-  `a_new_keymap_keeps_the_held_modifiers` (`cargo test -p gpui-pre-linux --lib`), which needs
+  `a_new_keymap_keeps_the_held_modifiers` in the library tests, which needs
   the xkeyboard-config data files. Reported upstream as
   [zed-industries/zed#65650](https://github.com/zed-industries/zed/issues/65650).
 
-- `src/linux/wayland/window.rs`, `src/linux/wayland/client.rs`: a window keeps drawing while
+- `patches/l02-frames-without-callbacks.patch` — `src/linux/wayland/window.rs`, `src/linux/wayland/client.rs`: a window keeps drawing while
   the compositor withholds frame callbacks. Upstream waits in `AwaitingCallback` after every
   present, ignores frame requests in that state, and leaves it only on a `wl_surface.frame`
   callback. Hyprland sends none to a surface on a hidden workspace, so a window there stopped
@@ -61,12 +61,18 @@ The first commit that added this directory carries the published source unchange
   - A window with nothing requested arms no timer, so an idle hidden window stays idle.
   - Each tick bumps a timer generation, and a timer armed before the latest tick is ignored,
     so a callback that arrives first, or a late callback after a timer draw, adds no draw.
-  Covered by `frame_loop_tests` (`cargo test -p gpui-pre-linux --lib`).
+  Covered by `frame_loop_tests` in the library tests.
 
-## Refreshing
+## Refresh
 
-Replace this directory with the new published crate, re-apply the patches above, and bump
-the `gpui-pre-platform` version in the root `Cargo.toml`. When a published `gpui-pre-linux`
-keeps the modifiers on a keymap change itself, drop that patch; when it keeps drawing while
-frame callbacks are withheld, drop that one. With neither left, delete this directory and its
-`[patch.crates-io]` entry.
+From the repository root, set `H` to the resource-limit wrapper you build with (or leave it empty) and run
+`$H vendor/gpui-pre-linux/refresh.sh <version> <sha256>`. Use the version's checksum from the crates.io index. The checksum for the current version is recorded above.
+The script verifies the archive before replacing the crate and applies these files from `patches/` in order:
+
+1. `l01-keymap-keeps-modifiers.patch`
+2. `l02-frames-without-callbacks.patch`
+
+After resolving a tagged `.rej`, use plain `git diff` against the tree immediately before that patch to regenerate it from the merged tree. The cutter maps describe only the versions used in #558.
+Remove resolved rejects and repeat the refresh. Check `git status` for unexpected changes.
+Keep the root `[patch.crates-io]` path entry. For each registry dependency that moves, run `$H cargo update -p <crate> --precise <version>`.
+Update the matching `gpui-pre-platform` pin in the root `Cargo.toml`. Run `$H cargo check -p gpui-pre-linux --locked` and the affected library test, for example `$H cargo test -p gpui-pre-linux --locked --lib a_new_keymap_keeps_the_held_modifiers`. Drop each patch when upstream provides its behavior. When both land, remove the directory and its path entry.

@@ -7,7 +7,7 @@
 //! tests in `context_menu::toolbar` (`m`, then the Toolbar submenu).
 
 use super::fk_navigation::{orders_result, orders_with_customer_fk};
-use super::rail_keys::{host_in_rail, host_table_grid_with_rail};
+use super::rail_keys::{host_in_rail, host_table_grid_with_rail, leave_field};
 use super::register_stub_connection;
 use super::{DataGridPanel, DataSource, StubConnection};
 use crate::keyboard_coverage::DATA_GRID;
@@ -224,6 +224,9 @@ fn the_sql_builder_rail_is_covered(cx: &mut TestAppContext) {
             .clone()
             .expect("the builder is open")
     });
+    // A puts the keyboard in the new condition's column field; the rail keys
+    // below work the rail, so give it back.
+    leave_field(&builder, window);
     let rail_menu: Vec<String> = window.update(|_, cx| {
         use datatab_components::composites::RailOwner as _;
 

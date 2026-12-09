@@ -27,6 +27,7 @@ datatab_driver_ipc.workspace = true
 datatab_audit.workspace = true
 datatab_diagnostics.workspace = true
 datatab_storage.workspace = true
+rfd.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
 log.workspace = true
 interprocess.workspace = true

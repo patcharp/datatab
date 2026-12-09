@@ -46,6 +46,9 @@ pub struct DirtySummaryEntry {
     /// What this entry's pending edits are brought to when the dialog's confirm
     /// action runs.
     pub action: CloseAction,
+    /// The document has already sent a write that has not landed. It lands
+    /// whatever the tab does, so the dialog offers no discard for it.
+    pub write_in_flight: bool,
 }
 
 /// Request payload for `pending_modal_open` on the workspace.
@@ -136,6 +139,15 @@ impl ModalUnsavedChanges {
         self.selected
             .iter()
             .filter_map(|(id, &checked)| if checked { Some(*id) } else { None })
+            .collect()
+    }
+
+    /// The ids of the documents whose write is already sent.
+    fn sent_write_ids(&self) -> Vec<DocumentId> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.write_in_flight)
+            .map(|entry| entry.id)
             .collect()
     }
 
@@ -278,6 +290,15 @@ impl Render for ModalUnsavedChanges {
             this.close(cx);
         });
 
+        let on_wait = cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
+            // A sent write lands whatever the tab does, so waiting is the only
+            // way to close over it: the document's own close path arm asks to
+            // close once the write does, and stays open if it fails.
+            let ids = this.sent_write_ids();
+            cx.emit(UnsavedChangesOutcome::SaveSelected(ids));
+            this.close(cx);
+        });
+
         let on_cancel = cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
             this.cancel(cx);
         });
@@ -289,17 +310,31 @@ impl Render for ModalUnsavedChanges {
             this.confirm(cx);
         });
 
-        let footer = div()
-            .flex()
-            .items_center()
-            .gap(ModalMetrics::FOOTER_GAP)
-            .child(
+        let mut footer = div().flex().items_center().gap(ModalMetrics::FOOTER_GAP);
+
+        // A write already sent cannot be taken back, so the dialog offers no
+        // discard while one is listed: it offers to wait for it instead.
+        let sent = self.sent_write_ids();
+
+        footer = if sent.is_empty() {
+            footer.child(
                 Button::new(
                     "unsaved-discard",
                     datatab_i18n::t!("modals.unsaved_changes.dont_save"),
                 )
                 .on_click(on_discard),
             )
+        } else {
+            footer.child(
+                Button::new(
+                    "unsaved-wait",
+                    datatab_i18n::t!("modals.unsaved_changes.wait_then_close"),
+                )
+                .on_click(on_wait),
+            )
+        };
+
+        let footer = footer
             .child(
                 Button::new(
                     "unsaved-cancel",
@@ -358,6 +393,7 @@ mod tests {
             name: name.to_string(),
             summary: "+3/-1 lines".to_string(),
             action: CloseAction::Save,
+            write_in_flight: false,
         }
     }
 
@@ -432,6 +468,7 @@ mod tests {
             "modals.unsaved_changes.cannot_save.one",
             "modals.unsaved_changes.cannot_save.many",
             "modals.unsaved_changes.dont_save",
+            "modals.unsaved_changes.wait_then_close",
             "modals.unsaved_changes.cancel",
         ];
 
@@ -549,6 +586,7 @@ mod confirm_keyboard_tests {
                             name: "query.sql".to_string(),
                             summary: "+1/-1 lines".to_string(),
                             action: CloseAction::Save,
+                            write_in_flight: false,
                         }],
                     },
                     cx,
@@ -576,5 +614,182 @@ mod confirm_keyboard_tests {
         );
         let visible = cx.update(|cx| modal.read(cx).is_visible());
         assert!(visible, "the dialog stays open for the user to choose");
+    }
+
+    /// Enter and Escape never discard: with a sent write listed, Enter
+    /// resolves as a save and Escape as a cancel, and the dialog emits no
+    /// `DiscardAll`.
+    #[gpui::test]
+    fn enter_and_escape_never_discard_a_sent_write(cx: &mut TestAppContext) {
+        let id = DocumentId(Uuid::new_v4());
+        let modal = cx.new(ModalUnsavedChanges::new);
+
+        cx.update(|cx| {
+            modal.update(cx, |modal, cx| {
+                modal.open(
+                    UnsavedChangesRequest {
+                        entries: vec![DirtySummaryEntry {
+                            id,
+                            name: "orders".to_string(),
+                            summary: "Apply · Saving changes…".to_string(),
+                            action: CloseAction::Apply,
+                            write_in_flight: true,
+                        }],
+                    },
+                    cx,
+                );
+            });
+        });
+
+        let outcomes: Rc<RefCell<Vec<UnsavedChangesOutcome>>> = Rc::new(RefCell::new(Vec::new()));
+        let sink = outcomes.clone();
+        cx.update(|cx| {
+            cx.subscribe(&modal, move |_, event: &UnsavedChangesOutcome, _| {
+                sink.borrow_mut().push(event.clone());
+            })
+            .detach();
+        });
+
+        cx.update(|cx| {
+            modal.update(cx, |modal, cx| modal.confirm(cx));
+            modal.update(cx, |modal, cx| modal.cancel(cx));
+        });
+
+        let outcomes = outcomes.borrow();
+        assert!(
+            !outcomes
+                .iter()
+                .any(|outcome| matches!(outcome, UnsavedChangesOutcome::DiscardAll(_))),
+            "the keyboard must never discard a sent write: {outcomes:?}"
+        );
+    }
+}
+
+/// What the dialog offers for a document whose write is already sent (#746).
+#[cfg(test)]
+mod sent_write_tests {
+    // Explicit imports rather than the parent glob: combining `use super::*`
+    // with `#[gpui::test]` sends the gpui_macros expansion into unbounded
+    // recursion.
+    use super::{
+        CloseAction, DirtySummaryEntry, ModalUnsavedChanges, UnsavedChangesOutcome,
+        UnsavedChangesRequest,
+    };
+    use crate::theme;
+    use datatab_core::document_id::DocumentId;
+    use gpui::prelude::*;
+    use gpui::{
+        AnyView, Bounds, Context, Modifiers, Pixels, Point, TestAppContext, VisualTestContext,
+        Window, div, point,
+    };
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct Host {
+        modal: AnyView,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(self.modal.clone())
+        }
+    }
+
+    /// Opens the dialog with `entries` and hands its window and the outcomes
+    /// it emits to `check`.
+    fn with_dialog(
+        cx: &mut TestAppContext,
+        entries: Vec<DirtySummaryEntry>,
+        check: impl FnOnce(&mut VisualTestContext, &Rc<RefCell<Vec<UnsavedChangesOutcome>>>),
+    ) {
+        cx.update(theme::init);
+
+        let modal = cx.update(|cx| {
+            let modal = cx.new(ModalUnsavedChanges::new);
+            modal.update(cx, |modal, cx| {
+                modal.open(UnsavedChangesRequest { entries }, cx);
+            });
+            modal
+        });
+
+        let outcomes: Rc<RefCell<Vec<UnsavedChangesOutcome>>> = Rc::new(RefCell::new(Vec::new()));
+        let sink = outcomes.clone();
+        cx.update(|cx| {
+            cx.subscribe(&modal, move |_, event: &UnsavedChangesOutcome, _| {
+                sink.borrow_mut().push(event.clone());
+            })
+            .detach();
+        });
+
+        let (_, window) = cx.add_window_view({
+            let modal = modal.clone();
+            move |_, _| Host {
+                modal: modal.into(),
+            }
+        });
+        window.run_until_parked();
+
+        check(window, &outcomes);
+    }
+
+    fn entry(id: DocumentId, write_in_flight: bool) -> DirtySummaryEntry {
+        DirtySummaryEntry {
+            id,
+            name: "orders".to_string(),
+            summary: "Apply · Saving changes…".to_string(),
+            action: CloseAction::Apply,
+            write_in_flight,
+        }
+    }
+
+    fn center(bounds: Bounds<Pixels>) -> Point<Pixels> {
+        point(
+            bounds.origin.x + bounds.size.width / 2.0,
+            bounds.origin.y + bounds.size.height / 2.0,
+        )
+    }
+
+    /// A write already sent lands whatever the tab does, so the dialog offers
+    /// to wait for it instead of offering a discard that cannot stop it.
+    #[gpui::test]
+    fn a_sent_write_offers_wait_and_never_discard(cx: &mut TestAppContext) {
+        let id = DocumentId::new();
+        with_dialog(cx, vec![entry(id, true)], |window, outcomes| {
+            let wait = window
+                .debug_bounds("unsaved-wait")
+                .expect("the dialog offers to wait for a sent write");
+            assert!(
+                window.debug_bounds("unsaved-discard").is_none(),
+                "a sent write cannot be discarded, so the dialog must not offer it"
+            );
+
+            window.simulate_click(center(wait), Modifiers::none());
+            window.run_until_parked();
+
+            let outcomes = outcomes.borrow();
+            assert_eq!(outcomes.len(), 1, "one answer, got {outcomes:?}");
+            assert!(
+                outcomes.first().is_some_and(
+                    |outcome| matches!(outcome, UnsavedChangesOutcome::SaveSelected(ids) if ids == &[id])
+                ),
+                "waiting keeps the sent write and asks to close once it lands: {outcomes:?}"
+            );
+        });
+    }
+
+    /// Work that is not sent yet keeps today's dialog: "Don't save" stays.
+    #[gpui::test]
+    fn unsent_work_still_offers_discard(cx: &mut TestAppContext) {
+        let id = DocumentId::new();
+        with_dialog(cx, vec![entry(id, false)], |window, _outcomes| {
+            assert!(
+                window.debug_bounds("unsaved-discard").is_some(),
+                "unsent work can still be discarded"
+            );
+            assert!(
+                window.debug_bounds("unsaved-wait").is_none(),
+                "nothing is in flight, so there is nothing to wait for"
+            );
+        });
     }
 }

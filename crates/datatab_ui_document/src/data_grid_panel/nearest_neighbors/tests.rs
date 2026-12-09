@@ -469,6 +469,35 @@ fn a_table_without_a_vector_facet_offers_no_similar_rows(cx: &mut TestAppContext
     assert!(calls.executed.is_empty());
 }
 
+/// A running save owns the grid, so the keyboard command is ignored like the
+/// row menu's entry for it: no search may start until the save's reload lands.
+#[gpui::test]
+fn find_similar_rows_is_ignored_while_a_save_runs(cx: &mut TestAppContext) {
+    let (panel, calls, _, window) = open_table(true, cx);
+    select_second_row(&panel, window);
+    window.update(|_, app| {
+        let table_state = panel
+            .read(app)
+            .grid_table
+            .table_state
+            .clone()
+            .expect("a table");
+        table_state.update(app, |state, _| state.set_editing_suspended(true));
+    });
+
+    assert!(
+        find_similar_rows(&panel, window),
+        "the key is consumed while a save runs"
+    );
+
+    let calls = calls.lock().unwrap();
+    assert!(
+        calls.neighbor_requests.is_empty(),
+        "the command must not start a search while a save runs"
+    );
+    assert!(calls.executed.is_empty());
+}
+
 #[gpui::test]
 fn similar_rows_replace_the_page_with_the_neighbors_and_their_distance(cx: &mut TestAppContext) {
     let (panel, calls, _, window) = open_table(true, cx);

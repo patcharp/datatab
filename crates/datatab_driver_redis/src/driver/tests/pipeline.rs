@@ -1,20 +1,16 @@
 use super::*;
 use datatab_core::access::{AccessHandle, AccessKind, AccessManager};
+use datatab_core::ssh_refusal::CLUSTER_OR_SENTINEL;
 use datatab_core::values::{CompositeValueResolver, ValueCache, ValueRef};
 use datatab_core::{CancelToken, PipelineInput, pipeline_state_channel, run_pipeline};
 use std::future::Future;
 use std::pin::pin;
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 // These fixtures complete synchronously and must never wait on external work.
 fn run_ready<F: Future>(future: F) -> F::Output {
-    struct NoopWake;
-    impl Wake for NoopWake {
-        fn wake(self: Arc<Self>) {}
-    }
-    let waker = Waker::from(Arc::new(NoopWake));
-    match pin!(future).poll(&mut Context::from_waker(&waker)) {
+    match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(output) => output,
         Poll::Pending => panic!("pipeline fixture unexpectedly waited on external work"),
     }
@@ -268,6 +264,21 @@ fn valid_profiles_keep_direct_ssh_and_proxy_access_and_resolved_values() {
                 ("password".into(), ValueRef::literal("fixture-password")),
             ]);
             let (sender, _watcher) = pipeline_state_channel();
+            if matches!(topology, "cluster" | "sentinel") && matches!(kind, AccessKind::Ssh { .. })
+            {
+                let Err(error) = run_ready(run_pipeline(
+                    input(profile, Arc::new(ForbiddenAccess)),
+                    &sender,
+                )) else {
+                    panic!("expected Redis {topology} over SSH to be refused");
+                };
+                assert_eq!(error.stage, "driver_connect");
+                let DbError::InvalidProfile(message) = error.source else {
+                    panic!("expected an invalid profile error for Redis {topology} over SSH");
+                };
+                assert_eq!(message, CLUSTER_OR_SENTINEL);
+                continue;
+            }
             let output = run_ready(run_pipeline(
                 input(profile, Arc::new(ExpectedAccess(kind.clone()))),
                 &sender,

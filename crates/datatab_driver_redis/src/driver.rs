@@ -8,6 +8,7 @@ use std::sync::Arc;
 use redis::cluster_routing::{RoutingInfo, SingleNodeRoutingInfo};
 
 use datatab_core::secrecy::{ExposeSecret, SecretString};
+use datatab_core::ssh_refusal::TUNNEL_NOT_OPENED;
 
 use crate::language_service::RedisLanguageService;
 use crate::sentinel_resolver::TlsSentinelResolver;
@@ -48,6 +49,8 @@ use crate::transport::{
 };
 use redis::IntoConnectionInfo;
 use redis::sentinel::{SentinelClient, SentinelNodeConnectionInfo, SentinelServerType};
+
+mod uri_tunnel;
 
 pub static REDIS_FORM: LazyLock<DriverFormDef> = LazyLock::new(|| DriverFormDef {
     tabs: vec![
@@ -429,6 +432,10 @@ impl RedisDriver {
                 }))
             }
             TopologyProbe::Cluster => {
+                if params.tunneled {
+                    return Err(uri_tunnel::unsupported_ssh_topology());
+                }
+
                 validate_cluster_database(params.database)?;
 
                 let mut cluster_connection =
@@ -449,7 +456,13 @@ impl RedisDriver {
                     _ssh_tunnel: params.ssh_tunnel,
                 }))
             }
-            TopologyProbe::SentinelService => Err(unconfigured_sentinel_topology()),
+            TopologyProbe::SentinelService => {
+                if params.tunneled {
+                    Err(uri_tunnel::unsupported_ssh_topology())
+                } else {
+                    Err(unconfigured_sentinel_topology())
+                }
+            }
         }
     }
 
@@ -608,6 +621,7 @@ impl RedisDriver {
             topology: config.topology,
             sentinel_master_name: config.sentinel_master_name.as_deref(),
             additional_nodes: &config.additional_nodes,
+            tunneled: true,
             ssh_tunnel: Some(tunnel),
         })
     }
@@ -929,7 +943,32 @@ impl DbDriver for RedisDriver {
     }
 
     fn validate_profile(&self, profile: &ConnectionProfile) -> Result<(), DbError> {
+        if let DbConfig::Redis {
+            use_uri: true,
+            uri,
+            ssh_tunnel,
+            topology,
+            ..
+        } = &profile.config
+            && (ssh_tunnel.is_some() || uri_tunnel::has_saved_ssh(profile))
+        {
+            let uri = uri.as_deref().unwrap_or_default();
+            let topology = parse_configured_topology(topology.as_deref())?;
+            // Keep the existing Sentinel TLS diagnostic even when SSH is enabled.
+            if topology != ConfiguredTopology::Sentinel || !is_tls_uri(uri) {
+                uri_tunnel::validate(uri, topology)?;
+            }
+        }
+
         let config = extract_redis_config(&profile.config)?;
+        let ssh_enabled = config.ssh_tunnel.is_some() || uri_tunnel::has_saved_ssh(profile);
+
+        // Fields mode keeps topology in the profile, so it is refused before any
+        // network call. URI mode is handled above by `uri_tunnel::validate`.
+        if !config.use_uri && ssh_enabled && config.topology == ConfiguredTopology::Cluster {
+            return Err(uri_tunnel::unsupported_ssh_topology());
+        }
+
         if config.topology != ConfiguredTopology::Sentinel {
             return Ok(());
         }
@@ -960,6 +999,9 @@ impl DbDriver for RedisDriver {
                 "Redis Sentinel TLS requires Direct access".into(),
             ));
         }
+        if ssh_enabled {
+            return Err(uri_tunnel::unsupported_ssh_topology());
+        }
         Ok(())
     }
 
@@ -976,13 +1018,7 @@ impl DbDriver for RedisDriver {
         let ssh_secret = ssh_secret.map(|value| value.expose_secret());
 
         if config.use_uri {
-            if config.ssh_tunnel.is_some() {
-                return Err(DbError::InvalidProfile(
-                    "SSH tunnel is not supported when URI mode is enabled for Redis".to_string(),
-                ));
-            }
-
-            return self.connect_with_uri(UriConnectParams {
+            let params = UriConnectParams {
                 uri: config.uri.as_deref().unwrap_or_default(),
                 user: config.user.as_deref(),
                 password,
@@ -990,7 +1026,14 @@ impl DbDriver for RedisDriver {
                 topology: config.topology,
                 sentinel_master_name: config.sentinel_master_name.as_deref(),
                 additional_nodes: &config.additional_nodes,
-            });
+            };
+            if let Some(tunnel_config) = &config.ssh_tunnel {
+                return uri_tunnel::connect_uri_via_ssh(params, tunnel_config, ssh_secret);
+            }
+            if uri_tunnel::has_saved_ssh(profile) {
+                return Err(DbError::InvalidProfile(TUNNEL_NOT_OPENED.into()));
+            }
+            return self.connect_with_uri(params);
         }
 
         if let Some(tunnel_config) = config.ssh_tunnel.as_ref() {
@@ -1009,6 +1052,7 @@ impl DbDriver for RedisDriver {
                 topology: config.topology,
                 sentinel_master_name: config.sentinel_master_name.as_deref(),
                 additional_nodes: &config.additional_nodes,
+                tunneled: uri_tunnel::has_saved_ssh(profile),
                 ssh_tunnel: None,
             })
         }
@@ -1055,6 +1099,9 @@ struct DirectConnectParams<'a> {
     topology: ConfiguredTopology,
     sentinel_master_name: Option<&'a str>,
     additional_nodes: &'a [(String, u16)],
+    /// Whether the host and port above reach the server through an SSH tunnel,
+    /// either opened inline or redirected by a saved tunnel profile.
+    tunneled: bool,
     ssh_tunnel: Option<SshTunnel>,
 }
 
@@ -4632,6 +4679,7 @@ pub(crate) fn redis_first_line_range(query: &str) -> TextPositionRange {
 #[cfg(test)]
 mod tests {
     mod pipeline;
+    mod ssh_topology;
     mod tls_metadata;
 
     use super::*;

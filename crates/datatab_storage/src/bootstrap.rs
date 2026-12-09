@@ -255,13 +255,6 @@ impl StorageRuntime {
         }
     }
 
-    /// The temporary directory an in-memory runtime owns and removes on drop,
-    /// or `None` for a runtime backed by a real path. Callers keep their own
-    /// test files under it so a test never writes to the user's data directory.
-    pub fn temp_root(&self) -> Option<&Path> {
-        self.owned_temp_dir.as_ref().map(|dir| dir.path.as_path())
-    }
-
     /// Returns the path to the unified database.
     pub fn datatab_db_path(&self) -> &Path {
         &self.datatab_db_path
@@ -466,6 +459,32 @@ impl StorageRuntime {
                 details: e.to_string(),
             }
         })
+    }
+
+    /// Opens one `synchronous = FULL` connection shared by the audit writer,
+    /// the pending execution store and the decision writer. Binding them
+    /// together is what makes a decision and its audit row one transaction.
+    pub fn audit_and_pending_executions(
+        &self,
+    ) -> Result<
+        (
+            AuditRepository,
+            crate::pending_executions::SqlitePendingExecutionStore,
+            crate::pending_executions::SqliteDecisionWriter,
+        ),
+        StorageError,
+    > {
+        let conn = sqlite::open_database_full(&self.datatab_db_path)?;
+        let conn = Arc::new(std::sync::Mutex::new(conn));
+        let audit = AuditRepository::new(conn.clone());
+        let pending = crate::pending_executions::SqlitePendingExecutionStore::new(conn.clone())
+            .map_err(|e| StorageError::Migration {
+                kind: "pending_executions".to_string(),
+                details: e.to_string(),
+            })?;
+        let writer = crate::pending_executions::SqliteDecisionWriter::new(conn);
+
+        Ok((audit, pending, writer))
     }
 
     /// Returns the artifact store for scratch/shadow path management.

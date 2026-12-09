@@ -27,6 +27,32 @@ use super::{
 };
 
 impl ConnectionManagerWindow {
+    /// Help line under the password field. The selected value source decides
+    /// it: an auth session field is resolved through the auth profile at
+    /// connect time, while every other source shows its own hint or nothing.
+    /// The driver contributes only its own password-field help and never a
+    /// claim about the selected source.
+    pub(super) fn password_help_text(&self, cx: &App) -> Option<String> {
+        let driver_help = self
+            .form
+            .selected_driver
+            .as_ref()
+            .and_then(|driver| driver.form_definition().main_tab())
+            .and_then(|tab| {
+                tab.sections
+                    .iter()
+                    .flat_map(|section| section.fields.iter())
+                    .find(|field| field.id == "password")
+                    .and_then(|field| field.help.clone())
+            });
+
+        self.form
+            .password_value_source_selector
+            .read(cx)
+            .source_hint(&self.form.input_password.read(cx).value(), cx)
+            .or(driver_help)
+    }
+
     /// Build a form row of the connection form: the label in the 170 px
     /// column (with the required marker), the control on the right and an
     /// optional muted help line under it.
@@ -83,23 +109,22 @@ impl ConnectionManagerWindow {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_password_field(
         &self,
         show_focus: bool,
         show_save_checkbox: bool,
         save_password: bool,
         _ring_color: Hsla,
-        help_text: Option<String>,
         label: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let focus = self.form_focus;
-        let password_source = self.form.password_value_source_selector.read(cx);
-        let password_source_is_literal = password_source.is_literal(cx);
-        let help_text = password_source
-            .source_hint(&self.form.input_password.read(cx).value(), cx)
-            .or(help_text);
+        let password_source_is_literal = self
+            .form
+            .password_value_source_selector
+            .read(cx)
+            .is_literal(cx);
+        let help_text = self.password_help_text(cx);
 
         let selector_focused = show_focus && focus == FormFocus::PasswordValueSource;
         let password_focused = show_focus && focus == FormFocus::Password;
@@ -1430,6 +1455,7 @@ impl Render for ConnectionManagerWindow {
             window,
             cx,
             &datatab_i18n::t!("connection_manager.window_title"),
+            None,
         );
 
         let desk = ChromeColors::desk(cx.theme());

@@ -1,5 +1,7 @@
 use super::*;
 
+use crate::query_builder::keyboard::row_id;
+
 impl QueryBuilderPanel {
     /// Rebuilds `join_input_states` and its subscriptions from the current `join_rows`.
     ///
@@ -23,6 +25,7 @@ impl QueryBuilderPanel {
         // different `JoinRow`. Result: user sees stale labels but mutations
         // land on the shifted row. Clear and rebuild from scratch instead.
         if target_len < current_len {
+            self.clear_input_focus();
             self.join_input_states.clear();
             self.join_kind_dropdowns.clear();
         }
@@ -126,6 +129,7 @@ impl QueryBuilderPanel {
                     &to_table_state,
                     window,
                     move |this, entity, event: &InputEvent, window, cx| {
+                        this.track_input_event(entity, event, cx);
                         if matches!(event, InputEvent::Change) {
                             let text = entity.read(cx).value().to_string();
                             if let Some(row) = this.join_rows.get(idx).cloned() {
@@ -145,6 +149,7 @@ impl QueryBuilderPanel {
                     &on_expr_state,
                     window,
                     move |this, entity, event: &InputEvent, window, cx| {
+                        this.track_input_event(entity, event, cx);
                         if matches!(event, InputEvent::Change) {
                             let text = entity.read(cx).value().to_string();
                             if let Some(row) = this.join_rows.get(idx).cloned() {
@@ -276,13 +281,22 @@ impl QueryBuilderPanel {
             op: Comparator::Eq,
             right: String::new(),
         });
-        if let Some(row) = self.join_rows.get_mut(join_idx)
+        let inserted = if let Some(row) = self.join_rows.get_mut(join_idx)
             && let JoinOn::Conditions(root) = &mut row.on
             && let Some(JoinFilterNode::Group { children, .. }) = join_node_at_path_mut(root, &path)
         {
             children.push(new_pred);
-        }
+            true
+        } else {
+            false
+        };
         self.rebuild_spec_and_notify(cx);
+        if inserted {
+            // The condition's first field is its left side, created by the
+            // paint that draws the row.
+            self.place_rail_cursor(&row_id::join_condition(join_idx, new_id), None, cx);
+            self.pending_builder_focus = Some(PendingBuilderFocus::JoinCondition(new_id));
+        }
     }
 
     /// Appends a new empty AND sub-group at `path` inside the join tree at `join_idx`.
@@ -303,13 +317,21 @@ impl QueryBuilderPanel {
                 right: String::new(),
             })],
         };
-        if let Some(row) = self.join_rows.get_mut(join_idx)
+        let inserted = if let Some(row) = self.join_rows.get_mut(join_idx)
             && let JoinOn::Conditions(root) = &mut row.on
             && let Some(JoinFilterNode::Group { children, .. }) = join_node_at_path_mut(root, &path)
         {
             children.push(new_group);
-        }
+            true
+        } else {
+            false
+        };
         self.rebuild_spec_and_notify(cx);
+        if inserted {
+            // The subgroup's one condition carries its first editable field.
+            self.place_rail_cursor(&row_id::join_condition(join_idx, pred_id), None, cx);
+            self.pending_builder_focus = Some(PendingBuilderFocus::JoinCondition(pred_id));
+        }
     }
 
     /// Toggles AND ↔ OR for the group at `path` inside join `join_idx`.
@@ -447,6 +469,7 @@ impl QueryBuilderPanel {
                 &state,
                 window,
                 move |this, entity, event: &InputEvent, window, cx| {
+                    this.track_input_event(entity, event, cx);
                     if matches!(event, InputEvent::Change) {
                         let text = entity.read(cx).value().to_string();
                         this.set_join_condition_left(id_for_sub, text, cx);
@@ -488,6 +511,7 @@ impl QueryBuilderPanel {
                 &state,
                 window,
                 move |this, entity, event: &InputEvent, window, cx| {
+                    this.track_input_event(entity, event, cx);
                     if matches!(event, InputEvent::Change) {
                         let text = entity.read(cx).value().to_string();
                         this.set_join_condition_right(id_for_sub, text, cx);

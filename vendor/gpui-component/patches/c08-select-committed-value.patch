@@ -1,0 +1,100 @@
+diff --git a/src/select.rs b/src/select.rs
+index 5480119..04a315e 100644
+--- a/src/select.rs
++++ b/src/select.rs
+@@ -14,9 +14,10 @@ use crate::{
+     actions::Cancel,
+     h_flex,
+     input::{clear_button, input_style},
+-    list::List,
++    list::{List, ListState},
+     searchable_list::{
+-        SearchableListChange, SearchableListDelegate, SearchableListItem, SearchableListState,
++        SearchableListAdapter, SearchableListChange, SearchableListDelegate, SearchableListItem,
++        SearchableListState,
+     },
+     sizing::DROPDOWN_LIST_PADDING,
+     v_flex,
+@@ -431,6 +432,31 @@ where
+         });
+     }
+ 
++    /// Highlights the first match when the open list has rows and no
++    /// highlight, so Enter picks a match right after a search that went from
++    /// no matches to some.
++    ///
++    /// The list decides the highlight for a new query from the rows it last
++    /// drew, which are none after a search that matched nothing.
++    fn highlight_first_match_if_unset(
++        list: &mut ListState<SearchableListAdapter<D>>,
++        window: &mut Window,
++        cx: &mut Context<ListState<SearchableListAdapter<D>>>,
++    ) {
++        if list.selected_index().is_some() {
++            return;
++        }
++
++        let delegate = &list.delegate().delegate;
++        let first_match = (0..delegate.sections_count(cx))
++            .find(|section| delegate.items_count(*section) > 0)
++            .map(|section| IndexPath::default().section(section));
++
++        if first_match.is_some() {
++            list.set_selected_index(first_match, window, cx);
++        }
++    }
++
+     fn set_open(&mut self, open: bool, cx: &mut Context<Self>) {
+         let dismissed = self.state.open && !open;
+         self.state.open = open;
+@@ -456,27 +482,18 @@ where
+                 .unwrap_or_else(|| t!("Select.placeholder").into()),
+         );
+ 
+-        let Some(selected_index) = self.selected_index(cx) else {
+-            return default_title;
+-        };
+-
+-        let Some(title) = self
+-            .state
+-            .list
+-            .read(cx)
+-            .delegate()
+-            .delegate
+-            .item(selected_index)
+-            .map(|item| {
++        // The committed selection, not the list cursor: while a search filters
++        // the list the cursor moves over the matches, and the trigger must keep
++        // showing the saved value.
++        let Some(title) = self.state.selection.first().map(|(_, item)| {
+                 if let Some(el) = item.display_title() {
+                     el
+                 } else if let Some(prefix) = self.title_prefix.as_ref() {
+                     format!("{}{}", prefix, item.title()).into_any_element()
+-                } else {
+-                    item.title().into_any_element()
+-                }
+-            })
+-        else {
++            } else {
++                item.title().into_any_element()
++            }
++        }) else {
+             return default_title;
+         };
+ 
+@@ -519,9 +536,14 @@ where
+ 
+         let (bg, fg) = input_style(self.state.disabled, cx);
+ 
++        let is_open = self.state.open;
+         self.state.list.update(cx, |list, cx| {
+             list.set_searchable(searchable, cx);
+             list.delegate_mut().size = self.state.size;
++
++            if is_open {
++                Self::highlight_first_match_if_unset(list, window, cx);
++            }
+         });
+ 
+         div().size_full().relative().child(

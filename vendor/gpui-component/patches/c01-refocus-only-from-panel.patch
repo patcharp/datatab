@@ -1,0 +1,42 @@
+diff --git a/src/input/overlay.rs b/src/input/overlay.rs
+index 45f63b9..4388647 100644
+--- a/src/input/overlay.rs
++++ b/src/input/overlay.rs
+@@ -358,7 +358,12 @@ impl<M: OverlayMode> InputOverlayHost<M> {
+                             cx,
+                         );
+                     } else {
+-                        panel.hide_with_focus(!cfg!(test), window, cx);
++                        // The session can close while focus is already
++                        // elsewhere, for example after a pane move out of the
++                        // panel. Only a panel that still holds focus hands it
++                        // back to the editor.
++                        let focus_editor = !cfg!(test) && panel.has_focus(window, cx);
++                        panel.hide_with_focus(focus_editor, window, cx);
+                     }
+                 });
+             }
+diff --git a/src/input/search.rs b/src/input/search.rs
+index 4b14f56..503c708 100644
+--- a/src/input/search.rs
++++ b/src/input/search.rs
+@@ -181,6 +181,19 @@ impl<M: crate::input::overlay::OverlayMode> SearchPanel<M> {
+             .unwrap_or(false)
+     }
+ 
++    /// Whether the search or the replace field has focus.
++    pub(super) fn has_focus(&self, window: &Window, cx: &App) -> bool {
++        self.search_input
++            .read(cx)
++            .focus_handle(cx)
++            .is_focused(window)
++            || self
++                .replace_input
++                .read(cx)
++                .focus_handle(cx)
++                .is_focused(window)
++    }
++
+     pub(super) fn hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+         self.hide_with_focus(true, window, cx);
+     }

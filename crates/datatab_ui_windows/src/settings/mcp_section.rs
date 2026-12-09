@@ -1,4 +1,7 @@
-use super::form_section::{FormSection, create_blur_subscription};
+use super::confirmation::Confirmation;
+use super::form_section::{
+    FormLoad, FormLoadFocus, FormSection, create_blur_subscription, form_discard_confirmation,
+};
 use super::section_trait::SectionFocusEvent;
 use super::{SettingsSection, SettingsSectionId, layout};
 use crate::labels::{mcp_policy_tools_classes_summary, mcp_role_policy_count};
@@ -434,6 +437,7 @@ pub(super) struct McpSection {
     list_scroll_handle: ScrollHandle,
     content_focused: bool,
     switching_input: bool,
+    pending_form_load: Option<FormLoad<String>>,
     pending_sync_from_state: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -526,6 +530,7 @@ impl McpSection {
             list_scroll_handle: ScrollHandle::new(),
             content_focused: false,
             switching_input: false,
+            pending_form_load: None,
             pending_sync_from_state: true,
             _subscriptions: subs,
         }
@@ -613,13 +618,116 @@ impl McpSection {
 
     fn client_has_unsaved_changes(&self, cx: &App) -> bool {
         let draft = self.draft_client(cx);
-        if draft.id.is_empty() && draft.name.is_empty() && draft.issuer.is_none() && draft.active {
-            return false;
-        }
         match self.selected_client(cx) {
             Some(existing) => existing != draft,
-            None => true,
+            None => {
+                !draft.id.is_empty()
+                    || !draft.name.is_empty()
+                    || draft.issuer.is_some()
+                    || !draft.active
+            }
         }
+    }
+
+    /// The role or policy form holds a draft `is_dirty` does not report;
+    /// closing the window must ask before it is dropped.
+    pub(super) fn has_unsaved_form_draft(&self, cx: &App) -> bool {
+        match self.variant {
+            McpSectionVariant::Clients => false,
+            McpSectionVariant::Roles => self.role_has_unsaved_changes(cx),
+            McpSectionVariant::Policies => self.policy_has_unsaved_changes(cx),
+        }
+    }
+
+    pub(super) fn confirmation(&self, entity: &Entity<Self>) -> Option<Confirmation> {
+        form_discard_confirmation(entity, self)
+    }
+
+    /// The loaded id and the field the leave-form tests edit.
+    #[cfg(test)]
+    pub(super) fn leave_form_state(&self, cx: &App) -> (Option<String>, String) {
+        let input = self.leave_form_input();
+        let text = input.read(cx).value().to_string();
+        let selected = match self.variant {
+            McpSectionVariant::Clients => self.selected_client_id.clone(),
+            McpSectionVariant::Roles => self.selected_role_id.clone(),
+            McpSectionVariant::Policies => self.selected_policy_id.clone(),
+        };
+        (selected, text)
+    }
+
+    #[cfg(test)]
+    pub(super) fn leave_form_input(&self) -> Entity<InputState> {
+        match self.variant {
+            McpSectionVariant::Clients => self.input_client_name.clone(),
+            McpSectionVariant::Roles => self.input_role_id.clone(),
+            McpSectionVariant::Policies => self.input_policy_id.clone(),
+        }
+    }
+
+    /// Empties the three client fields, as a user clearing a loaded client.
+    #[cfg(test)]
+    pub(super) fn clear_client_fields_for_test(&self, window: &mut Window, cx: &mut App) {
+        for input in [
+            &self.input_client_id,
+            &self.input_client_name,
+            &self.input_client_issuer,
+        ] {
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+    }
+
+    fn role_has_unsaved_changes(&self, cx: &App) -> bool {
+        let id = self.input_role_id.read(cx).value().trim().to_string();
+        let mut policy_ids = self.collect_role_policy_ids(cx);
+        policy_ids.sort_unstable();
+
+        let Some(selected) = self
+            .selected_role_id
+            .as_ref()
+            .and_then(|selected| self.roles(cx).into_iter().find(|role| &role.id == selected))
+        else {
+            return !id.is_empty() || !policy_ids.is_empty();
+        };
+
+        if id != selected.id {
+            return true;
+        }
+
+        let mut saved = selected.policy_ids.clone();
+        saved.sort_unstable();
+        policy_ids != saved
+    }
+
+    fn policy_has_unsaved_changes(&self, cx: &App) -> bool {
+        let id = self.input_policy_id.read(cx).value().trim().to_string();
+        let mut tools: Vec<String> = self.draft_policy_tools.iter().cloned().collect();
+        tools.sort_unstable();
+
+        let Some(selected) = self.selected_policy_id.as_ref().and_then(|selected| {
+            self.policies(cx)
+                .into_iter()
+                .find(|policy| &policy.id == selected)
+        }) else {
+            return !id.is_empty()
+                || !tools.is_empty()
+                || self.draft_policy_classes != PolicyClassDraft::default();
+        };
+
+        if id != selected.id {
+            return true;
+        }
+
+        let mut saved_tools = selected.allowed_tools.clone();
+        saved_tools.sort_unstable();
+        let (allowed, approval) = self.draft_policy_classes.clone().into_lists();
+
+        let mut saved_allowed = selected.allowed_classes.clone();
+        saved_allowed.sort_unstable();
+        let mut saved_approval = selected.approval_classes.clone();
+        saved_approval.sort_unstable();
+
+        tools != saved_tools || allowed != saved_allowed || approval != saved_approval
     }
 
     fn save_client(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1060,14 +1168,17 @@ impl McpSection {
                     return;
                 };
                 entity.update(cx, |this, cx| {
-                    this.select_client(&id, window, cx);
-                    this.enter_form(window, cx);
+                    this.request_form_load(FormLoad::entry(id, FormLoadFocus::Form), window, cx);
                 });
             },
             move |_kind: MasterDetailActionKind, window: &mut Window, cx: &mut App| {
                 entity_for_action.update(cx, |this, cx| this.new_current_item(window, cx));
             },
             cx,
+        );
+        let list = list_with_keyboard(
+            list,
+            cx.listener(|this, _, window, cx| this.focus_list_on_press(window, cx)),
         );
 
         div()
@@ -1225,14 +1336,17 @@ impl McpSection {
                     return;
                 };
                 entity.update(cx, |this, cx| {
-                    this.select_role(&id, window, cx);
-                    this.enter_form(window, cx);
+                    this.request_form_load(FormLoad::entry(id, FormLoadFocus::Form), window, cx);
                 });
             },
             move |_kind: MasterDetailActionKind, window: &mut Window, cx: &mut App| {
                 entity_for_action.update(cx, |this, cx| this.new_current_item(window, cx));
             },
             cx,
+        );
+        let list = list_with_keyboard(
+            list,
+            cx.listener(|this, _, window, cx| this.focus_list_on_press(window, cx)),
         );
 
         div()
@@ -1425,14 +1539,17 @@ impl McpSection {
                     return;
                 };
                 entity.update(cx, |this, cx| {
-                    this.select_policy(&id, window, cx);
-                    this.enter_form(window, cx);
+                    this.request_form_load(FormLoad::entry(id, FormLoadFocus::Form), window, cx);
                 });
             },
             move |_kind: MasterDetailActionKind, window: &mut Window, cx: &mut App| {
                 entity_for_action.update(cx, |this, cx| this.new_current_item(window, cx));
             },
             cx,
+        );
+        let list = list_with_keyboard(
+            list,
+            cx.listener(|this, _, window, cx| this.focus_list_on_press(window, cx)),
         );
 
         div()
@@ -1851,7 +1968,7 @@ impl McpSection {
                     }
                 };
                 if let Some(id) = next_id {
-                    self.select_client(&id, window, cx);
+                    self.request_form_load(FormLoad::entry(id, FormLoadFocus::Keep), window, cx);
                 }
             }
             McpSectionVariant::Roles => {
@@ -1866,7 +1983,7 @@ impl McpSection {
                     }
                 };
                 if let Some(id) = next_id {
-                    self.select_role(&id, window, cx);
+                    self.request_form_load(FormLoad::entry(id, FormLoadFocus::Keep), window, cx);
                 }
             }
             McpSectionVariant::Policies => {
@@ -1881,7 +1998,7 @@ impl McpSection {
                     }
                 };
                 if let Some(id) = next_id {
-                    self.select_policy(&id, window, cx);
+                    self.request_form_load(FormLoad::entry(id, FormLoadFocus::Keep), window, cx);
                 }
             }
         }
@@ -1901,7 +2018,7 @@ impl McpSection {
                     }
                 };
                 if let Some(id) = prev_id {
-                    self.select_client(&id, window, cx);
+                    self.request_form_load(FormLoad::entry(id, FormLoadFocus::Keep), window, cx);
                 }
             }
             McpSectionVariant::Roles => {
@@ -1916,7 +2033,7 @@ impl McpSection {
                     }
                 };
                 if let Some(id) = prev_id {
-                    self.select_role(&id, window, cx);
+                    self.request_form_load(FormLoad::entry(id, FormLoadFocus::Keep), window, cx);
                 }
             }
             McpSectionVariant::Policies => {
@@ -1931,7 +2048,7 @@ impl McpSection {
                     }
                 };
                 if let Some(id) = prev_id {
-                    self.select_policy(&id, window, cx);
+                    self.request_form_load(FormLoad::entry(id, FormLoadFocus::Keep), window, cx);
                 }
             }
         }
@@ -1941,17 +2058,17 @@ impl McpSection {
         match self.variant {
             McpSectionVariant::Clients => {
                 if let Some(id) = self.trusted_clients(cx).first().map(|c| c.id.clone()) {
-                    self.select_client(&id, window, cx);
+                    self.request_form_load(FormLoad::entry(id, FormLoadFocus::Keep), window, cx);
                 }
             }
             McpSectionVariant::Roles => {
                 if let Some(id) = self.roles(cx).first().map(|r| r.id.clone()) {
-                    self.select_role(&id, window, cx);
+                    self.request_form_load(FormLoad::entry(id, FormLoadFocus::Keep), window, cx);
                 }
             }
             McpSectionVariant::Policies => {
                 if let Some(id) = self.policies(cx).first().map(|p| p.id.clone()) {
-                    self.select_policy(&id, window, cx);
+                    self.request_form_load(FormLoad::entry(id, FormLoadFocus::Keep), window, cx);
                 }
             }
         }
@@ -1961,17 +2078,17 @@ impl McpSection {
         match self.variant {
             McpSectionVariant::Clients => {
                 if let Some(id) = self.trusted_clients(cx).last().map(|c| c.id.clone()) {
-                    self.select_client(&id, window, cx);
+                    self.request_form_load(FormLoad::entry(id, FormLoadFocus::Keep), window, cx);
                 }
             }
             McpSectionVariant::Roles => {
                 if let Some(id) = self.roles(cx).last().map(|r| r.id.clone()) {
-                    self.select_role(&id, window, cx);
+                    self.request_form_load(FormLoad::entry(id, FormLoadFocus::Keep), window, cx);
                 }
             }
             McpSectionVariant::Policies => {
                 if let Some(id) = self.policies(cx).last().map(|p| p.id.clone()) {
-                    self.select_policy(&id, window, cx);
+                    self.request_form_load(FormLoad::entry(id, FormLoadFocus::Keep), window, cx);
                 }
             }
         }
@@ -1990,17 +2107,8 @@ impl McpSection {
         }
     }
 
-    fn clear_current_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.variant {
-            McpSectionVariant::Clients => self.clear_client_form(window, cx),
-            McpSectionVariant::Roles => self.clear_role_form(window, cx),
-            McpSectionVariant::Policies => self.clear_policy_form(window, cx),
-        }
-    }
-
     fn new_current_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.clear_current_form(window, cx);
-        self.enter_form(window, cx);
+        self.request_form_load(FormLoad::new_form(FormLoadFocus::Form), window, cx);
     }
 
     fn mcp_focus_current_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2100,6 +2208,10 @@ impl McpSection {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.pending_form_load.is_some() {
+            return;
+        }
+
         if !self.content_focused() && !self.editing_field() {
             return;
         }
@@ -2136,7 +2248,8 @@ impl McpSection {
                     self.select_first(window, cx);
                     cx.notify();
                 }
-                ("G", m) if m == Modifiers::none() => {
+                // `G` arrives as `g` with Shift, not as an uppercase key.
+                ("g", m) if m == Modifiers::shift() => {
                     self.select_last(window, cx);
                     cx.notify();
                 }
@@ -2147,7 +2260,7 @@ impl McpSection {
                         McpSectionVariant::Policies => self.selected_policy_id.is_some(),
                     };
                     if has_selection {
-                        self.clear_current_form(window, cx);
+                        self.request_form_load(FormLoad::new_form(FormLoadFocus::Keep), window, cx);
                     } else {
                         cx.emit(SectionFocusEvent::RequestFocusReturn);
                     }
@@ -2191,7 +2304,8 @@ impl McpSection {
                     self.move_first();
                     cx.notify();
                 }
-                ("G", m) if m == Modifiers::none() => {
+                // `G` arrives as `g` with Shift, not as an uppercase key.
+                ("g", m) if m == Modifiers::shift() => {
                     self.move_last();
                     cx.notify();
                 }
@@ -2204,6 +2318,7 @@ impl McpSection {
 impl FormSection for McpSection {
     type Focus = McpFocus;
     type FormField = McpFormField;
+    type Entry = String;
 
     fn focus_area(&self) -> Self::Focus {
         self.mcp_focus
@@ -2269,6 +2384,66 @@ impl FormSection for McpSection {
 
     fn is_input_field(field: Self::FormField) -> bool {
         mcp_is_input_field(field)
+    }
+
+    fn loaded_entry(&self) -> Option<Self::Entry> {
+        match self.variant {
+            McpSectionVariant::Clients => self.selected_client_id.clone(),
+            McpSectionVariant::Roles => self.selected_role_id.clone(),
+            McpSectionVariant::Policies => self.selected_policy_id.clone(),
+        }
+    }
+
+    fn has_unsaved_form_changes(&self, cx: &App) -> bool {
+        match self.variant {
+            McpSectionVariant::Clients => self.client_has_unsaved_changes(cx),
+            McpSectionVariant::Roles => self.role_has_unsaved_changes(cx),
+            McpSectionVariant::Policies => self.policy_has_unsaved_changes(cx),
+        }
+    }
+
+    fn load_form_entry(
+        &mut self,
+        entry: Option<Self::Entry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let clear_form = entry.is_none();
+        match (self.variant, entry) {
+            (McpSectionVariant::Clients, Some(client_id)) => {
+                self.select_client(&client_id, window, cx);
+            }
+            (McpSectionVariant::Clients, None) => self.clear_client_form(window, cx),
+            (McpSectionVariant::Roles, Some(role_id)) => {
+                self.select_role(&role_id, window, cx);
+            }
+            (McpSectionVariant::Roles, None) => self.clear_role_form(window, cx),
+            (McpSectionVariant::Policies, Some(policy_id)) => {
+                self.select_policy(&policy_id, window, cx);
+            }
+            (McpSectionVariant::Policies, None) => self.clear_policy_form(window, cx),
+        }
+
+        if clear_form {
+            self.mcp_form_field = Self::first_field_for(self.variant);
+            self.editing_field = false;
+        }
+    }
+
+    fn discard_dialog_title(&self) -> &'static str {
+        "settings.mcp.discard_dialog_title"
+    }
+
+    fn discard_dialog_body(&self) -> &'static str {
+        "settings.mcp.discard_dialog.body"
+    }
+
+    fn pending_form_load(&self) -> Option<&FormLoad<Self::Entry>> {
+        self.pending_form_load.as_ref()
+    }
+
+    fn set_pending_form_load(&mut self, load: Option<FormLoad<Self::Entry>>) {
+        self.pending_form_load = load;
     }
 
     fn focus_current_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2357,6 +2532,21 @@ impl SettingsSection for McpSection {
     fn save_from_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.save_current_item(window, cx);
     }
+}
+
+/// A master-detail list that takes the keyboard when its background is
+/// pressed: a row or a button still does its own thing (the button prevents
+/// the default; the row handles the click).
+fn list_with_keyboard(
+    list: impl IntoElement,
+    on_press: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .w(Widths::SETTINGS_LIST_PANEL)
+        .h_full()
+        .flex_shrink_0()
+        .on_mouse_down(MouseButton::Left, on_press)
+        .child(list)
 }
 
 impl Render for McpSection {
@@ -2696,6 +2886,8 @@ mod tests {
         "settings.mcp.new_client",
         "settings.mcp.new_role",
         "settings.mcp.new_policy",
+        "settings.mcp.discard_dialog_title",
+        "settings.mcp.discard_dialog.body",
         "settings.mcp.empty.clients",
         "settings.mcp.empty.roles",
         "settings.mcp.empty.policies",
@@ -2987,5 +3179,206 @@ mod save_policy_tests {
             .map(|policy| policy.id)
             .collect();
         assert!(ids.contains(&"custom".to_string()), "{ids:?}");
+    }
+}
+
+/// The role and policy forms hold drafts the section switch does not guard;
+/// the close guard must ask before they are dropped.
+#[cfg(test)]
+mod close_guard_tests {
+    use crate::settings::confirmation::CONFIRM_ID;
+    use crate::settings::keyboard_tests::open_settings;
+    use crate::settings::{ActiveSettingsSection, SettingsSectionId};
+    use datatab_components::accessibility::{FrameCapture, accessible_name};
+    use gpui::{Modifiers, TestAppContext, VisualTestContext};
+
+    /// Clicks the footer Close button and returns the window count before it.
+    fn click_close(capture: &FrameCapture, window: &mut VisualTestContext) -> usize {
+        let open_count = window.windows().len();
+        let close_button = capture
+            .frame(window)
+            .nodes()
+            .find(|(_, node)| node.id() == "settings-close")
+            .expect("the Settings Close button")
+            .1
+            .bounds()
+            .center();
+        window.simulate_click(close_button, Modifiers::default());
+        window.run_until_parked();
+        open_count
+    }
+
+    #[gpui::test]
+    fn settings_close_guard_asks_for_an_mcp_role_draft(cx: &mut TestAppContext) {
+        let (settings, window) = open_settings(cx, SettingsSectionId::McpRoles);
+        let capture = FrameCapture::observe(window);
+
+        let section = window.update(|_, cx| {
+            let ActiveSettingsSection::McpRoles(section) = &settings.read(cx).active_section_entity
+            else {
+                unreachable!("MCP Roles is open");
+            };
+            section.clone()
+        });
+        window.update(|window, cx| {
+            section.update(cx, |section, cx| {
+                section
+                    .input_role_id
+                    .update(cx, |input, cx| input.set_value("draft-role", window, cx));
+            });
+        });
+        window.run_until_parked();
+        assert!(
+            !window.update(|_, cx| settings.read(cx).active_section_entity.is_dirty(cx)),
+            "the section-switch check does not count the role draft"
+        );
+
+        let open_count = click_close(&capture, window);
+        assert_eq!(
+            window.windows().len(),
+            open_count,
+            "the role draft holds the close"
+        );
+        assert_eq!(
+            accessible_name(&capture.frame(window), CONFIRM_ID),
+            Some("Discard".into())
+        );
+
+        window.simulate_keystrokes("escape");
+        window.run_until_parked();
+
+        // Back to an empty form, there is no change and the window closes.
+        window.update(|window, cx| {
+            section.update(cx, |section, cx| {
+                section
+                    .input_role_id
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+            });
+        });
+        window.run_until_parked();
+        let open_count = click_close(&capture, window);
+        assert_eq!(
+            window.windows().len(),
+            open_count - 1,
+            "an unchanged role form closes at once"
+        );
+    }
+
+    #[gpui::test]
+    fn settings_close_guard_asks_for_an_mcp_policy_draft(cx: &mut TestAppContext) {
+        let (settings, window) = open_settings(cx, SettingsSectionId::McpPolicies);
+        let capture = FrameCapture::observe(window);
+
+        let section = window.update(|_, cx| {
+            let ActiveSettingsSection::McpPolicies(section) =
+                &settings.read(cx).active_section_entity
+            else {
+                unreachable!("MCP Policies is open");
+            };
+            section.clone()
+        });
+        window.update(|_, cx| {
+            section.update(cx, |section, _| {
+                section.draft_policy_tools.insert("draft-tool".into());
+            });
+        });
+        window.run_until_parked();
+        assert!(
+            !window.update(|_, cx| settings.read(cx).active_section_entity.is_dirty(cx)),
+            "the section-switch check does not count the policy draft"
+        );
+
+        let open_count = click_close(&capture, window);
+        assert_eq!(
+            window.windows().len(),
+            open_count,
+            "the policy draft holds the close"
+        );
+        assert_eq!(
+            accessible_name(&capture.frame(window), CONFIRM_ID),
+            Some("Discard".into())
+        );
+
+        window.simulate_keystrokes("escape");
+        window.run_until_parked();
+
+        window.update(|_, cx| {
+            section.update(cx, |section, _| section.draft_policy_tools.clear());
+        });
+        window.run_until_parked();
+        let open_count = click_close(&capture, window);
+        assert_eq!(
+            window.windows().len(),
+            open_count - 1,
+            "an unchanged policy form closes at once"
+        );
+    }
+
+    /// Saving the form makes it the saved state; typing afterwards is a new
+    /// draft. This guards the comparison against false positives on a
+    /// selected and untouched role or policy.
+    #[gpui::test]
+    fn a_saved_mcp_form_is_not_a_draft(cx: &mut TestAppContext) {
+        let (settings, window) = open_settings(cx, SettingsSectionId::McpPolicies);
+        let section = window.update(|_, cx| {
+            let ActiveSettingsSection::McpPolicies(section) =
+                &settings.read(cx).active_section_entity
+            else {
+                unreachable!("MCP Policies is open");
+            };
+            section.clone()
+        });
+
+        window.update(|window, cx| {
+            section.update(cx, |section, cx| {
+                section
+                    .input_policy_id
+                    .update(cx, |input, cx| input.set_value("saved-policy", window, cx));
+                section.save_policy(window, cx);
+                assert!(
+                    !section.has_unsaved_form_draft(cx),
+                    "a saved policy is not a draft"
+                );
+
+                section.draft_policy_tools.insert("new-tool".into());
+                assert!(
+                    section.has_unsaved_form_draft(cx),
+                    "an edited policy is a draft again"
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn a_saved_mcp_role_is_not_a_draft(cx: &mut TestAppContext) {
+        let (settings, window) = open_settings(cx, SettingsSectionId::McpRoles);
+        let section = window.update(|_, cx| {
+            let ActiveSettingsSection::McpRoles(section) = &settings.read(cx).active_section_entity
+            else {
+                unreachable!("MCP Roles is open");
+            };
+            section.clone()
+        });
+
+        window.update(|window, cx| {
+            section.update(cx, |section, cx| {
+                section
+                    .input_role_id
+                    .update(cx, |input, cx| input.set_value("saved-role", window, cx));
+                section.save_role(window, cx);
+                assert!(
+                    !section.has_unsaved_form_draft(cx),
+                    "a saved role is not a draft"
+                );
+
+                section.input_role_id.update(cx, |input, cx| {
+                    input.set_value("saved-role-edited", window, cx)
+                });
+                assert!(
+                    section.has_unsaved_form_draft(cx),
+                    "an edited role is a draft again"
+                );
+            });
+        });
     }
 }

@@ -348,6 +348,34 @@ impl AuditSection {
             || self.settings.log_capture_min_level != self.original_settings.log_capture_min_level
     }
 
+    /// Numbers typed into the fields are only parsed on Save, so `is_dirty`
+    /// does not see them; the close guard compares the parsed values. Text
+    /// that does not parse is a draft.
+    pub(super) fn has_unsaved_field_draft(&self, cx: &App) -> bool {
+        !matches!(
+            self.input_retention_days
+                .read(cx)
+                .value()
+                .trim()
+                .parse::<u32>(),
+            Ok(value) if value == self.settings.retention_days
+        ) || !matches!(
+            self.input_max_detail_bytes
+                .read(cx)
+                .value()
+                .trim()
+                .parse::<usize>(),
+            Ok(value) if value == self.settings.max_detail_bytes
+        ) || !matches!(
+            self.input_background_purge_interval
+                .read(cx)
+                .value()
+                .trim()
+                .parse::<u32>(),
+            Ok(value) if value == self.settings.background_purge_interval_minutes
+        )
+    }
+
     pub(super) fn save_audit_settings(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let retention_str = self
             .input_retention_days
@@ -554,7 +582,8 @@ impl SettingsSection for AuditSection {
                 self.audit_move_first();
                 cx.notify();
             }
-            ("G", modifiers) if modifiers == Modifiers::none() => {
+            // `G` arrives as `g` with Shift, not as an uppercase key.
+            ("g", modifiers) if modifiers == Modifiers::shift() => {
                 self.audit_move_last();
                 cx.notify();
             }

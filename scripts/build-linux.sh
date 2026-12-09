@@ -15,7 +15,7 @@
 # Writes <target>/linux-package/ and leaves the tracked tree clean.
 set -eu
 
-APT_LINE="sudo apt-get install -y mold cmake pkg-config libssl-dev libdbus-1-dev libxkbcommon-dev libxkbcommon-x11-dev libpipewire-0.3-dev libgbm-dev libegl-dev libxcb-randr0-dev libclang-dev libfontconfig1-dev libvulkan-dev"
+APT_LINE="sudo apt-get install -y mold cmake pkg-config libssl-dev libdbus-1-dev libxkbcommon-dev libxkbcommon-x11-dev libpipewire-0.3-dev libgbm-dev libegl-dev libxcb-randr0-dev libclang-dev libfontconfig1-dev libvulkan-dev libwayland-dev libx11-xcb-dev libxcb-shape0-dev libxcb-xfixes0-dev xvfb xdotool"
 
 fail() {
     echo "build-linux: $*" >&2

@@ -276,36 +276,77 @@ impl<T: 'static> RailNav<T> {
         (!row.fields.is_empty()).then(|| self.field.min(row.fields.len() - 1))
     }
 
+    /// Puts the cursor on the row and field a pointer clicked.
+    pub fn place_on(&mut self, rows: &[RailRow<T>], row: &str, field: Option<&str>) {
+        let Some(index) = rows
+            .iter()
+            .position(|candidate| candidate.id.as_ref() == row)
+        else {
+            return;
+        };
+        let Some(row_data) = rows.get(index) else {
+            return;
+        };
+
+        self.row = Some(row_data.id.clone());
+        self.row_index = index;
+        self.field = field
+            .and_then(|field| {
+                row_data
+                    .fields
+                    .iter()
+                    .position(|(id, _)| id.as_ref() == field)
+            })
+            .unwrap_or(0);
+        self.reveal.set(true);
+    }
+
     /// What the owner draws: the cursor row and field while `active` (the
     /// rail holds the keyboard), nothing otherwise.
     pub fn mark(&self, rows: &[RailRow<T>], active: bool, cx: &App) -> RailMark {
+        self.mark_with_place(rows, active, None, cx)
+    }
+
+    /// [`RailNav::mark`] with a handler that moves the cursor when a field
+    /// is clicked. The handler stays on the mark while the rail is inactive,
+    /// so the first click can put the cursor on the control it hit.
+    pub fn mark_with_place(
+        &self,
+        rows: &[RailRow<T>],
+        active: bool,
+        place: Option<RailPlaceHandler>,
+        cx: &App,
+    ) -> RailMark {
+        let mut mark = RailMark {
+            place,
+            ..RailMark::default()
+        };
+
         if !active {
-            return RailMark::default();
+            return mark;
         }
 
         let Some(index) = self.resolve(rows) else {
-            return RailMark::default();
+            return mark;
         };
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "index comes from resolve, which returns None for an empty slice and otherwise a position below rows.len()"
-        )]
-        let row = &rows[index];
+        let Some(row) = rows.get(index) else {
+            return mark;
+        };
 
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "field_index only returns values below row.fields.len(): it is min-clamped against len - 1 on a non-empty vec"
-        )]
-        RailMark {
-            row: Some(row.id.clone()),
-            field: self
-                .field_index(row)
-                .map(|field| row.fields[field].0.clone()),
-            color: Some(ChromeColors::tint(cx.theme())),
-            reveal: Some((self.scroll.clone(), self.reveal.clone())),
-        }
+        mark.row = Some(row.id.clone());
+        mark.field = self
+            .field_index(row)
+            .and_then(|field| row.fields.get(field))
+            .map(|(id, _)| id.clone());
+        mark.color = Some(ChromeColors::tint(cx.theme()));
+        mark.reveal = Some((self.scroll.clone(), self.reveal.clone()));
+        mark
     }
 }
+
+/// Called when a field wrapper is clicked, with the row and field ids, so the
+/// rail can put its cursor on the control the pointer chose.
+pub type RailPlaceHandler = Rc<dyn Fn(&str, Option<&str>, &mut Window, &mut App)>;
 
 /// Where the keyboard cursor is, as the owner draws it.
 #[derive(Clone, Default)]
@@ -314,6 +355,7 @@ pub struct RailMark {
     field: Option<SharedString>,
     color: Option<Hsla>,
     reveal: Option<(ScrollHandle, Rc<Cell<bool>>)>,
+    place: Option<RailPlaceHandler>,
 }
 
 impl RailMark {
@@ -350,20 +392,35 @@ impl RailMark {
         }
     }
 
-    /// `container` with a ring over it when it holds the cursor field.
-    pub fn ring<E: ParentElement + Styled>(&self, row: &str, field: &str, container: E) -> E {
-        let Some(color) = self.color.filter(|_| self.is_field(row, field)) else {
-            return container;
+    /// `container` with a ring over it when it holds the cursor field, and a
+    /// click handler that moves the cursor onto it when the mark has one.
+    pub fn ring<E: ParentElement + Styled + InteractiveElement>(
+        &self,
+        row: &str,
+        field: &str,
+        container: E,
+    ) -> E {
+        let container = match self.color.filter(|_| self.is_field(row, field)) {
+            Some(color) => container
+                .relative()
+                .child(div().absolute().inset_0().border_1().border_color(color)),
+            None => container,
         };
 
-        container
-            .relative()
-            .child(div().absolute().inset_0().border_1().border_color(color))
+        let Some(place) = self.place.clone() else {
+            return container;
+        };
+        let row = SharedString::from(row);
+        let field = SharedString::from(field);
+        container.on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
+            place(&row, Some(&field), window, cx);
+        })
     }
 
-    /// `element` wrapped so it can carry the field ring.
+    /// `element` wrapped so it can carry the field ring, or the click handler
+    /// that moves the cursor onto it.
     pub fn ring_element(&self, row: &str, field: &str, element: impl IntoElement) -> AnyElement {
-        if !self.is_field(row, field) {
+        if !self.is_field(row, field) && self.place.is_none() {
             return element.into_any_element();
         }
 

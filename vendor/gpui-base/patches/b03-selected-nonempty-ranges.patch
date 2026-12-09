@@ -1,0 +1,24 @@
+diff --git a/src/input/base/state.rs b/src/input/base/state.rs
+index 8cf7e47..4f0af9d 100644
+--- a/src/input/base/state.rs
++++ b/src/input/base/state.rs
+@@ -3169,6 +3169,19 @@ impl<M: InputModeKind> InputBaseState<M> {
+         (*self.selections.active()).into()
+     }
+ 
++    /// Nonempty selection fragments in document order (including multi-cursor blocks).
++    pub fn selected_nonempty_ranges(&self) -> Vec<Range<usize>> {
++        let mut ranges: Vec<_> = self
++            .selections
++            .iter()
++            .filter_map(|selection| {
++                (!selection.is_empty()).then_some(selection.start..selection.end)
++            })
++            .collect();
++        ranges.sort_by_key(|range| (range.start, range.end));
++        ranges
++    }
++
+     /// Select an inclusive display-row rectangle using the Alt-drag block engine.
+     /// Offsets are UTF-8 byte positions on the anchor and head glyphs.
+     pub fn set_columnar_selection(&mut self, anchor: usize, head: usize, cx: &mut Context<Self>) {

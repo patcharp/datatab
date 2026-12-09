@@ -124,8 +124,7 @@ pub(crate) fn render_columns(
         cx,
     )
     .on_click(cx.listener(|this, _event, _window, cx| {
-        this.column_picker_open = !this.column_picker_open;
-        cx.notify();
+        this.toggle_column_picker(cx);
     }));
     let entry_row = row_id::column_entry();
     let add_chip = mark.row(&entry_row, mark.ring(&entry_row, "add-chip", add_chip));

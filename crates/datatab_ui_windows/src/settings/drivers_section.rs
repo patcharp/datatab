@@ -1,6 +1,6 @@
 use super::SettingsSection;
 use super::SettingsSectionId;
-use super::form_section::FormSection;
+use super::form_section::{FormLoad, FormSection};
 use super::section_trait::SectionFocusEvent;
 use datatab_app::keymap::{KeyChord, Modifiers};
 use datatab_components::components::form_renderer::FormRendererState;
@@ -397,6 +397,9 @@ impl SettingsSection for DriversSection {
             },
             DriversFocus::Editor => match (chord.key.as_str(), chord.modifiers) {
                 ("escape", modifiers) if modifiers == Modifiers::none() => {
+                    // The first Escape already left editing and gave the page
+                    // its keyboard (#758); this one leaves the editor for the
+                    // list.
                     self.exit_form(window, cx);
                     cx.notify();
                 }
@@ -500,6 +503,7 @@ impl Render for DriversSection {
 impl FormSection for DriversSection {
     type Focus = DriversFocus;
     type FormField = DriverEditorField;
+    type Entry = usize;
 
     fn focus_area(&self) -> Self::Focus {
         self.drv_focus
@@ -589,6 +593,35 @@ impl FormSection for DriversSection {
 
     fn is_input_field(field: Self::FormField) -> bool {
         matches!(field, DriverEditorField::RefreshInterval)
+    }
+
+    fn loaded_entry(&self) -> Option<Self::Entry> {
+        self.drv_selected_idx
+    }
+
+    fn has_unsaved_form_changes(&self, cx: &App) -> bool {
+        self.has_unsaved_driver_changes(cx)
+    }
+
+    /// Drivers keep valid edits when switching rows (unchanged by #759), so
+    /// the shared leave-form guard is not used on this page.
+    fn load_form_entry(
+        &mut self,
+        entry: Option<Self::Entry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(idx) = entry {
+            self.drv_select_driver(idx, window, cx);
+        }
+    }
+
+    fn pending_form_load(&self) -> Option<&FormLoad<Self::Entry>> {
+        None
+    }
+
+    fn set_pending_form_load(&mut self, _load: Option<FormLoad<Self::Entry>>) {
+        // No request is ever parked on this page; see `load_form_entry`.
     }
 
     fn focus_current_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {

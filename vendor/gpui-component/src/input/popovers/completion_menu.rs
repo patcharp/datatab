@@ -1,19 +1,18 @@
-use std::{cmp::Reverse, collections::BinaryHeap, rc::Rc};
+use std::{cmp::Reverse, collections::BinaryHeap, ops::Range, rc::Rc};
 
-use fuzzy_matcher::FuzzyMatcher as _;
-use fuzzy_matcher::skim::SkimMatcherV2;
 use gpui::{
-    Action, AnyElement, App, AppContext, AvailableSpace, Context, DismissEvent, Empty, Entity,
-    EventEmitter, Half as _, HighlightStyle, InteractiveElement as _, IntoElement, ParentElement,
-    Pixels, Render, RenderOnce, SharedString, Styled, StyledText, Subscription, WeakEntity, Window,
-    deferred, div, prelude::FluentBuilder, px, relative,
+    Action, AnyElement, App, AppContext, AvailableSpace, Context, DismissEvent, Empty, Entity, EventEmitter,
+    Half as _, HighlightStyle, InteractiveElement as _, IntoElement, ParentElement, Pixels, Render,
+    RenderOnce, SharedString, Styled, StyledText, Subscription, WeakEntity, Window, deferred, div,
+    prelude::FluentBuilder, px, relative,
 };
 use gpui_base::TestSupportExt as _;
+use gpui_base::input::CompletionHighlighter;
 use lsp_types::CompletionItem;
-use std::ops::Range;
 
 const MAX_MENU_HEIGHT: Pixels = px(240.);
 const POPOVER_GAP: Pixels = px(4.);
+
 const MAX_WIDTH_CANDIDATES: usize = 32;
 
 fn width_measurement_candidates(items: &[Rc<CompletionItem>]) -> Vec<usize> {
@@ -37,14 +36,50 @@ fn width_measurement_candidates(items: &[Rc<CompletionItem>]) -> Vec<usize> {
     indices
 }
 
+/// Drop ranges a custom highlighter cannot safely paint, then order the rest.
+///
+/// A range past the label, or one that begins or ends inside a character,
+/// would split a glyph. Empty ranges paint nothing, so they go too. What
+/// remains is sorted and merged: GPUI builds text runs assuming highlights
+/// are ordered and do not overlap, and an overlap makes the run longer than
+/// the label.
+fn retained_highlight_ranges(
+    label: &str,
+    ranges: impl IntoIterator<Item = Range<usize>>,
+) -> Vec<Range<usize>> {
+    let mut ranges: Vec<Range<usize>> = ranges
+        .into_iter()
+        .filter(|range| {
+            range.start < range.end
+                && range.end <= label.len()
+                && label.is_char_boundary(range.start)
+                && label.is_char_boundary(range.end)
+        })
+        .collect();
+    ranges.sort_by_key(|range| range.start);
+
+    let mut merged: Vec<Range<usize>> = Vec::new();
+    for range in ranges {
+        if let Some(last) = merged.last_mut() {
+            if range.start <= last.end {
+                last.end = last.end.max(range.end);
+                continue;
+            }
+        }
+        merged.push(range);
+    }
+    merged
+}
+
 use crate::{
-    ActiveTheme, IndexPath, Selectable, actions, h_flex,
+    ActiveTheme, IndexPath, Selectable, ThemeStyled as _, actions, h_flex,
     input::{
         self, EditorState,
         popovers::{CaretAnchoredPopup, editor_popover, render_markdown},
     },
     label::Label,
     list::{List, ListDelegate, ListEvent, ListState},
+    menu::MenuItemElement,
 };
 
 struct ContextMenuDelegate {
@@ -52,6 +87,7 @@ struct ContextMenuDelegate {
     menu: Entity<CompletionMenu>,
     items: Vec<Rc<CompletionItem>>,
     selected_ix: usize,
+    highlight: Rc<CompletionHighlighter>,
 }
 
 impl ContextMenuDelegate {
@@ -71,23 +107,25 @@ struct CompletionMenuItem {
     item: Rc<CompletionItem>,
     children: Vec<AnyElement>,
     selected: bool,
-    highlight_prefix: SharedString,
+    query: SharedString,
+    highlight: Rc<CompletionHighlighter>,
 }
 
 impl CompletionMenuItem {
-    fn new(ix: usize, item: Rc<CompletionItem>) -> Self {
+    fn new(
+        ix: usize,
+        item: Rc<CompletionItem>,
+        query: SharedString,
+        highlight: Rc<CompletionHighlighter>,
+    ) -> Self {
         Self {
             ix,
             item,
             children: vec![],
             selected: false,
-            highlight_prefix: "".into(),
+            query,
+            highlight,
         }
-    }
-
-    fn highlight_prefix(mut self, s: impl Into<SharedString>) -> Self {
-        self.highlight_prefix = s.into();
-        self
     }
 }
 impl Selectable for CompletionMenuItem {
@@ -111,71 +149,46 @@ impl RenderOnce for CompletionMenuItem {
         let item = self.item;
 
         let deprecated = item.deprecated.unwrap_or(false);
-        let query = item
-            .filter_text
-            .as_deref()
-            .unwrap_or(self.highlight_prefix.as_ref());
-        let highlight_style = HighlightStyle {
-            color: Some(cx.theme().blue),
-            ..Default::default()
-        };
-        let highlights: Vec<_> = fuzzy_match_ranges(&item.label, query)
-            .into_iter()
-            .map(|range| (range, highlight_style))
-            .collect();
+        let highlights = retained_highlight_ranges(
+            &item.label,
+            (self.highlight)(self.query.as_ref(), item.as_ref()),
+        )
+        .into_iter()
+        .map(|range| {
+            (
+                range,
+                HighlightStyle {
+                    color: Some(cx.theme().blue),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect::<Vec<_>>();
 
-        h_flex()
-            .id(self.ix)
-            .gap_2()
-            .p_1()
+        MenuItemElement::new(self.ix)
+            .aria_label(item.label.clone())
+            .selected(self.selected)
             .text_xs()
+            .p_1()
             .line_height(relative(1.))
+            .justify_start()
             .rounded(cx.theme().radius.half())
             .when(item.deprecated.unwrap_or(false), |this| this.line_through())
-            .hover(|this| this.bg(cx.theme().accent.opacity(0.8)))
-            .when(self.selected, |this| {
-                this.bg(cx.theme().tokens.accent)
-                    .text_color(cx.theme().accent_foreground)
-            })
-            .child(div().child(StyledText::new(item.label.clone()).with_highlights(highlights)))
-            .when(item.detail.is_some(), |this| {
-                this.child(
-                    Label::new(item.detail.as_deref().unwrap_or("").to_string())
-                        .text_color(cx.theme().muted_foreground)
-                        .when(deprecated, |this| this.line_through())
-                        .italic(),
-                )
-            })
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(StyledText::new(item.label.clone()).with_highlights(highlights))
+                    .when_some(item.detail.as_ref(), |this, detail| {
+                        this.child(
+                            Label::new(detail.clone())
+                                .text_color(cx.theme().muted_foreground)
+                                .when(deprecated, |this| this.line_through())
+                                .italic(),
+                        )
+                    }),
+            )
             .children(self.children)
     }
-}
-
-/// Byte ranges of `label` that fuzzy-match `query` (fzf-style), merged into
-/// contiguous runs for the match highlight.
-fn fuzzy_match_ranges(label: &str, query: &str) -> Vec<Range<usize>> {
-    if query.is_empty() {
-        return Vec::new();
-    }
-
-    let matcher = SkimMatcherV2::default().ignore_case();
-    let Some((_, char_indices)) = matcher.fuzzy_indices(label, query) else {
-        return Vec::new();
-    };
-
-    let mut ranges: Vec<Range<usize>> = Vec::new();
-    for (char_index, (byte_index, character)) in label.char_indices().enumerate() {
-        if !char_indices.contains(&char_index) {
-            continue;
-        }
-
-        let byte_end = byte_index + character.len_utf8();
-        match ranges.last_mut() {
-            Some(last) if last.end == byte_index => last.end = byte_end,
-            _ => ranges.push(byte_index..byte_end),
-        }
-    }
-
-    ranges
 }
 
 impl EventEmitter<DismissEvent> for ContextMenuDelegate {}
@@ -194,7 +207,12 @@ impl ListDelegate for ContextMenuDelegate {
         _: &mut Context<ListState<Self>>,
     ) -> Option<Self::Item> {
         let item = self.items.get(ix.row)?;
-        Some(CompletionMenuItem::new(ix.row, item.clone()).highlight_prefix(self.query.clone()))
+        Some(CompletionMenuItem::new(
+            ix.row,
+            item.clone(),
+            self.query.clone(),
+            self.highlight.clone(),
+        ))
     }
 
     fn set_selected_index(
@@ -248,6 +266,7 @@ impl CompletionMenu {
                 menu: view,
                 items: vec![],
                 selected_ix: 0,
+                highlight: Rc::new(gpui_base::input::highlight_prefix),
             };
 
             let list = cx.new(|cx| ListState::new(menu, window, cx));
@@ -337,6 +356,7 @@ impl CompletionMenu {
             return;
         };
         self.select_item(&item, window, cx);
+        cx.stop_propagation();
     }
 
     fn on_action_escape(&mut self, _: &mut Window, cx: &mut Context<Self>) {
@@ -404,7 +424,12 @@ impl CompletionMenu {
             for index in width_measurement_candidates(&this.delegate().items) {
                 let item = &this.delegate().items[index];
                 let width = editor_popover("completion-menu-measure", cx)
-                    .child(CompletionMenuItem::new(index, item.clone()))
+                    .child(CompletionMenuItem::new(
+                        index,
+                        item.clone(),
+                        this.delegate().query.clone(),
+                        this.delegate().highlight.clone(),
+                    ))
                     .into_any_element()
                     .layout_as_root(
                         gpui::size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
@@ -423,6 +448,21 @@ impl CompletionMenu {
         });
 
         cx.notify();
+    }
+
+    /// Replace the label highlighter and repaint an open menu.
+    pub(crate) fn set_highlight(
+        &mut self,
+        highlight: Rc<CompletionHighlighter>,
+        cx: &mut Context<Self>,
+    ) {
+        self.list.update(cx, |list, cx| {
+            if Rc::ptr_eq(&list.delegate().highlight, &highlight) {
+                return;
+            }
+            list.delegate_mut().highlight = highlight;
+            cx.notify();
+        });
     }
 }
 
@@ -488,6 +528,8 @@ impl Render for CompletionMenu {
                         this.child(
                             div().child(
                                 editor_popover("completion-menu", cx)
+                                    .popover_style(cx)
+                                    .text_sm()
                                     .w(configured_max)
                                     .px_2()
                                     .child(render_markdown("doc", doc, window, cx)),
@@ -566,6 +608,20 @@ mod tests {
             candidates.contains(&(MAX_WIDTH_CANDIDATES + 1)),
             "details contribute to the shortlist"
         );
+    }
+
+    #[test]
+    fn highlight_ranges_are_ordered_and_do_not_overlap() {
+        assert_eq!(
+            retained_highlight_ranges("flag", [2..3, 0..1]),
+            vec![0..1, 2..3]
+        );
+        assert_eq!(retained_highlight_ranges("flag", [0..3, 2..4]), vec![0..4]);
+        assert_eq!(
+            retained_highlight_ranges("flag", [0..1, 1..2, 5..9, 2..3]),
+            vec![0..3]
+        );
+        assert_eq!(retained_highlight_ranges("你", [0..1, 0..3]), vec![0..3]);
     }
 
     #[gpui::test]

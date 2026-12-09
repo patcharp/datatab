@@ -1,0 +1,314 @@
+diff --git a/src/input/base/element.rs b/src/input/base/element.rs
+index 446bab6..c33ce1f 100644
+--- a/src/input/base/element.rs
++++ b/src/input/base/element.rs
+@@ -651,6 +651,11 @@ impl<M: InputModeKind> TextElement<M> {
+ 
+             let mut selected_range = *selection;
+             let mut cursor = selection.cursor_offset();
++            if is_active {
++                if let Some(offset) = state.visual_caret_offset() {
++                    cursor = offset;
++                }
++            }
+             if is_active {
+                 if let Some(ime_marked_range) = &state.ime_marked_range {
+                     selected_range = (ime_marked_range.end..ime_marked_range.end).into();
+@@ -688,7 +693,9 @@ impl<M: InputModeKind> TextElement<M> {
+ 
+                 let selection_changed = state.last_selected_range != Some(selected_range);
+                 let auto_scrolling = state.auto_scroll.is_active();
+-                if (selection_changed || reveal_on_resize) && !is_selected_all {
++                if (selection_changed || reveal_on_resize)
++                    && (!is_selected_all || state.visual_caret_offset().is_some())
++                {
+                     // Resize-follow owns only vertical visibility. An unshaped
+                     // target has no reliable x; retain the existing x offset.
+                     if selection_changed {
+@@ -723,7 +730,9 @@ impl<M: InputModeKind> TextElement<M> {
+                     }
+ 
+                     // For selection to move scroll
+-                    if selection.reversed {
++                    if state.visual_caret_offset().is_some() {
++                        // The visual head, not either selection endpoint, owns cursor-follow.
++                    } else if selection.reversed {
+                         if selection_changed && scroll_offset.x + cursor_start.x < px(0.) {
+                             // selection start is out of left
+                             scroll_offset.x = -cursor_start.x;
+diff --git a/src/input/base/state.rs b/src/input/base/state.rs
+index 1164b64..87940d5 100644
+--- a/src/input/base/state.rs
++++ b/src/input/base/state.rs
+@@ -454,6 +454,8 @@ pub struct InputBaseState<M: InputModeKind> {
+     pub(super) selected_word_range: Option<CursorSelection>,
+     /// The marked range is the temporary insert text on IME typing.
+     pub(super) ime_marked_range: Option<CursorSelection>,
++    /// Presentation-only caret offset, bound to the selection that installed it.
++    pub(super) visual_caret: Option<(usize, CursorSelection)>,
+     pub(super) last_layout: Option<LastLayout>,
+     /// Fresh caret geometry stashed during prepaint for caret-anchored popups.
+     ///
+@@ -887,6 +889,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+             selections: Selections::default(),
+             selected_word_range: None,
+             ime_marked_range: None,
++            visual_caret: None,
+             input_bounds: Bounds::default(),
+             selecting: false,
+             touch_selection: Default::default(),
+@@ -2573,6 +2576,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+         if window.default_prevented() {
+             return;
+         }
++        self.visual_caret = None;
+         self.undo_manager.break_transaction_coalescing();
+         // Treat every press like a cursor move: take focus now rather than
+         // after GPUI's focus observer runs, show the caret at once and restart
+@@ -3327,6 +3331,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+     /// Sets the active selection to the given range, keeping its `reversed`
+     /// and `column_anchor` state untouched.
+     pub(super) fn set_selection(&mut self, start: usize, end: usize) {
++        self.visual_caret = None;
+         let range = self.normalize_token_range(start..end);
+         let (start, end) = (range.start, range.end);
+         let active = self.active_selection_mut();
+@@ -3337,6 +3342,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+     /// Collapses the active selection to a cursor at the given offset,
+     /// clearing `reversed`.
+     pub(super) fn set_cursor_to(&mut self, offset: usize) {
++        self.visual_caret = None;
+         let offset = self.token_boundary(offset, Bias::Right);
+         let active = self.active_selection_mut();
+         active.start = offset;
+@@ -3378,6 +3384,29 @@ impl<M: InputModeKind> InputBaseState<M> {
+         (*self.selections.active()).into()
+     }
+ 
++    /// Active rendered caret offset, or `None` when native selection/IME owns the caret.
++    pub fn visual_caret_offset(&self) -> Option<usize> {
++        self.visual_caret.and_then(|(offset, selection)| {
++            (self.ime_marked_range.is_none() && selection == *self.selections.active())
++                .then_some(offset)
++        })
++    }
++
++    /// Draw the active caret at `offset` without changing selection or IME state.
++    /// Invalidated by the next native selection change or composition.
++    pub fn set_visual_caret(&mut self, offset: Option<usize>, cx: &mut Context<Self>) {
++        self.visual_caret = offset.map(|offset| {
++            (
++                self.text.clip_offset(offset, Bias::Left),
++                *self.selections.active(),
++            )
++        });
++        if let Some(offset) = self.visual_caret_offset() {
++            self.scroll_to(offset, None, cx);
++        }
++        cx.notify();
++    }
++
+     /// Nonempty selection fragments in document order (including multi-cursor blocks).
+     pub fn selected_nonempty_ranges(&self) -> Vec<Range<usize>> {
+         let mut ranges: Vec<_> = self
+@@ -3394,6 +3423,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+     /// Select an inclusive display-row rectangle using the Alt-drag block engine.
+     /// Offsets are UTF-8 byte positions on the anchor and head glyphs.
+     pub fn set_columnar_selection(&mut self, anchor: usize, head: usize, cx: &mut Context<Self>) {
++        self.visual_caret = None;
+         let anchor = self.text.clip_offset(anchor, Bias::Left);
+         let head = self.text.clip_offset(head, Bias::Left);
+         self.selected_word_range = None;
+@@ -3436,9 +3466,11 @@ impl<M: InputModeKind> InputBaseState<M> {
+     }
+ 
+     pub fn select_all(&mut self, _: &mut Window, cx: &mut Context<Self>) {
++        self.visual_caret = None;
+         self.undo_manager.break_transaction_coalescing();
+         self.selections.remove_all_but_active();
+         self.set_selection(0, self.text.len());
++        self.scroll_to(self.cursor(), None, cx);
+         cx.notify();
+     }
+ 
+@@ -3447,6 +3479,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+     /// Non-empty ranges expand to character boundaries. Empty ranges remain empty and are
+     /// clipped to the preceding character boundary.
+     pub fn set_selected_range(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
++        self.visual_caret = None;
+         let range = self.normalize_token_range(range);
+         let end_bias = if range.start == range.end {
+             Bias::Left
+@@ -3683,6 +3716,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+         line_end_affinity: bool,
+         cx: &mut Context<Self>,
+     ) {
++        self.visual_caret = None;
+         M::clear_inline_completion(self, cx);
+ 
+         self.cursor_line_end_affinity = line_end_affinity;
+@@ -3716,6 +3750,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+         preserve_column: bool,
+         cx: &mut Context<Self>,
+     ) {
++        self.visual_caret = None;
+         self.pause_blink_cursor(cx);
+         self.undo_manager.break_transaction_coalescing();
+         M::clear_inline_completion(self, cx);
+@@ -3855,6 +3890,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+     }
+ 
+     fn on_blur(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        self.visual_caret = None;
+         if M::is_context_menu_open(self, cx) {
+             return;
+         }
+@@ -4440,6 +4476,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
+         window: &mut Window,
+         cx: &mut Context<Self>,
+     ) {
++        self.visual_caret = None;
+         let requested_intent = self.undo_manager.take_pending_intent();
+         if !self.is_editable() {
+             return;
+@@ -8319,6 +8356,91 @@ mod tests {
+         });
+     }
+ 
++    #[gpui::test]
++    fn visual_caret_preserves_selection_and_resets_on_native_navigation(cx: &mut TestAppContext) {
++        let input_view = InputView::build(cx, |state| state.default_value("é\r\nsecond\nlast"));
++        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
++        let input = input_view.input;
++
++        cx.update(|_, cx| {
++            input.update(cx, |state, cx| {
++                state.set_selected_range(0..11, cx);
++                let selection = state.selected_range();
++                let cursor = state.cursor();
++                state.set_visual_caret(Some(4), cx);
++                assert_eq!(state.visual_caret_offset(), Some(4));
++                assert_eq!(state.selected_range(), selection);
++                assert_eq!(state.cursor(), cursor);
++                state.set_selected_range(4..4, cx);
++                assert_eq!(state.visual_caret_offset(), None);
++            });
++        });
++    }
++
++    #[gpui::test]
++    fn visual_caret_scrolls_to_head_and_select_all_resets_equal_range(cx: &mut TestAppContext) {
++        let input_view = InputView::new(cx);
++        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
++        let input = input_view.input;
++        cx.update(|window, cx| {
++            input.update(cx, |state, cx| {
++                let text = (0..50)
++                    .map(|row| format!("row {row}"))
++                    .collect::<Vec<_>>()
++                    .join("\n");
++                state.set_value(text, window, cx);
++            });
++        });
++        cx.run_until_parked();
++        cx.update(|window, cx| {
++            input.update(cx, |state, cx| {
++                let end = state.text.len();
++                state.set_selected_range(0..end, cx);
++                state.active_selection_mut().reversed = true;
++                state.set_visual_caret(Some(end), cx);
++                assert_eq!(state.selected_range(), 0..end);
++                assert_eq!(state.visual_caret_offset(), Some(end));
++                assert!(state.deferred_scroll_offset.expect("head scroll target").y < px(0.));
++                state.select_all(window, cx);
++                assert_eq!(state.selected_range(), 0..end);
++                assert_eq!(state.visual_caret_offset(), None);
++                assert_eq!(state.cursor(), 0);
++                assert_eq!(
++                    state.deferred_scroll_offset.expect("native caret target").y,
++                    px(0.)
++                );
++            });
++        });
++    }
++
++    #[gpui::test]
++    fn visual_caret_does_not_resurrect_after_native_keyboard_selection(cx: &mut TestAppContext) {
++        let input_view = InputView::build(cx, |state| state.default_value("abcdef"));
++        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
++        let input = input_view.input;
++        cx.update(|_, cx| {
++            input.update(cx, |state, cx| {
++                state.set_selected_range(0..4, cx);
++                state.set_visual_caret(Some(4), cx);
++                assert_eq!(state.visual_caret_offset(), Some(4));
++                state.select_all_cursors_to(|_, _| 2, cx);
++                assert_eq!(state.visual_caret_offset(), None);
++                state.select_all_cursors_to(|_, _| 4, cx);
++                assert_eq!(state.selected_range(), 0..4);
++                assert_eq!(state.visual_caret_offset(), None);
++                assert_eq!(state.cursor(), 4);
++                state.set_visual_caret(Some(0), cx);
++                state.set_selection(0, 2);
++                state.set_selection(0, 4);
++                assert_eq!(state.visual_caret_offset(), None);
++                state.set_visual_caret(Some(0), cx);
++                state.set_cursor_to(4);
++                assert_eq!(state.visual_caret_offset(), None);
++                assert_eq!(state.cursor(), 4);
++            });
++        });
++    }
++
+     #[gpui::test]
+     fn test_set_selected_range(cx: &mut TestAppContext) {
+         let input_view = InputView::build(cx, |state| state.default_value("hello world"));
+@@ -9585,6 +9707,48 @@ mod tests {
+         }
+     }
+ 
++    #[gpui::test]
++    fn test_select_up_down_keeps_column(cx: &mut TestAppContext) {
++        let view = InputView::<EditorMode>::new(cx);
++        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
++        // `setup_cursors` drops empty lines, so set the text directly.
++        let place_cursor = |cx: &mut VisualTestContext, text: &str, offset: usize| {
++            cx.update(|window, cx| {
++                view.input.update(cx, |state, cx| {
++                    state.set_value(text, window, cx);
++                    state.set_selected_range(offset..offset, cx);
++                    state.focus(window, cx);
++                });
++            });
++        };
++        let selection = |cx: &mut VisualTestContext| {
++            view.input.read_with(cx, |state, _| {
++                let sel = state.active_selection();
++                (sel.start..sel.end, sel.cursor_offset())
++            })
++        };
++
++        place_cursor(&mut cx, "select 1;\n\nselect 2;", 14);
++        cx.simulate_keystrokes("shift-up");
++        assert_eq!(selection(&mut cx), (10..14, 10));
++        cx.simulate_keystrokes("shift-up");
++        assert_eq!(selection(&mut cx), (3..14, 3));
++        cx.simulate_keystrokes("shift-up");
++        assert_eq!(selection(&mut cx), (0..14, 0));
++        cx.simulate_keystrokes("shift-down");
++        assert_eq!(selection(&mut cx), (10..14, 10));
++        cx.simulate_keystrokes("shift-down");
++        assert_eq!(selection(&mut cx), (14..14, 14));
++        cx.simulate_keystrokes("shift-down");
++        assert_eq!(selection(&mut cx), (14..20, 20));
++        cx.simulate_keystrokes("shift-down");
++        assert_eq!(selection(&mut cx), (14..20, 20));
++
++        place_cursor(&mut cx, "ab\nabcd", 5);
++        cx.simulate_keystrokes("shift-down");
++        assert_eq!(selection(&mut cx), (5..7, 7));
++    }
++
+     #[gpui::test]
+     fn test_multi_cursor_keyboard_dispatch(cx: &mut TestAppContext) {
+         let view = InputView::<EditorMode>::new(cx);

@@ -468,6 +468,26 @@ impl ConnectionManagerWindow {
         })
     }
 
+    /// Clear the name-required message once the name field holds a name.
+    ///
+    /// Only that message is removed: every other message in the banner names a
+    /// field the user has not filled in yet, and it stays until the next Save
+    /// or Test Connection runs the whole form again.
+    pub(super) fn handle_connection_name_change(&mut self, cx: &mut Context<Self>) {
+        let name = self.form.input_name.read(cx).value().to_string();
+        if name.trim().is_empty() {
+            return;
+        }
+
+        let name_required = datatab_i18n::t!("form.validation.connection_name_required");
+        let count = self.validation_errors.len();
+        self.validation_errors
+            .retain(|error| error != &name_required);
+        if self.validation_errors.len() != count {
+            cx.notify();
+        }
+    }
+
     pub(super) fn validate_form(&mut self, require_name: bool, cx: &mut Context<Self>) -> bool {
         self.validation_errors.clear();
 
@@ -1483,6 +1503,7 @@ fn format_detached_hook_cleanup_failure(
 
 #[cfg(test)]
 mod tests {
+    mod connection_name;
     mod import_auth_choice;
     mod managed_access;
     mod refusal;
@@ -1605,16 +1626,9 @@ mod tests {
     }
 
     fn block_on<T>(future: impl Future<Output = T>) -> T {
-        use std::sync::Arc;
-        use std::task::{Context, Poll, Wake, Waker};
+        use std::task::{Context, Poll, Waker};
 
-        struct NoopWaker;
-        impl Wake for NoopWaker {
-            fn wake(self: Arc<Self>) {}
-        }
-
-        let waker = Waker::from(Arc::new(NoopWaker));
-        let mut context = Context::from_waker(&waker);
+        let mut context = Context::from_waker(Waker::noop());
         let mut future = std::pin::pin!(future);
 
         match future.as_mut().poll(&mut context) {
@@ -4314,6 +4328,68 @@ mod tests {
         window
             .update(&mut cx, |_, window, _| window.remove_window())
             .log_err();
+    }
+
+    #[::core::prelude::v1::test]
+    fn escape_in_a_clicked_settings_dropdown_keeps_the_connection_form() {
+        let mut cx = TestAppContext::single();
+        let window = open_postgres_form(&mut cx);
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), &cx);
+        visual.simulate_resize(gpui::size(gpui::px(1180.0), gpui::px(1000.0)));
+        window
+            .update(&mut cx, |manager, window, cx| {
+                manager.active_tab = super::super::ActiveTab::Settings;
+                manager.form.input_name.update(cx, |input, cx| {
+                    input.set_value("Unsaved connection", window, cx);
+                });
+                cx.notify();
+            })
+            .expect("the form is open");
+        cx.run_until_parked();
+
+        let trigger = visual
+            .debug_bounds("conn-confirm-dangerous")
+            .expect("the override is rendered");
+        visual.simulate_click(trigger.center(), gpui::Modifiers::none());
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("conn-confirm-dangerous-menu").is_some());
+
+        visual.simulate_keystrokes("down escape");
+        visual.run_until_parked();
+        window
+            .update(&mut cx, |manager, _, cx| {
+                assert!(matches!(manager.view, super::super::View::EditForm));
+                assert_eq!(manager.form_focus, FormFocus::Name);
+                assert_eq!(
+                    manager.form.input_name.read(cx).value(),
+                    "Unsaved connection"
+                );
+                let dropdown = manager
+                    .settings_tab
+                    .conn_confirm_dangerous_dropdown
+                    .read(cx);
+                assert!(!dropdown.is_open());
+                assert_eq!(dropdown.selected(), Some(0));
+            })
+            .expect("the form is still open");
+
+        visual.simulate_click(trigger.center(), gpui::Modifiers::none());
+        visual.run_until_parked();
+        let option = visual
+            .debug_bounds("conn-confirm-dangerous-item-1")
+            .expect("the reopened list presents the On option");
+        visual.simulate_click(option.center(), gpui::Modifiers::none());
+        visual.run_until_parked();
+        window
+            .update(&mut cx, |manager, _, cx| {
+                let dropdown = manager
+                    .settings_tab
+                    .conn_confirm_dangerous_dropdown
+                    .read(cx);
+                assert!(!dropdown.is_open());
+                assert_eq!(dropdown.selected(), Some(1));
+            })
+            .expect("clicking an option keeps the form open");
     }
 
     /// The MCP tab has a ring: the MCP switch, the client filter, each

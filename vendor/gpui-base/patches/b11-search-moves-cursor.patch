@@ -1,0 +1,277 @@
+diff --git a/src/input/base/state.rs b/src/input/base/state.rs
+index 20c9da4..324d28c 100644
+--- a/src/input/base/state.rs
++++ b/src/input/base/state.rs
+@@ -522,6 +522,8 @@ pub struct InputBaseState<M: InputModeKind> {
+     /// [`InputBaseState::search_activation_revision`].
+     pub(super) search_activation_revision: u64,
+     pub(super) searchable: bool,
++    /// See [`InputBaseState::set_search_moves_cursor`].
++    pub(super) search_moves_cursor: bool,
+     pub(super) replaceable: bool,
+     pub(super) soft_wrap: bool,
+     pub(super) wrapping_indent: WrappingIndent,
+@@ -954,6 +956,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+             search_session: super::SearchSession::default(),
+             search_activation_revision: 0,
+             searchable: false,
++            search_moves_cursor: false,
+             replaceable: true,
+             soft_wrap: true,
+             wrapping_indent: WrappingIndent::default(),
+@@ -7429,6 +7432,95 @@ mod tests {
+         });
+     }
+ 
++    /// Counts the `Search` and `Replace` actions that reach the view around
++    /// an input.
++    struct SearchActionProbe {
++        input: Entity<InputBaseState<InputMode>>,
++        searches: usize,
++        replaces: usize,
++    }
++
++    impl Render for SearchActionProbe {
++        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
++            div()
++                .size_full()
++                .on_action(cx.listener(|this, _: &Search, _, _| this.searches += 1))
++                .on_action(cx.listener(|this, _: &Replace, _, _| this.replaces += 1))
++                .child(self.input.clone())
++        }
++    }
++
++    #[gpui::test]
++    fn search_actions_propagate_from_an_input_that_is_not_searchable(cx: &mut TestAppContext) {
++        let window = cx.update(|cx| {
++            cx.open_window(Default::default(), |window, cx| {
++                cx.set_global(Theme::default());
++                super::super::init(cx);
++
++                let input = cx.new(|cx| crate::input::InputState::new(window, cx));
++                cx.new(|_| SearchActionProbe {
++                    input,
++                    searches: 0,
++                    replaces: 0,
++                })
++            })
++            .unwrap()
++        });
++        let probe = window.root(cx).unwrap();
++        let mut cx = VisualTestContext::from_window(window.into(), cx);
++
++        cx.update(|window, cx| {
++            let input = probe.read(cx).input.clone();
++            input.update(cx, |state, cx| state.focus(window, cx));
++        });
++        cx.run_until_parked();
++
++        cx.dispatch_action(Search);
++        cx.dispatch_action(Replace);
++
++        probe.read_with(&cx, |probe, cx| {
++            assert_eq!(probe.searches, 1);
++            assert_eq!(probe.replaces, 1);
++            assert!(!probe.input.read(cx).search_session().open);
++        });
++    }
++
++    #[gpui::test]
++    fn search_navigation_moves_the_cursor_only_when_enabled(cx: &mut TestAppContext) {
++        let input_view = InputView::new(cx);
++        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
++        let input = input_view.input;
++
++        cx.update(|window, cx| {
++            input.update(cx, |state, cx| {
++                state.set_value("foo bar foo bar foo", window, cx);
++                state.set_selected_range(0..0, cx);
++                state.set_search_query("foo", true, cx);
++
++                assert_eq!(state.next_search_match(cx), Some(8..11));
++                assert_eq!(state.selected_range(), 0..0, "disabled by default");
++
++                state.set_search_moves_cursor(true);
++                state.set_selected_range(9..9, cx);
++
++                assert_eq!(state.next_search_match(cx), Some(16..19));
++                assert_eq!(state.selected_range(), 16..16);
++                assert_eq!(state.search_session.matcher.current_match_index(), 2);
++
++                assert_eq!(state.previous_search_match(cx), Some(8..11));
++                assert_eq!(state.selected_range(), 8..8);
++                assert_eq!(state.search_session.matcher.current_match_index(), 1);
++
++                state.set_search_query("bar", true, cx);
++                assert_eq!(
++                    state.search_session.matcher.current_match_index(),
++                    1,
++                    "a changed query starts at the first match from the cursor"
++                );
++            });
++        });
++    }
++
+     #[gpui::test]
+     fn test_next_search_match_reveals_with_padding_after_manual_scroll(cx: &mut TestAppContext) {
+         assert_search_reveals_with_padding_after_manual_scroll(false, cx);
+diff --git a/src/input/editor/search.rs b/src/input/editor/search.rs
+index 6468035..3f7ecad 100644
+--- a/src/input/editor/search.rs
++++ b/src/input/editor/search.rs
+@@ -161,6 +161,19 @@ impl<M: InputModeKind> InputBaseState<M> {
+         self.replaceable && self.is_editable()
+     }
+ 
++    /// Whether search navigation moves the cursor onto the match it reaches.
++    ///
++    /// Disabled by default: navigation only scrolls to the match and marks it
++    /// current. While enabled, [`InputBaseState::next_search_match`] and
++    /// [`InputBaseState::previous_search_match`] pick the match relative to the
++    /// cursor (the first one starting after it, or the last one starting before
++    /// it, wrapping around the buffer) and collapse the selection onto its
++    /// start. A changed query then starts at the first match at or after the
++    /// cursor instead of the first match in the buffer.
++    pub fn set_search_moves_cursor(&mut self, enabled: bool) {
++        self.search_moves_cursor = enabled;
++    }
++
+     /// Set the search query and highlight its matches.
+     ///
+     /// This is the entry point for a custom search UI: it needs neither
+@@ -194,6 +207,10 @@ impl<M: InputModeKind> InputBaseState<M> {
+         if query_changed && let Some(anchor) = self.search_session.anchor_offset {
+             self.search_session.matcher.update_cursor_by_offset(anchor);
+         }
++        if query_changed && self.search_moves_cursor {
++            let cursor = self.cursor();
++            self.search_session.matcher.select_from(cursor);
++        }
+         cx.notify();
+     }
+ 
+@@ -206,7 +223,14 @@ impl<M: InputModeKind> InputBaseState<M> {
+ 
+     pub fn next_search_match(&mut self, cx: &mut Context<Self>) -> Option<Range<usize>> {
+         self.sync_search_matcher();
+-        let range = self.search_session.matcher.next()?;
++        let range = if self.search_moves_cursor {
++            let cursor = self.cursor();
++            let range = self.search_session.matcher.select_next_after(cursor)?;
++            self.set_selected_range(range.start..range.start, cx);
++            range
++        } else {
++            self.search_session.matcher.next()?
++        };
+         // Match order does not describe viewport direction after a manual
+         // scroll. Always allow search navigation to reveal the active match.
+         self.scroll_to_with_padding(range.end, None, ScrollPadding::SurroundingLines, cx);
+@@ -215,7 +239,14 @@ impl<M: InputModeKind> InputBaseState<M> {
+ 
+     pub fn previous_search_match(&mut self, cx: &mut Context<Self>) -> Option<Range<usize>> {
+         self.sync_search_matcher();
+-        let range = self.search_session.matcher.next_back()?;
++        let range = if self.search_moves_cursor {
++            let cursor = self.cursor();
++            let range = self.search_session.matcher.select_previous_before(cursor)?;
++            self.set_selected_range(range.start..range.start, cx);
++            range
++        } else {
++            self.search_session.matcher.next_back()?
++        };
+         // Match order does not describe viewport direction after a manual
+         // scroll. Always allow search navigation to reveal the active match.
+         self.scroll_to_with_padding(range.start, None, ScrollPadding::SurroundingLines, cx);
+@@ -406,6 +437,40 @@ impl SearchMatcher {
+         }
+     }
+ 
++    /// Makes the first match starting at or after `offset` current, wrapping
++    /// around to the first match. Returns that match.
++    pub fn select_from(&mut self, offset: usize) -> Option<Range<usize>> {
++        if self.is_empty() {
++            return None;
++        }
++
++        let index = self
++            .matched_ranges
++            .partition_point(|range| range.start < offset)
++            % self.matched_ranges.len();
++        self.current_match_ix = index;
++        self.matched_ranges.get(index).cloned()
++    }
++
++    /// Makes the first match starting after `offset` current, wrapping around
++    /// to the first match. Returns that match.
++    pub fn select_next_after(&mut self, offset: usize) -> Option<Range<usize>> {
++        self.select_from(offset.saturating_add(1))
++    }
++
++    /// Makes the last match starting before `offset` current, wrapping around
++    /// to the last match. Returns that match.
++    pub fn select_previous_before(&mut self, offset: usize) -> Option<Range<usize>> {
++        let last = self.matched_ranges.len().checked_sub(1)?;
++        let index = self
++            .matched_ranges
++            .partition_point(|range| range.start < offset)
++            .checked_sub(1)
++            .unwrap_or(last);
++        self.current_match_ix = index;
++        self.matched_ranges.get(index).cloned()
++    }
++
+     /// Preserve the current logical match while a replacement mutates text.
+     fn begin_replacement(&mut self) {
+         self.replacing = true;
+@@ -487,6 +552,51 @@ mod tests {
+         assert_eq!(matcher.current_match_index(), 1);
+     }
+ 
++    #[test]
++    fn cursor_relative_selection_uses_match_starts_and_wraps() {
++        let mut matcher = SearchMatcher::new();
++        matcher.update(&Rope::from("ab...ab...ab"));
++        matcher.update_query("ab", false);
++        assert_eq!(&*matcher.matched_ranges(), &[0..2, 5..7, 10..12]);
++
++        for (offset, after, before) in [
++            (0, 5..7, 10..12),
++            (6, 10..12, 5..7),
++            (10, 0..2, 5..7),
++            (12, 0..2, 10..12),
++        ] {
++            assert_eq!(matcher.select_next_after(offset), Some(after.clone()));
++            assert_eq!(
++                matcher.matched_ranges()[matcher.current_match_index()],
++                after
++            );
++            assert_eq!(matcher.select_previous_before(offset), Some(before.clone()));
++            assert_eq!(
++                matcher.matched_ranges()[matcher.current_match_index()],
++                before
++            );
++        }
++
++        assert_eq!(matcher.select_from(5), Some(5..7));
++        assert_eq!(matcher.select_from(11), Some(0..2));
++    }
++
++    #[test]
++    fn cursor_relative_selection_uses_utf8_byte_offsets() {
++        let mut matcher = SearchMatcher::new();
++        matcher.update(&Rope::from("é中é中"));
++        matcher.update_query("é", false);
++        assert_eq!(&*matcher.matched_ranges(), &[0..2, 5..7]);
++
++        assert_eq!(matcher.select_next_after(2), Some(5..7));
++        assert_eq!(matcher.select_previous_before(6), Some(5..7));
++
++        let mut empty = SearchMatcher::new();
++        assert_eq!(empty.select_next_after(0), None);
++        assert_eq!(empty.select_previous_before(0), None);
++        assert_eq!(empty.select_from(0), None);
++    }
++
+     #[test]
+     fn next_wraps_to_start() {
+         let mut matcher = SearchMatcher::new();

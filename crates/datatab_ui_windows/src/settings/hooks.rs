@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::SettingsEvent;
-use super::form_section::FormSection;
+use super::form_section::{FormLoad, FormLoadFocus, FormSection};
 use super::hooks_section::{
     HookFocus, HookFormField, HookKindSelection, HooksSection, ScriptSourceSelection,
 };
@@ -470,7 +470,9 @@ impl HooksSection {
 
         if let Some(editing_id) = &self.editing_hook_id {
             let Ok(Some((hook_id, hook))) = self.hook_from_form(cx, false) else {
-                return false;
+                // The form is invalid or emptied: it no longer matches the
+                // saved hook, so leaving it would lose the draft (#759).
+                return true;
             };
 
             if &hook_id != editing_id {
@@ -1317,8 +1319,7 @@ impl HooksSection {
                 .icon(AppIcon::Plus)
                 .focused(is_new_button_focused)
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.hook_focus = HookFocus::Form;
-                    this.clear_hook_form(window, cx);
+                    this.request_form_load(FormLoad::new_form(FormLoadFocus::Form), window, cx);
                 }))
                 .into_any_element(),
         ]);
@@ -1336,7 +1337,7 @@ impl HooksSection {
                     _ => AppIcon::SquareTerminal,
                 };
                 let detail = hook.map(|hook| SharedString::from(hook.summary()));
-                let hook_id_for_click = hook_id.clone();
+                let target = hook_id.clone();
 
                 layout::master_list_row(
                     SharedString::from(format!("hook-item-{}", hook_id)),
@@ -1351,8 +1352,11 @@ impl HooksSection {
                     cx,
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.hook_focus = HookFocus::Form;
-                    this.load_hook_into_form(&hook_id_for_click, window, cx);
+                    this.request_form_load(
+                        FormLoad::entry(target.clone(), FormLoadFocus::Form),
+                        window,
+                        cx,
+                    );
                 }))
                 .into_any_element()
             })
@@ -1370,6 +1374,10 @@ impl HooksSection {
             .border_color(theme.border)
             .flex()
             .flex_col()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.focus_list_on_press(window, cx)),
+            )
             .child(toolbar)
             .child(layout::scrolled_list_viewport(
                 div()
@@ -2086,7 +2094,7 @@ impl HooksSection {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pending_delete_hook_id.is_some() {
+        if self.pending_delete_hook_id.is_some() || self.pending_form_load.is_some() {
             return;
         }
 
@@ -2112,29 +2120,50 @@ impl HooksSection {
                         .unwrap_or(0)
                         .saturating_add(1)
                         .min(ids.len() - 1);
-                    self.hook_select_index(next, window, cx);
+                    if let Some(hook_id) = ids.get(next).cloned() {
+                        self.request_form_load(
+                            FormLoad::entry(hook_id, FormLoadFocus::Keep),
+                            window,
+                            cx,
+                        );
+                    }
                     cx.notify();
                 }
                 ("k", modifiers) | ("up", modifiers)
                     if modifiers == Modifiers::none() && !ids.is_empty() =>
                 {
                     let prev = self.hook_list_idx.unwrap_or(0).saturating_sub(1);
-                    self.hook_select_index(prev, window, cx);
+                    if let Some(hook_id) = ids.get(prev).cloned() {
+                        self.request_form_load(
+                            FormLoad::entry(hook_id, FormLoadFocus::Keep),
+                            window,
+                            cx,
+                        );
+                    }
                     cx.notify();
                 }
                 ("g", modifiers) if modifiers == Modifiers::none() && !ids.is_empty() => {
-                    self.hook_select_index(0, window, cx);
+                    if let Some(hook_id) = ids.first().cloned() {
+                        self.request_form_load(
+                            FormLoad::entry(hook_id, FormLoadFocus::Keep),
+                            window,
+                            cx,
+                        );
+                    }
                     cx.notify();
                 }
                 ("g", modifiers) if modifiers == Modifiers::shift() && !ids.is_empty() => {
-                    self.hook_select_index(ids.len() - 1, window, cx);
+                    if let Some(hook_id) = ids.last().cloned() {
+                        self.request_form_load(
+                            FormLoad::entry(hook_id, FormLoadFocus::Keep),
+                            window,
+                            cx,
+                        );
+                    }
                     cx.notify();
                 }
                 ("n", modifiers) if modifiers == Modifiers::none() => {
-                    self.hook_focus = HookFocus::Form;
-                    self.clear_hook_form(window, cx);
-                    self.hook_form_field = HookFormField::HookId;
-                    self.hook_editing_field = false;
+                    self.request_form_load(FormLoad::new_form(FormLoadFocus::Form), window, cx);
                     cx.notify();
                 }
                 ("d", modifiers) if modifiers == Modifiers::none() => {

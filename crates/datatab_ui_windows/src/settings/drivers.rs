@@ -762,6 +762,7 @@ impl DriversSection {
                 .px(SettingsMetrics::LIST_ROW_PADDING_X)
                 .border_b_1()
                 .border_color(theme.table_row_border)
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.drv_select_driver(idx, window, cx);
                 }))
@@ -809,6 +810,10 @@ impl DriversSection {
             .flex()
             .flex_col()
             .overflow_hidden()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.focus_list_on_press(window, cx)),
+            )
             .child(layout::scrolled_list_viewport(
                 div()
                     .id("drivers-list-scroll")
@@ -1077,6 +1082,9 @@ impl DriversSection {
                     this.switching_input = true;
                     this.drv_focus = DriversFocus::Editor;
                     this.drv_editor_field = DriverEditorField::RefreshInterval;
+                    // A click opens the field for editing, so Escape leaves it
+                    // and hands the keyboard back to the list like Enter does.
+                    this.drv_editing_field = true;
                     cx.notify();
                 }),
             )
@@ -1265,19 +1273,43 @@ impl DriversSection {
                         _ => {
                             let input = self.drv_form_state.inputs.get(&field.id)?.clone();
 
+                            let control = div()
+                                .w(SettingsMetrics::SELECT_WIDTH)
+                                .when(enabled, |el| {
+                                    // Capture, because the nested input takes
+                                    // window focus in its own mouse-down handler:
+                                    // the interval's focus can only be read
+                                    // before that. Its blur must not hand the
+                                    // keyboard back to the page after this
+                                    // click (#745).
+                                    el.capture_any_mouse_down(cx.listener(
+                                        |this, event: &MouseDownEvent, window, cx| {
+                                            if event.button != MouseButton::Left {
+                                                return;
+                                            }
+                                            this.switching_input = this
+                                                .drv_refresh_interval_input
+                                                .read(cx)
+                                                .focus_handle(cx)
+                                                .is_focused(window);
+                                            this.drv_focus = DriversFocus::Editor;
+                                            this.drv_editing_field = true;
+                                            cx.notify();
+                                        },
+                                    ))
+                                })
+                                .child(
+                                    Input::new(&input)
+                                        .id(SharedString::from(format!("drv-schema-{}", field.id)))
+                                        .aria_label(field.label.clone())
+                                        .disabled(!enabled)
+                                        .secret(form_renderer::is_secret_field(&field.kind)),
+                                );
+
                             Some(
                                 layout::form_row(
                                     field.label.clone(),
-                                    div().w(SettingsMetrics::SELECT_WIDTH).child(
-                                        Input::new(&input)
-                                            .id(SharedString::from(format!(
-                                                "drv-schema-{}",
-                                                field.id
-                                            )))
-                                            .aria_label(field.label.clone())
-                                            .disabled(!enabled)
-                                            .secret(form_renderer::is_secret_field(&field.kind)),
-                                    ),
+                                    control,
                                     field.help.clone().map(SharedString::from),
                                 )
                                 .into_any_element(),

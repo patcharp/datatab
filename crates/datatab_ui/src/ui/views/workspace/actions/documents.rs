@@ -705,11 +705,18 @@ impl Workspace {
                     .map(|d| d.tab_title(cx))
                     .unwrap_or_else(documents_default_title);
 
+                // A document whose write is already sent cannot take it back,
+                // so the dialog offers no discard for it.
+                let write_in_flight = manager
+                    .document(doc_id)
+                    .is_some_and(|tab| tab.as_pane().write_in_flight(cx));
+
                 Some(DirtySummaryEntry {
                     id: doc_id,
                     name,
                     summary: summary.clone(),
                     action: *action,
+                    write_in_flight,
                 })
             })
             .collect()
@@ -1995,7 +2002,8 @@ mod pending_cell_input_close_tests {
     use crate::keymap::{Command, CommandDispatcher, FocusTarget};
     use crate::ui::document::tab_bar::TAB_MENU_CLOSE;
     use crate::ui::document::{DataDocument, DocumentId, Tab, TabBarEvent};
-    use crate::ui::views::workspace::Workspace;
+    use crate::ui::overlays::modals::UnsavedChangesOutcome;
+    use crate::ui::views::workspace::{QuitConfirmed, Workspace};
     use datatab_core::{ColumnKind, ColumnMeta, QueryResult, Value};
     use datatab_ui_base::AppStateEntity;
     use gpui::{
@@ -2190,6 +2198,55 @@ mod pending_cell_input_close_tests {
         })
     }
 
+    fn request_quit(window: &mut VisualTestContext, workspace: &Entity<Workspace>) -> bool {
+        let allowed = window.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.request_quit(window, cx))
+        });
+        window.run_until_parked();
+
+        allowed
+    }
+
+    fn count_quit_confirmed(
+        window: &mut VisualTestContext,
+        workspace: &Entity<Workspace>,
+    ) -> Rc<std::cell::Cell<usize>> {
+        let count = Rc::new(std::cell::Cell::new(0));
+        let sink = count.clone();
+
+        window.update(|_, cx| {
+            cx.subscribe(workspace, move |_, _: &QuitConfirmed, _| {
+                sink.set(sink.get() + 1);
+            })
+            .detach();
+        });
+
+        count
+    }
+
+    fn choose_cancel(window: &mut VisualTestContext, workspace: &Entity<Workspace>) {
+        window.update(|_, cx| {
+            let modal = workspace.read(cx).modal_unsaved_changes.clone();
+            modal.update(cx, |modal, cx| modal.cancel(cx));
+        });
+        window.run_until_parked();
+    }
+
+    fn choose_discard(
+        window: &mut VisualTestContext,
+        workspace: &Entity<Workspace>,
+        listed: Vec<DocumentId>,
+    ) {
+        window.update(|_, cx| {
+            let modal = workspace.read(cx).modal_unsaved_changes.clone();
+            modal.update(cx, |modal, cx| {
+                cx.emit(UnsavedChangesOutcome::DiscardAll(listed));
+                modal.close(cx);
+            });
+        });
+        window.run_until_parked();
+    }
+
     fn center(bounds: Bounds<Pixels>) -> Point<Pixels> {
         point(
             bounds.origin.x + bounds.size.width / 2.0,
@@ -2204,6 +2261,52 @@ mod pending_cell_input_close_tests {
         window
             .debug_bounds(selector)
             .unwrap_or_else(|| panic!("{selector} was not rendered"))
+    }
+
+    #[gpui::test]
+    fn double_click_cell_gives_editor_the_keyboard(cx: &mut TestAppContext) {
+        let (workspace, app_state, window) = new_workspace(cx);
+        open_grid_tab(window, &workspace, &app_state);
+        let header = rendered_bounds(window, "table-header".to_string());
+        let cell = point(
+            header.left() + gpui::px(160.0),
+            header.bottom() + gpui::px(15.0),
+        );
+        let modifiers = Modifiers::none();
+        window.simulate_click(cell, modifiers);
+        window.run_until_parked();
+        window.simulate_keystrokes("ctrl-c");
+        let selected = window
+            .update(|_, cx| cx.read_from_clipboard())
+            .and_then(|item| item.text());
+        assert_eq!(
+            selected.as_deref(),
+            Some("alice"),
+            "first click selects the text cell"
+        );
+        window.simulate_event(gpui::MouseDownEvent {
+            position: cell,
+            modifiers,
+            button: MouseButton::Left,
+            click_count: 2,
+            first_mouse: false,
+        });
+        window.simulate_event(gpui::MouseUpEvent {
+            position: cell,
+            modifiers,
+            button: MouseButton::Left,
+            click_count: 2,
+        });
+        window.run_until_parked();
+        window.simulate_input("typed");
+        window.simulate_keystrokes("ctrl-a ctrl-c");
+        let copied = window
+            .update(|_, cx| cx.read_from_clipboard())
+            .and_then(|item| item.text());
+        assert!(
+            copied.as_deref().is_some_and(|text| text.contains("typed")),
+            "editor text: {copied:?}"
+        );
     }
 
     /// The close was held for the user's decision: the tab is still open, the
@@ -2530,6 +2633,98 @@ mod pending_cell_input_close_tests {
         assert!(
             change_summary(window, &workspace, id).is_some(),
             "the shutdown flush must commit the typed value"
+        );
+    }
+
+    /// #768: quitting with a staged grid edit asks in the dialog single-tab
+    /// close uses, and Cancel keeps the app and the edit.
+    #[gpui::test]
+    fn quitting_asks_about_a_staged_grid_edit(cx: &mut TestAppContext) {
+        let (workspace, app_state, window) = new_workspace(cx);
+        let id = open_grid_tab(window, &workspace, &app_state);
+        let quit_confirmed = count_quit_confirmed(window, &workspace);
+
+        type_into_cell(window, &workspace, 1, "bob");
+        dispatch_to_grid(window, &workspace, &[Command::Execute]);
+
+        assert!(
+            !request_quit(window, &workspace),
+            "the unsaved grid edit must hold the quit"
+        );
+        assert_eq!(
+            prompt_entries(window, &workspace),
+            Some(1),
+            "the unsaved-changes prompt must list the grid"
+        );
+        assert_eq!(quit_confirmed.get(), 0, "the app has not quit");
+        assert!(tab_is_open(window, &workspace, id));
+
+        choose_cancel(window, &workspace);
+
+        assert_eq!(quit_confirmed.get(), 0, "Cancel keeps the app running");
+        assert!(
+            change_summary(window, &workspace, id).is_some(),
+            "Cancel keeps the staged edit"
+        );
+
+        assert!(
+            !request_quit(window, &workspace),
+            "a later quit asks about the edit again"
+        );
+        choose_discard(window, &workspace, vec![id]);
+        assert_eq!(quit_confirmed.get(), 1, "\"Don't save\" goes on quitting");
+    }
+
+    /// #768: the main window's close request follows the same quit path, so a
+    /// staged grid edit asks there too.
+    #[gpui::test]
+    fn closing_the_main_window_asks_about_a_staged_grid_edit(cx: &mut TestAppContext) {
+        let (workspace, app_state, window) = new_workspace(cx);
+        let id = open_grid_tab(window, &workspace, &app_state);
+        let quit_confirmed = count_quit_confirmed(window, &workspace);
+
+        type_into_cell(window, &workspace, 1, "bob");
+        dispatch_to_grid(window, &workspace, &[Command::Execute]);
+
+        window.update(|window, cx| {
+            let handler =
+                workspace.update(cx, |workspace, cx| workspace.title_bar_close_handler(cx));
+            handler(window, cx);
+        });
+        window.run_until_parked();
+
+        assert_eq!(
+            prompt_entries(window, &workspace),
+            Some(1),
+            "closing the window must ask about the staged edit"
+        );
+        assert_eq!(quit_confirmed.get(), 0, "the window stays open");
+        assert!(tab_is_open(window, &workspace, id));
+    }
+
+    /// #768: an apply that does not reach the database drops the quit, as a
+    /// tab close stays open over it.
+    #[gpui::test]
+    fn a_failed_grid_apply_on_quit_keeps_the_app_open(cx: &mut TestAppContext) {
+        let (workspace, app_state, window) = new_workspace(cx);
+        let id = open_grid_tab(window, &workspace, &app_state);
+        let quit_confirmed = count_quit_confirmed(window, &workspace);
+
+        type_into_cell(window, &workspace, 1, "bob");
+        dispatch_to_grid(window, &workspace, &[Command::Execute]);
+
+        assert!(!request_quit(window, &workspace));
+        window.update(|_, cx| {
+            let modal = workspace.read(cx).modal_unsaved_changes.clone();
+            modal.update(cx, |modal, cx| modal.confirm(cx));
+        });
+        window.run_until_parked();
+
+        assert_eq!(quit_confirmed.get(), 0, "a failed apply must not quit");
+        assert!(tab_is_open(window, &workspace, id));
+        assert!(
+            window.update(|_, cx| workspace.read(cx).pending_quit.is_none()),
+            "the quit is dropped, not left waiting for a report"
         );
     }
 }

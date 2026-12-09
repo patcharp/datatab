@@ -54,6 +54,8 @@ vendored-openssl = ["datatab_ssh/vendored-openssl"]
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
 tempfile = "3"
+datatab_app = { workspace = true, features = ["test-support"] }
+datatab_approval.workspace = true
 datatab_ui_base = { workspace = true, features = ["test-support"] }
 datatab_ui_document = { workspace = true, features = ["test-support"] }
 # The accessibility checks the send window's tests read live behind this

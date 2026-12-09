@@ -1,0 +1,709 @@
+diff --git a/src/input/base/kind.rs b/src/input/base/kind.rs
+index 2123cc3..2e17d5d 100644
+--- a/src/input/base/kind.rs
++++ b/src/input/base/kind.rs
+@@ -27,7 +27,9 @@ use gpui::{Div, Entity, Stateful, Window};
+ use ropey::Rope;
+ 
+ use super::decorations::DecorationCollections;
+-use super::lsp::{ContextMenuContent, HoverDefinition, InlineCompletion};
++use super::lsp::{
++    CompletionSelectionReader, ContextMenuContent, HoverDefinition, InlineCompletion,
++};
+ use crate::input::{
+     HighlightStyleResolver, InputEdit, InputHighlighter, RangeDecoration, SyntaxContext,
+     TextDecoration,
+@@ -385,6 +387,7 @@ pub struct EditorExtras {
+     pub(crate) hover_popover: Option<HoverPopoverState>,
+     pub(crate) hover_definition: HoverDefinition,
+     pub(crate) context_menu_task: Task<anyhow::Result<()>>,
++    pub(crate) completion_selection_reader: Option<CompletionSelectionReader>,
+ }
+ 
+ impl Default for EditorExtras {
+@@ -398,6 +401,7 @@ impl Default for EditorExtras {
+             hover_popover: None,
+             hover_definition: HoverDefinition::default(),
+             context_menu_task: Task::ready(Ok(())),
++            completion_selection_reader: None,
+         }
+     }
+ }
+diff --git a/src/input/base/state.rs b/src/input/base/state.rs
+index 34ec240..b0f2ba7 100644
+--- a/src/input/base/state.rs
++++ b/src/input/base/state.rs
+@@ -12137,6 +12137,318 @@ mod tests {
+             });
+         });
+     }
++
++    /// A stand-in for the completion menu: wraps like the real list and
++    /// exposes its highlighted item through the selection reader.
++    fn install_fake_completion_menu(
++        state: &mut InputBaseState<EditorMode>,
++        items: Vec<lsp_types::CompletionItem>,
++    ) -> Rc<Cell<usize>> {
++        let highlighted = Rc::new(Cell::new(0));
++        let count = items.len();
++        state.set_overlay_action_handler({
++            let highlighted = highlighted.clone();
++            move |_, action, _, _| {
++                if action.partial_eq(&MoveDown) {
++                    highlighted.set((highlighted.get() + 1) % count);
++                } else if action.partial_eq(&MoveUp) {
++                    highlighted.set((highlighted.get() + count - 1) % count);
++                } else {
++                    return action.partial_eq(&Escape);
++                }
++                true
++            }
++        });
++        state.set_completion_selection_reader({
++            let highlighted = highlighted.clone();
++            move |_| items.get(highlighted.get()).cloned()
++        });
++        highlighted
++    }
++
++    fn completion_label(label: &str) -> lsp_types::CompletionItem {
++        lsp_types::CompletionItem {
++            label: label.into(),
++            ..Default::default()
++        }
++    }
++
++    fn open_completion_cycle_fixture(
++        state: &mut InputBaseState<EditorMode>,
++        items: Vec<lsp_types::CompletionItem>,
++        window: &mut Window,
++        cx: &mut Context<InputBaseState<EditorMode>>,
++    ) -> Rc<Cell<usize>> {
++        state.focus(window, cx);
++        state.set_value("SELECT * FROM us", window, cx);
++        state.set_selected_range(16..16, cx);
++        state.present_completion_items(14, "us", items.clone(), cx);
++        install_fake_completion_menu(state, items)
++    }
++
++    fn table_items() -> Vec<lsp_types::CompletionItem> {
++        vec![
++            completion_label("users"),
++            completion_label("user_roles"),
++            completion_label("usage"),
++        ]
++    }
++
++    #[gpui::test]
++    fn tab_cycles_completion_items_in_place_and_wraps(cx: &mut TestAppContext) {
++        let view = InputView::<EditorMode>::new(cx);
++        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
++        cx.update(|window, cx| {
++            view.input.update(cx, |state, cx| {
++                open_completion_cycle_fixture(state, table_items(), window, cx);
++
++                state.indent_inline(&IndentInline, window, cx);
++                assert_eq!(state.value(), "SELECT * FROM users");
++                assert!(state.completion_menu_state().open);
++                assert_eq!(state.cursor(), 19);
++
++                state.indent_inline(&IndentInline, window, cx);
++                assert_eq!(state.value(), "SELECT * FROM user_roles");
++                state.indent_inline(&IndentInline, window, cx);
++                assert_eq!(state.value(), "SELECT * FROM usage");
++                state.indent_inline(&IndentInline, window, cx);
++                assert_eq!(
++                    state.value(),
++                    "SELECT * FROM users",
++                    "Tab wraps to the first"
++                );
++
++                state.outdent_inline(&OutdentInline, window, cx);
++                assert_eq!(state.value(), "SELECT * FROM usage", "Shift+Tab wraps back");
++                state.outdent_inline(&OutdentInline, window, cx);
++                assert_eq!(state.value(), "SELECT * FROM user_roles");
++                assert!(state.completion_menu_state().open);
++            });
++        });
++    }
++
++    #[gpui::test]
++    fn shift_tab_first_previews_the_last_item(cx: &mut TestAppContext) {
++        let view = InputView::<EditorMode>::new(cx);
++        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
++        cx.update(|window, cx| {
++            view.input.update(cx, |state, cx| {
++                open_completion_cycle_fixture(state, table_items(), window, cx);
++                state.outdent_inline(&OutdentInline, window, cx);
++                assert_eq!(state.value(), "SELECT * FROM usage");
++                assert!(state.completion_menu_state().open);
++            });
++        });
++    }
++
++    #[gpui::test]
++    fn arrows_follow_an_active_tab_cycle(cx: &mut TestAppContext) {
++        let view = InputView::<EditorMode>::new(cx);
++        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
++        cx.update(|window, cx| {
++            view.input.update(cx, |state, cx| {
++                open_completion_cycle_fixture(state, table_items(), window, cx);
++                state.down(&MoveDown, window, cx);
++                assert_eq!(
++                    state.value(),
++                    "SELECT * FROM us",
++                    "Down alone keeps the text"
++                );
++                assert_eq!(state.cursor(), 16);
++                assert!(state.completion_menu_state().open);
++
++                state.indent_inline(&IndentInline, window, cx);
++                assert_eq!(state.value(), "SELECT * FROM user_roles");
++                state.down(&MoveDown, window, cx);
++                assert_eq!(state.value(), "SELECT * FROM usage");
++                state.up(&MoveUp, window, cx);
++                assert_eq!(state.value(), "SELECT * FROM user_roles");
++            });
++        });
++    }
++
++    #[gpui::test]
++    fn enter_keeps_the_previewed_item_as_one_undo_step(cx: &mut TestAppContext) {
++        let view = InputView::<EditorMode>::new(cx);
++        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
++        cx.update(|window, cx| {
++            view.input.update(cx, |state, cx| {
++                open_completion_cycle_fixture(state, table_items(), window, cx);
++                state.indent_inline(&IndentInline, window, cx);
++                state.indent_inline(&IndentInline, window, cx);
++                state.enter(
++                    &Enter {
++                        secondary: false,
++                        shift: false,
++                    },
++                    window,
++                    cx,
++                );
++                assert_eq!(state.value(), "SELECT * FROM user_roles");
++                assert!(!state.completion_menu_state().open);
++                assert_eq!(state.undo_manager.undo_count(), 1);
++
++                state.undo(&Undo, window, cx);
++                assert_eq!(state.value(), "SELECT * FROM us");
++                assert!(!state.undo_manager.has_undos());
++            });
++        });
++    }
++
++    #[gpui::test]
++    fn typing_after_tab_keeps_the_item_and_closes_the_menu(cx: &mut TestAppContext) {
++        let view = InputView::<EditorMode>::new(cx);
++        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
++        cx.update(|window, cx| {
++            view.input.update(cx, |state, cx| {
++                open_completion_cycle_fixture(state, table_items(), window, cx);
++                state.indent_inline(&IndentInline, window, cx);
++                state.replace_text_in_range(None, ".", window, cx);
++                assert_eq!(state.value(), "SELECT * FROM users.");
++                assert!(!state.completion_menu_state().open);
++
++                state.undo(&Undo, window, cx);
++                assert_eq!(state.value(), "SELECT * FROM users");
++                state.undo(&Undo, window, cx);
++                assert_eq!(state.value(), "SELECT * FROM us");
++            });
++        });
++    }
++
++    #[gpui::test]
++    fn escape_restores_the_typed_word_without_history(cx: &mut TestAppContext) {
++        let view = InputView::<EditorMode>::new(cx);
++        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
++        cx.update(|window, cx| {
++            view.input.update(cx, |state, cx| {
++                state.focus(window, cx);
++                state.set_value("SELECT * FROM u", window, cx);
++                state.set_selected_range(15..15, cx);
++                state.replace_text_in_range(None, "s", window, cx);
++                let items = table_items();
++                state.present_completion_items(14, "us", items.clone(), cx);
++                install_fake_completion_menu(state, items);
++                assert_eq!(state.undo_manager.undo_count(), 1);
++
++                state.indent_inline(&IndentInline, window, cx);
++                state.indent_inline(&IndentInline, window, cx);
++                state.escape(&Escape, window, cx);
++                assert_eq!(state.value(), "SELECT * FROM us");
++                assert_eq!(state.cursor(), 16);
++                assert!(!state.completion_menu_state().open);
++                assert_eq!(state.undo_manager.undo_count(), 1);
++
++                state.undo(&Undo, window, cx);
++                assert_eq!(
++                    state.value(),
++                    "SELECT * FROM u",
++                    "undo reaches the typed edit"
++                );
++            });
++        });
++    }
++
++    #[gpui::test]
++    fn undo_during_a_tab_cycle_restores_the_typed_word(cx: &mut TestAppContext) {
++        let view = InputView::<EditorMode>::new(cx);
++        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
++        cx.update(|window, cx| {
++            view.input.update(cx, |state, cx| {
++                open_completion_cycle_fixture(state, table_items(), window, cx);
++                state.indent_inline(&IndentInline, window, cx);
++                state.indent_inline(&IndentInline, window, cx);
++                state.undo(&Undo, window, cx);
++                assert_eq!(state.value(), "SELECT * FROM us");
++                assert!(!state.completion_menu_state().open);
++                assert!(
++                    state
++                        .extras
++                        .context_menu_content
++                        .completion_preview
++                        .is_none()
++                );
++
++                state.indent_inline(&IndentInline, window, cx);
++                assert_eq!(
++                    state.value(),
++                    "SELECT * FROM us  ",
++                    "closed menu indents again"
++                );
++            });
++        });
++    }
++
++    #[gpui::test]
++    fn tab_cycle_resolves_text_edit_and_insert_text_items(cx: &mut TestAppContext) {
++        let view = InputView::<EditorMode>::new(cx);
++        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
++        let replace = lsp_types::CompletionItem {
++            label: "users".into(),
++            text_edit: Some(lsp_types::CompletionTextEdit::Edit(lsp_types::TextEdit {
++                range: lsp_types::Range::new(Position::new(0, 14), Position::new(0, 16)),
++                new_text: "users AS u".into(),
++            })),
++            ..Default::default()
++        };
++        let append = lsp_types::CompletionItem {
++            label: "usage".into(),
++            insert_text: Some("age".into()),
++            ..Default::default()
++        };
++        cx.update(|window, cx| {
++            view.input.update(cx, |state, cx| {
++                open_completion_cycle_fixture(state, vec![replace, append], window, cx);
++                state.indent_inline(&IndentInline, window, cx);
++                assert_eq!(state.value(), "SELECT * FROM users AS u");
++                state.indent_inline(&IndentInline, window, cx);
++                assert_eq!(state.value(), "SELECT * FROM usage");
++                state.indent_inline(&IndentInline, window, cx);
++                assert_eq!(state.value(), "SELECT * FROM users AS u");
++                assert_eq!(state.cursor(), 24);
++            });
++        });
++    }
++
++    #[gpui::test]
++    fn clicking_an_item_during_a_tab_cycle_is_one_undo_step(cx: &mut TestAppContext) {
++        let view = InputView::<EditorMode>::new(cx);
++        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
++        cx.update(|window, cx| {
++            view.input.update(cx, |state, cx| {
++                open_completion_cycle_fixture(state, table_items(), window, cx);
++                state.indent_inline(&IndentInline, window, cx);
++                state.insert_completion(&completion_label("usage"), 14..16, window, cx);
++                assert_eq!(state.value(), "SELECT * FROM usage");
++                assert!(
++                    state
++                        .extras
++                        .context_menu_content
++                        .completion_preview
++                        .is_none()
++                );
++                state.undo(&Undo, window, cx);
++                assert_eq!(state.value(), "SELECT * FROM us");
++            });
++        });
++    }
++
++    #[gpui::test]
++    fn tab_and_shift_tab_indent_while_the_menu_is_closed(cx: &mut TestAppContext) {
++        let view = InputView::<EditorMode>::new(cx);
++        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
++        cx.update(|window, cx| {
++            view.input.update(cx, |state, cx| {
++                state.focus(window, cx);
++                state.set_value("  us", window, cx);
++                state.set_selected_range(4..4, cx);
++                install_fake_completion_menu(state, table_items());
++                state.indent_inline(&IndentInline, window, cx);
++                assert_eq!(state.value(), "  us  ");
++                state.outdent_inline(&OutdentInline, window, cx);
++                assert_eq!(state.value(), "us  ");
++            });
++        });
++    }
+ }
+ 
+ /// Methods that only a single-line input offers.
+diff --git a/src/input/editor/indent.rs b/src/input/editor/indent.rs
+index d50bff1..ac72fa6 100644
+--- a/src/input/editor/indent.rs
++++ b/src/input/editor/indent.rs
+@@ -201,6 +201,9 @@ impl<M: InputModeKind> InputBaseState<M> {
+         window: &mut Window,
+         cx: &mut Context<Self>,
+     ) {
++        if M::handle_context_menu_action(self, Box::new(IndentInline), window, cx) {
++            return;
++        }
+         // First, try to accept inline completion if present
+         if M::accept_inline_completion(self, window, cx) {
+             return;
+@@ -218,6 +221,9 @@ impl<M: InputModeKind> InputBaseState<M> {
+         window: &mut Window,
+         cx: &mut Context<Self>,
+     ) {
++        if M::handle_context_menu_action(self, Box::new(OutdentInline), window, cx) {
++            return;
++        }
+         self.outdent(false, window, cx);
+     }
+ 
+diff --git a/src/input/editor/lsp/completions.rs b/src/input/editor/lsp/completions.rs
+index 8c4ebfb..18584b2 100644
+--- a/src/input/editor/lsp/completions.rs
++++ b/src/input/editor/lsp/completions.rs
+@@ -9,7 +9,9 @@ use lsp_types::{
+ use ropey::Rope;
+ use std::{cell::RefCell, ops::Range, rc::Rc, time::Duration};
+ 
+-use crate::input::{InputBaseState, ShowCompletions};
++use crate::input::{
++    IndentInline, InputBaseState, MoveDown, MoveUp, OutdentInline, ShowCompletions,
++};
+ 
+ /// Default debounce duration for inline completions.
+ const DEFAULT_INLINE_COMPLETION_DEBOUNCE: Duration = Duration::from_millis(300);
+@@ -315,6 +317,10 @@ impl InputBaseState<EditorMode> {
+     }
+ 
+     pub(crate) fn hide_context_menu(&mut self, cx: &mut Context<Self>) {
++        // Any edit, move or blur outside the cycle keeps the previewed item.
++        if !self.completion_inserting {
++            self.commit_completion_preview();
++        }
+         self.extras.context_menu_content.completion.open = false;
+         self.extras.context_menu_content.code_action.open = false;
+         self.extras.context_menu_task = Task::ready(Ok(()));
+@@ -344,6 +350,11 @@ impl InputBaseState<EditorMode> {
+         let Some((kind, handler)) = kind.zip(self.overlay_action_handler.clone()) else {
+             return false;
+         };
++        if kind == super::InputOverlayKind::Completion {
++            if let Some(handled) = self.cycle_completion(&*action, &handler, window, cx) {
++                return handled;
++            }
++        }
+         let handled = handler(kind, action, window, cx);
+         if handled && closes_overlay {
+             self.hide_context_menu(cx);
+@@ -351,6 +362,50 @@ impl InputBaseState<EditorMode> {
+         handled
+     }
+ 
++    /// Tab and Shift+Tab move the completion highlight and write the item
++    /// into the document. While such a preview is active, the arrows keep the
++    /// text in sync, Enter keeps it and Escape restores the typed word.
++    ///
++    /// Returns `None` for the actions the menu handles as usual.
++    fn cycle_completion(
++        &mut self,
++        action: &dyn gpui::Action,
++        handler: &super::OverlayActionHandler,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) -> Option<bool> {
++        let previewing = self.has_completion_preview();
++        let kind = super::InputOverlayKind::Completion;
++        let movement: Box<dyn gpui::Action> = if action.partial_eq(&IndentInline) {
++            if !previewing {
++                return Some(self.preview_highlighted_completion(window, cx));
++            }
++            Box::new(MoveDown)
++        } else if action.partial_eq(&OutdentInline) {
++            Box::new(MoveUp)
++        } else if !previewing {
++            return None;
++        } else if action.partial_eq(&MoveDown) || action.partial_eq(&MoveUp) {
++            action.boxed_clone()
++        } else if crate::input::Enter::is_primary(action) {
++            self.commit_completion_preview();
++            self.hide_context_menu(cx);
++            return Some(true);
++        } else if action.partial_eq(&crate::input::Escape) {
++            self.revert_completion_preview(window, cx);
++            self.hide_context_menu(cx);
++            return Some(true);
++        } else {
++            return None;
++        };
++
++        if !handler(kind, movement, window, cx) {
++            return Some(false);
++        }
++        self.preview_highlighted_completion(window, cx);
++        Some(true)
++    }
++
+     /// Schedule an inline completion request after debouncing.
+     pub(crate) fn schedule_inline_completion(
+         &mut self,
+diff --git a/src/input/editor/lsp/overlay.rs b/src/input/editor/lsp/overlay.rs
+index bae1c9a..e275ea7 100644
+--- a/src/input/editor/lsp/overlay.rs
++++ b/src/input/editor/lsp/overlay.rs
+@@ -4,6 +4,9 @@ use std::ops::Range;
+ 
+ use lsp_types::{CompletionItem, Hover};
+ 
++/// Undo group id of a Tab completion cycle. Host groups use small counters.
++const COMPLETION_PREVIEW_GROUP: u64 = u64::MAX;
++
+ #[derive(Clone, Debug, Default)]
+ pub struct CompletionMenuState {
+     pub open: bool,
+@@ -51,10 +54,36 @@ pub struct HoverPopoverState {
+     pub hover: Hover,
+ }
+ 
++pub(crate) type OverlayActionHandler = Rc<
++    dyn Fn(
++        InputOverlayKind,
++        Box<dyn gpui::Action>,
++        &mut Window,
++        &mut Context<InputBaseState<EditorMode>>,
++    ) -> bool,
++>;
++
++/// Reads the item the completion menu currently highlights.
++pub(crate) type CompletionSelectionReader = Rc<dyn Fn(&App) -> Option<CompletionItem>>;
++
++/// An item written into the editor while Tab cycles the completion menu.
++#[derive(Clone, Debug)]
++pub(crate) struct CompletionPreview {
++    /// The inserted span, in current document offsets.
++    pub(crate) range: Range<usize>,
++    /// The text the inserted span replaced.
++    pub(crate) original_text: String,
++    /// The word being completed before the first preview.
++    pub(crate) fallback_range: Range<usize>,
++    /// Whether the cycle opened the undo group it records into.
++    pub(crate) owns_group: bool,
++}
++
+ #[derive(Clone, Debug, Default)]
+ pub(crate) struct ContextMenuContent {
+     pub(crate) completion: CompletionMenuState,
+     pub(crate) code_action: CodeActionMenuState,
++    pub(crate) completion_preview: Option<CompletionPreview>,
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -145,11 +174,23 @@ impl InputBaseState<EditorMode> {
+         self.overlay_action_handler = Some(Rc::new(handler));
+     }
+ 
++    /// Lets the editor read the highlighted completion item synchronously,
++    /// which Tab cycling writes into the document.
++    pub fn set_completion_selection_reader(
++        &mut self,
++        reader: impl Fn(&App) -> Option<CompletionItem> + 'static,
++    ) {
++        self.extras.completion_selection_reader = Some(Rc::new(reader));
++    }
++
+     pub fn has_overlay_action_handler(&self) -> bool {
+         self.overlay_action_handler.is_some()
+     }
+ 
+     pub fn dismiss_completion_overlay(&mut self, cx: &mut Context<Self>) {
++        if !self.completion_inserting {
++            self.commit_completion_preview();
++        }
+         if self.extras.context_menu_content.completion.open {
+             self.extras.context_menu_content.completion.open = false;
+             cx.notify();
+@@ -170,30 +211,149 @@ impl InputBaseState<EditorMode> {
+         window: &mut Window,
+         cx: &mut Context<Self>,
+     ) {
+-        let mut range = fallback_range;
+-        let mut new_text = item.label.clone();
++        self.completion_inserting = true;
++        // The item's ranges describe the document the menu was opened for.
++        self.restore_completion_preview_text(window, cx);
++        let (range, new_text) = self.resolve_completion_edit(item, fallback_range);
++        let range = self.range_to_utf16(&range);
++        self.replace_text_in_range_silent(Some(range), &new_text, window, cx);
++        self.completion_inserting = false;
++        self.commit_completion_preview();
++        self.focus(window, cx);
++    }
++
++    /// The document range an item replaces and the text it writes there.
++    fn resolve_completion_edit(
++        &self,
++        item: &CompletionItem,
++        fallback_range: Range<usize>,
++    ) -> (Range<usize>, String) {
+         if let Some(edit) = item.text_edit.as_ref() {
+             match edit {
+-                lsp_types::CompletionTextEdit::Edit(edit) => {
+-                    new_text.clone_from(&edit.new_text);
+-                    range = self.text.position_to_offset(&edit.range.start)
+-                        ..self.text.position_to_offset(&edit.range.end);
+-                }
+-                lsp_types::CompletionTextEdit::InsertAndReplace(edit) => {
+-                    new_text.clone_from(&edit.new_text);
+-                    range = self.text.position_to_offset(&edit.replace.start)
+-                        ..self.text.position_to_offset(&edit.replace.end);
+-                }
++                lsp_types::CompletionTextEdit::Edit(edit) => (
++                    self.text.position_to_offset(&edit.range.start)
++                        ..self.text.position_to_offset(&edit.range.end),
++                    edit.new_text.clone(),
++                ),
++                lsp_types::CompletionTextEdit::InsertAndReplace(edit) => (
++                    self.text.position_to_offset(&edit.replace.start)
++                        ..self.text.position_to_offset(&edit.replace.end),
++                    edit.new_text.clone(),
++                ),
+             }
+         } else if let Some(insert_text) = item.insert_text.as_ref() {
+-            new_text.clone_from(insert_text);
+-            range = range.end..range.end;
++            (fallback_range.end..fallback_range.end, insert_text.clone())
++        } else {
++            (fallback_range, item.label.clone())
+         }
++    }
++
++    pub(crate) fn has_completion_preview(&self) -> bool {
++        self.extras
++            .context_menu_content
++            .completion_preview
++            .is_some()
++    }
++
++    /// Write the highlighted menu item into the document in place of the
++    /// word being completed, replacing the previously previewed item.
++    ///
++    /// Returns false when no menu reports a highlighted item.
++    pub(crate) fn preview_highlighted_completion(
++        &mut self,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) -> bool {
++        let Some(item) = self
++            .extras
++            .completion_selection_reader
++            .clone()
++            .and_then(|reader| reader(cx))
++        else {
++            return false;
++        };
++
+         self.completion_inserting = true;
+-        let range = self.range_to_utf16(&range);
+-        self.replace_text_in_range_silent(Some(range), &new_text, window, cx);
++        let previous = self.restore_completion_preview_text(window, cx);
++        let (fallback_range, owns_group) = match previous {
++            Some(preview) => (preview.fallback_range, preview.owns_group),
++            None => {
++                let cursor = self.cursor();
++                let start = self
++                    .extras
++                    .context_menu_content
++                    .completion
++                    .trigger_start_offset
++                    .filter(|&start| start <= cursor)
++                    .unwrap_or(cursor);
++                // When another group is active, the cycle joins it instead.
++                (
++                    start..cursor,
++                    self.begin_edit_group(COMPLETION_PREVIEW_GROUP),
++                )
++            }
++        };
++
++        let (range, new_text) = self.resolve_completion_edit(&item, fallback_range.clone());
++        let original_text = self.text.slice(range.clone()).to_string();
++        let range_utf16 = self.range_to_utf16(&range);
++        self.replace_text_in_range_silent(Some(range_utf16), &new_text, window, cx);
+         self.completion_inserting = false;
+-        self.focus(window, cx);
++
++        // Normalization can change the inserted length, so the caret, not
++        // the item text, marks where the inserted span ends.
++        let end = self.cursor().max(range.start);
++        self.extras.context_menu_content.completion_preview = Some(CompletionPreview {
++            range: range.start..end,
++            original_text,
++            fallback_range,
++            owns_group,
++        });
++        // The edit hid the menu. Reopening without a revision bump keeps the
++        // rendered menu and its highlight as they are.
++        self.extras.context_menu_content.completion.open = true;
++        cx.notify();
++        true
++    }
++
++    /// Put back the text the active preview replaced and return the preview.
++    ///
++    /// The caller sets `completion_inserting`, so the edit does not end the cycle.
++    fn restore_completion_preview_text(
++        &mut self,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) -> Option<CompletionPreview> {
++        let preview = self.extras.context_menu_content.completion_preview.take()?;
++        let range_utf16 = self.range_to_utf16(&preview.range);
++        self.replace_text_in_range_silent(Some(range_utf16), &preview.original_text, window, cx);
++        Some(preview)
++    }
++
++    /// Undo the whole Tab cycle, leaving no history entry behind.
++    pub(crate) fn revert_completion_preview(
++        &mut self,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        self.completion_inserting = true;
++        let preview = self.restore_completion_preview_text(window, cx);
++        self.completion_inserting = false;
++        if preview.is_some_and(|preview| preview.owns_group)
++            && !self.discard_edit_group(COMPLETION_PREVIEW_GROUP)
++        {
++            self.request_end_edit_group(COMPLETION_PREVIEW_GROUP);
++        }
++    }
++
++    /// Keep the previewed item and end the Tab cycle's undo group.
++    pub(crate) fn commit_completion_preview(&mut self) {
++        let Some(preview) = self.extras.context_menu_content.completion_preview.take() else {
++            return;
++        };
++        if preview.owns_group {
++            self.request_end_edit_group(COMPLETION_PREVIEW_GROUP);
++        }
+     }
+ 
+     #[doc(hidden)]

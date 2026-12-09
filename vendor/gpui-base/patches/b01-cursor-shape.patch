@@ -1,0 +1,74 @@
+diff --git a/src/input/base/mod.rs b/src/input/base/mod.rs
+index 6055011..eed3bad 100644
+--- a/src/input/base/mod.rs
++++ b/src/input/base/mod.rs
+@@ -5,6 +5,14 @@ use gpui::{
+     Styled, Window, div, prelude::FluentBuilder as _,
+ };
+ 
++/// Shape of the text input caret. Independent of selection and editing mode.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub enum InputCursorShape {
++    #[default]
++    Bar,
++    Block,
++}
++
+ /// What the input can offer to its context menu, at the moment it is opened.
+ ///
+ /// Built by the input and read by the menu, the fields are private and reached
+diff --git a/src/input/base/state.rs b/src/input/base/state.rs
+index d35f083..dd1d37a 100644
+--- a/src/input/base/state.rs
++++ b/src/input/base/state.rs
+@@ -438,6 +438,7 @@ pub struct InputBaseState<M: InputModeKind> {
+     pub(super) wrapping_indent: WrappingIndent,
+     pub(super) scroll_beyond_last_line: Option<usize>,
+     pub(super) cursor_surrounding_lines: Option<usize>,
++    pub(super) cursor_shape: super::base::InputCursorShape,
+     pub(super) blink_cursor: Entity<BlinkCursor>,
+     pub(super) loading: bool,
+     /// The cursors and selections.
+@@ -813,6 +814,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+             wrapping_indent: WrappingIndent::default(),
+             scroll_beyond_last_line: None,
+             cursor_surrounding_lines: None,
++            cursor_shape: super::base::InputCursorShape::Bar,
+             blink_cursor,
+             undo_manager,
+             inline_tokens: None,
+@@ -1210,6 +1212,21 @@ impl<M: InputModeKind> InputBaseState<M> {
+         self
+     }
+ 
++    pub fn cursor_shape(&self) -> super::base::InputCursorShape {
++        self.cursor_shape
++    }
++
++    pub fn set_cursor_shape(
++        &mut self,
++        shape: super::base::InputCursorShape,
++        cx: &mut Context<Self>,
++    ) {
++        if self.cursor_shape != shape {
++            self.cursor_shape = shape;
++            cx.notify();
++        }
++    }
++
+     pub fn set_readonly(&mut self, readonly: bool, cx: &mut Context<Self>) {
+         if self.readonly == readonly {
+             return;
+diff --git a/src/input/mod.rs b/src/input/mod.rs
+index 13f6410..d1dd58e 100644
+--- a/src/input/mod.rs
++++ b/src/input/mod.rs
+@@ -80,7 +80,7 @@ pub(crate) fn init(cx: &mut App) {
+ }
+ 
+ pub use crate::number_input::{NumberInputEvent, NumberStep};
+-pub use base::{InputBase, InputContextMenuCapabilities, InputStyles};
++pub use base::{InputBase, InputContextMenuCapabilities, InputCursorShape, InputStyles};
+ pub use cursor::Selection;
+ pub use decorations::{
+     RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, TextDecoration,

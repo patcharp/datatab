@@ -1237,16 +1237,19 @@ impl DataTable {
                                   window: &mut Window,
                                   cx: &mut App| {
                                 let coord = CellCoord::new(coord.row, coord.col);
-                                state.update(cx, |state, cx| {
-                                    state.focus(window, cx);
-                                });
-
+                                // The first click already focused the table. Emitting
+                                // another focus event here can make the workspace
+                                // refocus the document before the editor is mounted.
                                 if event.click_count() == 2 {
                                     state.update(cx, |state, cx| {
                                         state.start_editing(coord, window, cx);
                                     });
                                     return;
                                 }
+
+                                state.update(cx, |state, cx| {
+                                    state.focus(window, cx);
+                                });
 
                                 let modifiers = event.modifiers();
                                 state.update(cx, |state, cx| {

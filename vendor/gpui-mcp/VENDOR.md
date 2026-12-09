@@ -2,24 +2,24 @@
 
 This directory holds four crates from
 [themixednuts/gpui-mcp](https://github.com/themixednuts/gpui-mcp), unmodified except for
-their manifests. Together they let an agent drive a running DBFlux window: the bridge
+their manifests. Together they let an agent drive a running DataTab window: the bridge
 reads each rendered frame of a GPUI window, injects synthetic input and answers requests
 over an owner-only local socket, and the MCP server exposes that to agents and captures
 screenshots. `docs/UI_AUTOMATION.md` describes how to use them.
 
-- `crates/gpui-mcp`: the bridge installed into an application's windows. DBFlux links it
+- `crates/gpui-mcp`: the bridge installed into an application's windows. DataTab links it
   only with the `ui-automation` feature.
 - `crates/gpui-mcp-protocol`: the authenticated wire protocol and endpoint discovery shared
   by the bridge and its clients.
 - `crates/gpui-mcp-server`: the MCP stdio server, binary `gpui-mcp`. A development tool
-  that agents start; DBFlux never links it.
+  that agents start; DataTab never links it.
 - `crates/gpui-mcp-capture`: native window capture (X11 on Linux, CoreGraphics on macOS,
   Windows Graphics Capture on Windows) used by the server for screenshots and video.
 
 Upstream's `gpui-mcp-html` and `gpui-view-transitions` crates, its `examples/`, its own
-patched GPUI copies under `vendor/` and its `xtask` are not vendored. DBFlux does not use
+patched GPUI copies under `vendor/` and its `xtask` are not vendored. DataTab does not use
 the HTML live-document preview or view transitions, the examples are separate GPUI
-applications, and DBFlux carries its own patched gpui-pre in `vendor/gpui-pre`.
+applications, and DataTab carries its own patched gpui-pre in `vendor/gpui-pre`.
 
 ## Why vendor
 
@@ -27,7 +27,7 @@ The bridge is written against the frame-observer hooks that `vendor/gpui-pre` ca
 `frame-observer.patch` (see `vendor/gpui-pre/VENDOR.md`). No published crate provides it,
 and a git dependency on the upstream repository would put `main` on a personal git source
 and pull in its own patched copy of Zed's gpui. Vendoring builds the crates against
-DBFlux's own `gpui` (`gpui-pre` 0.3.9 with its local patches applied), so the app links one
+DataTab's own `gpui` (`gpui-pre` 0.3.9 with its local patches applied), so the app links one
 gpui. The server and capture crates come from the same commit so the server speaks the
 bridge's exact protocol version.
 
@@ -46,7 +46,7 @@ bridge's exact protocol version.
   `text-input-automation.patch`, `screenshot-freshness.patch` and then
   `text-input-read-only-focus.patch` applied. `refresh.sh` rebuilds exactly this tree.
 
-## The DBFlux delta
+## The DataTab delta
 
 Four patches, applied in this order. `dbflux-port.patch` changes only the four `Cargo.toml`
 files. `text-input-automation.patch`, `screenshot-freshness.patch` and
@@ -56,12 +56,11 @@ files. `text-input-automation.patch`, `screenshot-freshness.patch` and
 [Read-only state and text input focus](#read-only-state-and-text-input-focus) below.
 
 - Package metadata. Upstream inherits `version`, `edition`, `license`, `repository` and
-  `homepage` from its own workspace root, which is not vendored. Inheriting from DBFlux's
-  root instead would silently relabel the crates as version `0.8.0-dev.0` under
-  `MIT OR Apache-2.0`, so the upstream values are written out. `publish = false` is added,
-  as in every DBFlux crate.
-- `rust-version`: upstream declares 1.96; DBFlux pins 1.95.0 in `rust-toolchain.toml`, and
-  all four crates build and pass their tests on it, so the patch declares 1.95.
+  `homepage` from its own workspace root, which is not vendored. Inheriting from DataTab's
+  root instead would silently relabel the crates with DataTab's version and license,
+  `MIT OR Apache-2.0`. The manifests therefore spell out the upstream values. `publish = false` is added,
+  as in every DataTab crate.
+- `rust-version`: upstream declares 1.96 for the server and capture crates and 1.95 for the bridge and protocol crates. The patch keeps all four manifests at 1.95. DataTab pins Rust 1.100.0 in `rust-toolchain.toml` (#556). I3 of #342 raises the four manifests to 1.98.
 - Dependencies. Upstream's `x.workspace = true` entries are replaced with the requirement
   and features its workspace root declares, copied verbatim.
 - GPUI backend features. Upstream's `gpui-mcp` selects one of three GPUI backends with a
@@ -71,11 +70,11 @@ files. `text-input-automation.patch`, `screenshot-freshness.patch` and
   `gpui-pre` `=0.3.9` like the root `gpui` entry and resolves to `vendor/gpui-pre` through
   `[patch.crates-io]`. The `zed` and `gpui-ce` dependencies are dropped because Cargo locks
   every optional dependency, so declaring them would put Zed's git tree and gpui-ce in
-  DBFlux's `Cargo.lock`. The source still names them in its `cfg` checks, so the manifest
+  DataTab's `Cargo.lock`. The source still names them in its `cfg` checks, so the manifest
   declares them as expected `cfg` values for `unexpected_cfgs`; asking for either feature
   fails at resolution. `test-support` forwards only to `gpui_pre`, and the unit tests keep
-  gpui-pre's `test-support` through a dev-dependency, as before, so `cargo test -p gpui-mcp`
-  needs no extra flag. No API fixups were needed: the frame-observer patch gives gpui-pre
+  gpui-pre's `test-support` through a dev-dependency, as before, so a targeted bridge test
+  needs no extra feature flag. No API fixups were needed: the frame-observer patch gives gpui-pre
   0.3.9 the API this commit expects.
 - A consumer that writes `gpui-mcp = { ..., default-features = false, features =
   ["gpui-pre"] }`, as ReqFlux does for upstream, gets the same build as one that takes the
@@ -92,7 +91,7 @@ files. `text-input-automation.patch`, `screenshot-freshness.patch` and
 
 ### Text input automation
 
-`text-input-automation.patch` was written for DBFlux against this directory with
+`text-input-automation.patch` was written for the upstream project DBFlux against this directory with
 `dbflux-port.patch` applied, and has no upstream counterpart. It depends on
 `Window::set_observed_element_value` and `Window::has_input_handler`, which
 `vendor/gpui-pre/text-input-automation.patch` adds. Five files, 432 diff lines.
@@ -116,7 +115,7 @@ input it finds no handler; and the frame has no click listener, so `click_elemen
 
 ### Screenshot freshness
 
-`screenshot-freshness.patch` was written for DBFlux against this directory with the first two
+`screenshot-freshness.patch` was written for the upstream project DBFlux against this directory with the first two
 patches applied, and has no upstream counterpart. It needs no change to `vendor/gpui-pre`.
 Six files, 1167 diff lines.
 
@@ -152,7 +151,7 @@ could show the previous frame.
 
 ### Read-only state and text input focus
 
-`text-input-read-only-focus.patch` was written for DBFlux against this directory with the first
+`text-input-read-only-focus.patch` was written for the upstream project DBFlux against this directory with the first
 three patches applied, and has no upstream counterpart. It acts on the read-only state that
 `aria_read_only` and `vendor/gpui-pre/read-only-accessibility.patch` set on AccessKit nodes.
 Three files, 308 diff lines.
@@ -186,8 +185,7 @@ and focused to select and copy its text.
 ### What the refresh to `eb248ccf` changed
 
 The refresh from `7b834c17` moved the protocol from version 12 to 14. A server and a bridge
-from different snapshots refuse each other, so `cargo build -p gpui-mcp-server` must be
-rerun after pulling it.
+from different snapshots refuse each other, so rebuild the server after pulling the new snapshot as described in `docs/UI_AUTOMATION.md`.
 
 - Protocol and bridge: `Operation::RequestFrame` (a frame without discarding cached views),
   `GetPendingFrame`, `MarkFrames` and `GetFrameReport` with per-frame view-cache activity;
@@ -200,43 +198,44 @@ rerun after pulling it.
   `mark_frames`, `get_frame_report`, `annotate_elements`, `remove_annotations`,
   `list_annotations`, `read_messages`, `wait_for_messages`, `send_message`, and MCP tasks.
 - `gpui-mcp`: the GPUI backend features described in
-  [The DBFlux delta](#the-dbflux-delta). Upstream now declares `rust-version` 1.95 for
+  [The DataTab delta](#the-datatab-delta). Upstream now declares `rust-version` 1.95 for
   `gpui-mcp` and `gpui-mcp-protocol` itself; the server and capture crates still inherit
   1.96, which the patch keeps replacing with 1.95.
-- DBFlux's patches: `text-input-automation.patch` needed only context fixes.
+- DataTab's patches: `text-input-automation.patch` needed only context fixes.
   `screenshot-freshness.patch` now advances the presented-frame token on `RequestFrame` as
   well as `Refresh`, because upstream's screenshot settle no longer sends `Refresh`, and
   waits with `presented` only before a screenshot. `text-input-read-only-focus.patch` lost
   its protocol and observer half to upstream's own `read_only` state, and its server check
   reads `Some(true)`.
-- DBFlux's own code needed no change: `crates/dbflux_ui_base/src/ui_automation.rs` uses only
+- DataTab's own code needed no change: `crates/datatab_ui_base/src/ui_automation.rs` uses only
   `AppId`, `BridgeConfig` and `BridgeHandle`, whose signatures did not change.
 
 ### Dependencies the server and capture crates add
 
 `gpui-mcp` and `gpui-mcp-protocol` only add `directories` 6.0.0 to `Cargo.lock`. The server
-and capture crates add the MCP stack and the capture and video stack: `rmcp` 3.2 (DBFlux's
-own `dbflux_mcp_server` stays on `rmcp` 2.1), `sysinfo` 0.37 (next to 0.31), `clap`,
+and capture crates add the MCP stack and the capture and video stack: `rmcp` 3.2 (DataTab's
+own `datatab_mcp_server` uses the separately locked `rmcp` 2.2.0), `sysinfo` 0.37 (next to 0.31), `clap`,
 `xcap` 0.9.8 with `pipewire`, `libwayshot-xcap`, `gbm`, `drm` and `xcb` on Linux,
 `windows-capture` on Windows, and `openh264` plus `mp4` for recordings. Cargo resolves the
 two `rmcp` and two `sysinfo` majors side by side; `deny.toml` keeps
 `multiple-versions = "warn"`.
 
-None of this reaches the application. `crates/dbflux` does not depend on either crate,
-with or without `ui-automation`, so `cargo build -p dbflux` compiles none of it:
+None of this reaches the application. `crates/datatab` does not depend on either crate,
+with or without `ui-automation`, so the application build excludes those dependencies. From the repository root:
 
 ```sh
-cargo tree -p dbflux -e normal --features ui-automation | rg 'rmcp v3|xcap|openh264|mp4 v|pipewire|sysinfo v0.37'
+H=  # the resource-limit wrapper you build with, or empty
+$H cargo tree -p datatab --locked -e normal --features ui-automation | rg 'rmcp v3|xcap|openh264|mp4 v|pipewire|sysinfo v0.37'
 ```
 
-prints nothing. One side effect does reach the application: `xcap` requires `zbus` 5.17
+The filter prints nothing. One side effect does reach the application: `xcap` requires `zbus` 5.17
 or later, so adding it moved the shared `zbus` from 5.15.0 to 5.19.0, which gpui-pre's
 Linux backend (AccessKit, ashpd, oo7) also uses. It is a semver-compatible minor update.
 
 - `rmcp` is held at 3.2.0 in `Cargo.lock`, the version upstream's own lock file uses.
   `rmcp-macros` 3.4 rejects the server's `#[tool_router]` blocks ("found no `#[tool]` fn
-  in this impl block"), so `cargo update` must not move `rmcp` or `rmcp-macros` past 3.2
-  until the crates are refreshed. `.github/dependabot.yml` ignores 3.3 and later for both.
+  in this impl block"), so keep both `rmcp` and `rmcp-macros` for the automation server at 3.2
+  until the crates are refreshed.
 - `openh264` builds Cisco's OpenH264 encoder from the C++ source bundled in the
   `openh264-sys2` crate (its default `source` feature) with the system C++ compiler, and
   assembles its x86 kernels with `nasm` when one is on `PATH` (without it, or with
@@ -251,21 +250,15 @@ Linux backend (AccessKit, ashpd, oo7) also uses. It is a semver-compatible minor
 On Linux the capture crate needs, at build time: `libpipewire-0.3` and `libspa-0.2`
 (through `pipewire-sys`, whose bindings are generated with bindgen and therefore need
 libclang), `libgbm`, EGL (`egl.pc`, probed by `khronos-egl`) and `libxcb` with the RandR
-extension. The Nix dev shells add them through `automationBuildInputs` and
-`automationNativeBuildInputs` in `default.nix` (`pipewire`, `libgbm`, `libGL` and
-`rustPlatform.bindgenHook`); the Nix packages build `-p dbflux` and do not need them. The
-Linux clippy and test jobs in CI install `libpipewire-0.3-dev`, `libgbm-dev`, `libegl-dev`,
+extension. The Linux development machine needs `libpipewire-0.3-dev`, `libgbm-dev`, `libegl-dev`,
 `libxcb-randr0-dev` and `libclang-dev`. macOS and Windows use system frameworks only.
 
 ## Lints and AGENTS.md
 
-All four crates are workspace members, so `cargo clippy --workspace -- -D warnings`,
-`cargo fmt --all --check`, `cargo test --workspace` and `cargo nextest run --workspace` all
-cover them, and they are linted as first-party code. `default-members` stays
-`crates/dbflux`, so a bare `cargo build` does not build them.
+All four crates are workspace members and follow the first-party lint rules. The root `default-members` is `crates/datatab`. Run the per-crate checks below for each changed member.
 
 `gpui-mcp-protocol` and `gpui-mcp-capture` keep `[lints] workspace = true` and pass
-DBFlux's full lint set.
+DataTab's full lint set.
 
 `gpui-mcp` and `gpui-mcp-server` need one exemption, `clippy::indexing_slicing`. Cargo
 cannot relax one inherited lint, so their manifests restate the root `[workspace.lints]`
@@ -284,7 +277,7 @@ to `.get()` would be a refactor of upstream code for no behavior change:
 
 Upstream code is exempt from the AGENTS.md rule against `let _ =` on fallible
 expressions, as `vendor/gpui-pre` is. The sites stay as upstream wrote them so the vendored
-source remains a byte-identical copy. DBFlux-authored code, including the code that
+source remains a byte-identical copy. DataTab-authored code, including the code that
 installs the bridge, still follows AGENTS.md.
 
 - `gpui-mcp`, `src/service.rs`: nine sites. Six discard a fallible result during
@@ -305,25 +298,21 @@ installs the bridge, still follows AGENTS.md.
   `try_send` of a capture-closed notice to a receiver that may be gone; line 697 silences a
   parameter unused outside Windows and Linux.
 
-## CI
+## Checks
 
-- `cargo fmt --all -- --check`: the upstream source already matches DBFlux's
-  `rustfmt.toml` (both use edition 2024 and `max_width = 100`).
-- `cargo machete`: no unused dependencies reported.
-- `cargo deny check licenses bans sources`: every crate the vendoring adds passes the
-  license allow list in `deny.toml` (`openh264` and `openh264-sys2` are BSD-2-Clause). The
-  only license findings are pre-existing ones (`dbflux_js` unlicensed, `libbz2-rs-sys`
-  under `bzip2-1.0.6`). No ban or source finding involves the vendored crates.
-- The Linux clippy and test jobs were run locally. The macOS and Windows clippy and check
-  jobs compile cfg-gated code that a Linux run does not: `src/native_window.rs` (AppKit
-  window number, an `unsafe` block under a local `#[allow(unsafe_code)]`) and
-  `src/service.rs` (named-pipe security descriptor) in `gpui-mcp`, and the CoreGraphics and
-  Windows Graphics Capture paths in `gpui-mcp-capture`.
+From the repository root, set `H` to the resource-limit wrapper you build with (or leave it empty). For each changed member, substitute its package name for `<crate>`.
+
+```sh
+$H cargo check -p <crate> --locked
+$H cargo clippy -p <crate> --locked --all-targets --no-deps -- -D warnings
+```
+
+Run only the affected named test, for example `$H cargo test -p gpui-mcp-protocol --locked endpoint_identity_round_trips_exactly`. Run the project format check with `$H python3 scripts/lint.py fmt --check`.
 
 ## Refreshing
 
 ```sh
-vendor/gpui-mcp/refresh.sh <full commit SHA>
+$H vendor/gpui-mcp/refresh.sh <full commit SHA>
 ```
 
 The script downloads that commit, rebuilds `crates/` and `LICENSE` from it and re-applies
@@ -332,23 +321,17 @@ The script downloads that commit, rebuilds `crates/` and `LICENSE` from it and r
 no longer applies, for example `src/service.rs.screenshot-freshness.rej`. Refresh `vendor/gpui-pre/frame-observer.patch` from the same commit first (see
 `vendor/gpui-pre/VENDOR.md`); the bridge calls the hooks that patch adds.
 
+After resolving a tagged `.rej`, regenerate that patch from the merged tree with plain `git diff` against its preceding patch state. Remove the resolved rejects and repeat the refresh.
+
 Afterwards, update the commit in this file and re-check:
 
 - new or removed dependencies in upstream's crate manifests, and new entries in its
   workspace `[workspace.dependencies]` that the patch has to spell out;
-- the `rmcp` version in upstream's `Cargo.lock`: hold DBFlux's lock at the same version
-  and update the `rmcp` entries in `.github/dependabot.yml`;
-- `Cargo.lock`: `cargo tree -p dbflux` must still show no `rmcp` 3, capture or video
+- the `rmcp` version in upstream's `Cargo.lock`: hold DataTab's lock at the same version;
+- `Cargo.lock`: the targeted dependency listing above must still show no `rmcp` 3, capture or video
   crates (the command above);
 - new integration tests in `gpui-mcp-server/tests/` that need upstream's demo application;
 - the `indexing_slicing` sites and the `let _ =` sites listed above;
 - `rust-version` against `rust-toolchain.toml`.
 
-Then run:
-
-```sh
-cargo nextest run -p gpui-mcp -p gpui-mcp-protocol -p gpui-mcp-server -p gpui-mcp-capture
-cargo clippy --workspace -- -D warnings
-cargo fmt --all -- --check
-cargo machete
-```
+Run the per-crate commands in [Checks](#checks) for the affected members.

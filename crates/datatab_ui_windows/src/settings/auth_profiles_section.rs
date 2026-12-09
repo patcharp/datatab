@@ -1,6 +1,9 @@
 use super::SettingsSection;
 use super::SettingsSectionId;
-use super::form_section::{FormSection, create_blur_subscription};
+use super::confirmation::{ConfirmAction, Confirmation};
+use super::form_section::{
+    FormLoad, FormLoadFocus, FormSection, create_blur_subscription, form_discard_confirmation,
+};
 use super::layout;
 use super::section_trait::{SectionFocusEvent, SectionPortabilityEvent};
 use crate::connection_manager::ExportTarget;
@@ -24,7 +27,6 @@ use datatab_ui_base::{AppStateChanged, AppStateEntity};
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::ActiveTheme;
-use gpui_component::dialog::{Dialog, DialogButtonProps};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -51,6 +53,18 @@ struct CachedOptions {
 /// `(provider_id, field_id, dep_hash)`.
 type OptionsKey = (String, String, u64);
 
+/// What the auth profile form held when it was loaded, so closing the window
+/// can tell an edited form from an untouched one. Secret values are compared
+/// in memory only and never logged.
+#[derive(Default)]
+struct FormBaseline {
+    editing_profile_id: Option<Uuid>,
+    selected_provider_id: Option<String>,
+    name: String,
+    enabled: bool,
+    inputs: HashMap<String, String>,
+}
+
 pub(super) struct AuthProfilesSection {
     app_state: Entity<AppStateEntity>,
     selected_profile_id: Option<Uuid>,
@@ -60,10 +74,13 @@ pub(super) struct AuthProfilesSection {
     provider_entries_cache: Vec<(String, String)>,
     profile_enabled: bool,
     pending_delete_profile_id: Option<Uuid>,
+    pending_form_load: Option<FormLoad<Uuid>>,
     pending_sync_from_app_state: bool,
 
-    input_name: Entity<InputState>,
+    pub(super) input_name: Entity<InputState>,
     form_inputs: HashMap<String, Entity<InputState>>,
+    /// What the form held when it was loaded, for the close guard.
+    form_baseline: FormBaseline,
     provider_field_order: Vec<String>,
     provider_login_loading: bool,
     provider_login_status: Option<(String, bool)>,
@@ -452,9 +469,11 @@ impl AuthProfilesSection {
             provider_entries_cache,
             profile_enabled: true,
             pending_delete_profile_id: None,
+            pending_form_load: None,
             pending_sync_from_app_state: false,
             input_name,
             form_inputs: HashMap::new(),
+            form_baseline: FormBaseline::default(),
             provider_field_order: Vec::new(),
             provider_login_loading: false,
             provider_login_status: None,
@@ -492,6 +511,8 @@ impl AuthProfilesSection {
         if let Some(profile_id) = section.selected_profile_id {
             section.load_profile_into_form(profile_id, window, cx);
         }
+
+        section.capture_form_baseline(cx);
 
         section
     }
@@ -1314,6 +1335,7 @@ impl AuthProfilesSection {
         self.field_login_hint.clear();
 
         self.release_login_of_replaced_form(cx);
+        self.capture_form_baseline(cx);
     }
 
     fn sync_from_app_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1325,13 +1347,21 @@ impl AuthProfilesSection {
 
         if profiles.is_empty() {
             self.selected_profile_id = None;
-            self.clear_form(window, cx);
+            if !self.has_unsaved_form_changes(cx) {
+                self.clear_form(window, cx);
+            }
             return;
         }
 
         if let Some(selected_id) = self.selected_profile_id
             && profiles.iter().any(|profile| profile.id == selected_id)
         {
+            return;
+        }
+
+        // An import or another state change must not replace a draft with the
+        // first stored profile; the list keys go through the discard prompt.
+        if self.has_unsaved_form_changes(cx) {
             return;
         }
 
@@ -1355,12 +1385,19 @@ impl AuthProfilesSection {
             .and_then(|profile_id| profile_ids.iter().position(|id| *id == profile_id))
     }
 
-    fn load_profile_at_index(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn request_profile_at_index(
+        &mut self,
+        index: usize,
+        focus: FormLoadFocus,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let profile_ids = self.profile_ids(cx);
-        if let Some(profile_id) = profile_ids.get(index).copied() {
-            self.pending_profile_scroll_idx = Some(index);
-            self.load_profile_into_form(profile_id, window, cx);
-        }
+        let Some(profile_id) = profile_ids.get(index).copied() else {
+            return;
+        };
+
+        self.request_form_load(FormLoad::entry(profile_id, focus), window, cx);
     }
 
     fn move_profile_selection(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1373,7 +1410,7 @@ impl AuthProfilesSection {
         let current_index = current_index as isize;
         let next_index = (current_index + step).clamp(0, profile_ids.len() as isize - 1) as usize;
 
-        self.load_profile_at_index(next_index, window, cx);
+        self.request_profile_at_index(next_index, FormLoadFocus::Keep, window, cx);
     }
 
     fn handle_key_event(
@@ -1382,7 +1419,10 @@ impl AuthProfilesSection {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.content_focused || self.pending_delete_profile_id.is_some() {
+        if !self.content_focused
+            || self.pending_delete_profile_id.is_some()
+            || self.pending_form_load.is_some()
+        {
             return;
         }
 
@@ -1403,18 +1443,24 @@ impl AuthProfilesSection {
                     cx.notify();
                 }
                 ("g", modifiers) if modifiers == Modifiers::none() => {
-                    self.load_profile_at_index(0, window, cx);
+                    self.request_profile_at_index(0, FormLoadFocus::Keep, window, cx);
                     cx.notify();
                 }
                 ("g", modifiers) if modifiers == Modifiers::shift() => {
                     let profile_count = self.profile_ids(cx).len();
                     if profile_count > 0 {
-                        self.load_profile_at_index(profile_count - 1, window, cx);
+                        self.request_profile_at_index(
+                            profile_count - 1,
+                            FormLoadFocus::Keep,
+                            window,
+                            cx,
+                        );
                         cx.notify();
                     }
                 }
                 ("n", modifiers) if modifiers == Modifiers::none() => {
-                    self.begin_create_profile(window, cx);
+                    self.request_form_load(FormLoad::new_form(FormLoadFocus::Form), window, cx);
+                    cx.notify();
                 }
                 ("d", modifiers) if modifiers == Modifiers::none() => {
                     self.request_delete_selected_profile(cx);
@@ -1565,9 +1611,11 @@ impl AuthProfilesSection {
         self.release_login(cx);
         self.provider_login_status = None;
 
+        self.capture_form_baseline(cx);
         cx.notify();
     }
 
+    #[cfg(test)]
     fn begin_create_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.selected_profile_id = None;
         self.clear_form(window, cx);
@@ -1635,6 +1683,56 @@ impl AuthProfilesSection {
         }
 
         (fields, secret_fields)
+    }
+
+    /// Whether the inline form holds a draft the section switch does not
+    /// report, which closing the window would drop.
+    pub(super) fn has_unsaved_form_changes(&self, cx: &App) -> bool {
+        let baseline = &self.form_baseline;
+
+        if baseline.editing_profile_id != self.editing_profile_id
+            || baseline.selected_provider_id != self.selected_provider_id
+            || baseline.enabled != self.profile_enabled
+            || baseline.name != self.input_name.read(cx).value()
+        {
+            return true;
+        }
+
+        // Secret inputs are compared in memory only; nothing is logged.
+        self.form_inputs.iter().any(|(field_id, input)| {
+            let loaded = baseline
+                .inputs
+                .get(field_id)
+                .map(String::as_str)
+                .unwrap_or("");
+            input.read(cx).value() != loaded
+        })
+    }
+
+    /// The list selection, the loaded profile and the name field, for the
+    /// leave-form tests.
+    #[cfg(test)]
+    pub(super) fn leave_form_state(&self, cx: &App) -> (Option<Uuid>, Option<Uuid>, String) {
+        (
+            self.selected_profile_id,
+            self.editing_profile_id,
+            self.input_name.read(cx).value().to_string(),
+        )
+    }
+
+    /// Records what the form holds now as its untouched state.
+    fn capture_form_baseline(&mut self, cx: &App) {
+        self.form_baseline = FormBaseline {
+            editing_profile_id: self.editing_profile_id,
+            selected_provider_id: self.selected_provider_id.clone(),
+            name: self.input_name.read(cx).value().to_string(),
+            enabled: self.profile_enabled,
+            inputs: self
+                .form_inputs
+                .iter()
+                .map(|(field_id, input)| (field_id.clone(), input.read(cx).value().to_string()))
+                .collect(),
+        };
     }
 
     fn save_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1956,7 +2054,7 @@ impl AuthProfilesSection {
         cx.notify();
     }
 
-    fn profiles_using_auth(&self, auth_id: Uuid, cx: &Context<Self>) -> usize {
+    fn profiles_using_auth(&self, auth_id: Uuid, cx: &App) -> usize {
         self.app_state
             .read(cx)
             .profiles()
@@ -2216,8 +2314,7 @@ impl AuthProfilesSection {
             .primary()
             .icon(AppIcon::Plus)
             .on_click(cx.listener(|this, _, window, cx| {
-                this.auth_focus = AuthFocus::Form;
-                this.begin_create_profile(window, cx);
+                this.request_form_load(FormLoad::new_form(FormLoadFocus::Form), window, cx);
             }))
             .into_any_element(),
             Button::new(
@@ -2269,7 +2366,15 @@ impl AuthProfilesSection {
                     MouseButton::Left,
                     cx.listener(move |this, _, window, cx| {
                         this.switching_input = true;
-                        this.load_profile_into_form(profile_id, window, cx);
+                        this.request_form_load(
+                            FormLoad::entry(profile_id, FormLoadFocus::Keep),
+                            window,
+                            cx,
+                        );
+                        // The list and the Settings content still hear the
+                        // press, so the keyboard leaves the sidebar (#642);
+                        // the list does not take the press from the row (#712).
+                        window.prevent_default();
                     }),
                 )
                 .into_any_element()
@@ -2287,6 +2392,10 @@ impl AuthProfilesSection {
             .border_color(theme.border)
             .flex()
             .flex_col()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.focus_list_on_press(window, cx)),
+            )
             .child(toolbar)
             .child(layout::scrolled_list_viewport(
                 div()
@@ -2646,6 +2755,52 @@ impl AuthProfilesSection {
 impl FormSection for AuthProfilesSection {
     type Focus = AuthFocus;
     type FormField = AuthFormField;
+    type Entry = Uuid;
+
+    fn loaded_entry(&self) -> Option<Self::Entry> {
+        self.editing_profile_id
+    }
+
+    fn has_unsaved_form_changes(&self, cx: &App) -> bool {
+        AuthProfilesSection::has_unsaved_form_changes(self, cx)
+    }
+
+    fn load_form_entry(
+        &mut self,
+        entry: Option<Self::Entry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match entry {
+            Some(profile_id) => {
+                self.pending_profile_scroll_idx =
+                    self.profile_ids(cx).iter().position(|id| *id == profile_id);
+                self.load_profile_into_form(profile_id, window, cx);
+            }
+            None => {
+                self.selected_profile_id = None;
+                self.clear_form(window, cx);
+                self.auth_form_field = Self::first_form_field();
+                self.auth_editing_field = false;
+            }
+        }
+    }
+
+    fn discard_dialog_title(&self) -> &'static str {
+        "settings.auth_profiles.discard_dialog_title"
+    }
+
+    fn discard_dialog_body(&self) -> &'static str {
+        "settings.auth_profiles.discard_dialog.body"
+    }
+
+    fn pending_form_load(&self) -> Option<&FormLoad<Self::Entry>> {
+        self.pending_form_load.as_ref()
+    }
+
+    fn set_pending_form_load(&mut self, load: Option<FormLoad<Self::Entry>>) {
+        self.pending_form_load = load;
+    }
 
     fn focus_area(&self) -> Self::Focus {
         self.auth_focus
@@ -2870,65 +3025,41 @@ impl Render for AuthProfilesSection {
         }
 
         let profiles = self.app_state.read(cx).list_auth_profiles();
-        let show_delete_dialog = self.pending_delete_profile_id.is_some();
+        layout::section_container(layout::split_section_shell(
+            cx.theme().border,
+            datatab_components::composites::page_header(
+                datatab_i18n::t!("settings.auth_profiles.section_title"),
+                datatab_i18n::t!("settings.auth_profiles.section_description"),
+                cx,
+            ),
+            self.render_profile_list(&profiles, cx),
+            self.render_editor_panel(window, cx),
+        ))
+    }
+}
 
-        let (delete_name, affected_connections) = self
-            .pending_delete_profile_id
-            .and_then(|profile_id| {
-                profiles
-                    .iter()
-                    .find(|profile| profile.id == profile_id)
-                    .map(|profile| {
-                        (
-                            profile.name.clone(),
-                            self.profiles_using_auth(profile_id, cx),
-                        )
-                    })
-            })
-            .unwrap_or_else(|| (String::new(), 0));
+impl AuthProfilesSection {
+    pub(super) fn confirmation(&self, entity: &Entity<Self>, cx: &App) -> Option<Confirmation> {
+        if let Some(profile_id) = self.pending_delete_profile_id {
+            let (name, affected_connections) = self
+                .app_state
+                .read(cx)
+                .list_auth_profiles()
+                .into_iter()
+                .find(|profile| profile.id == profile_id)
+                .map(|profile| (profile.name, self.profiles_using_auth(profile_id, cx)))
+                .unwrap_or_default();
+            return Some(Confirmation::new(
+                entity,
+                datatab_i18n::t!("settings.auth_profiles.delete_dialog_title"),
+                crate::labels::auth_profiles_delete_body(&name, affected_connections),
+                ConfirmAction::Delete,
+                Self::confirm_delete_profile,
+                Self::cancel_delete_profile,
+            ));
+        }
 
-        layout::section_container(
-            layout::split_section_shell(
-                cx.theme().border,
-                datatab_components::composites::page_header(
-                    datatab_i18n::t!("settings.auth_profiles.section_title"),
-                    datatab_i18n::t!("settings.auth_profiles.section_description"),
-                    cx,
-                ),
-                self.render_profile_list(&profiles, cx),
-                self.render_editor_panel(window, cx),
-            )
-            .when(show_delete_dialog, |element| {
-                let entity = cx.entity().clone();
-                let entity_cancel = entity.clone();
-
-                let body =
-                    crate::labels::auth_profiles_delete_body(&delete_name, affected_connections);
-
-                element.child(
-                    Dialog::new(cx)
-                        .title(datatab_i18n::t!(
-                            "settings.auth_profiles.delete_dialog_title"
-                        ))
-                        .button_props(DialogButtonProps::default().show_cancel(true))
-                        .overlay_closable(false)
-                        .close_button(false)
-                        .on_ok(move |_, window, cx| {
-                            entity.update(cx, |section, cx| {
-                                section.confirm_delete_profile(window, cx);
-                            });
-                            true
-                        })
-                        .on_cancel(move |_, _, cx| {
-                            entity_cancel.update(cx, |section, cx| {
-                                section.cancel_delete_profile(cx);
-                            });
-                            true
-                        })
-                        .child(Text::body(body)),
-                )
-            }),
-        )
+        form_discard_confirmation(entity, self)
     }
 }
 
@@ -4051,6 +4182,8 @@ mod tests {
         "settings.auth_profiles.section_title",
         "settings.auth_profiles.section_description",
         "settings.auth_profiles.delete_dialog_title",
+        "settings.auth_profiles.discard_dialog_title",
+        "settings.auth_profiles.discard_dialog.body",
         "settings.auth_profiles.login_hint",
         "settings.auth_profiles.delete_dialog.body_none",
         "settings.auth_profiles.delete_dialog.body_one",
@@ -4764,5 +4897,117 @@ mod tests {
         render_again(&section, window);
         click_retry(&section, window);
         assert_eq!(provider.fetch_count(), 1, "the fetch in flight is enough");
+    }
+
+    /// The inline create/edit form is a draft the section switch does not
+    /// guard; the close guard must ask before it is dropped.
+    #[gpui::test]
+    fn settings_close_guard_asks_for_an_auth_profile_form_draft(cx: &mut TestAppContext) {
+        use crate::settings::confirmation::CONFIRM_ID;
+        use crate::settings::keyboard_tests::open_settings;
+        use crate::settings::{ActiveSettingsSection, SettingsSectionId};
+        use datatab_components::accessibility::{FrameCapture, accessible_name};
+        use gpui::{Modifiers, VisualTestContext};
+
+        let (settings, window) = open_settings(cx, SettingsSectionId::AuthProfiles);
+        let capture = FrameCapture::observe(window);
+        let window_count = |window: &VisualTestContext| window.windows().len();
+
+        let section = window.update(|_, cx| {
+            let ActiveSettingsSection::AuthProfiles(section) =
+                &settings.read(cx).active_section_entity
+            else {
+                unreachable!("Auth Profiles is open");
+            };
+            section.clone()
+        });
+        window.update(|window, cx| {
+            section.update(cx, |section, cx| {
+                section
+                    .input_name
+                    .update(cx, |input, cx| input.set_value("Draft profile", window, cx));
+            });
+        });
+        window.run_until_parked();
+        assert!(
+            !window.update(|_, cx| settings.read(cx).active_section_entity.is_dirty(cx)),
+            "the section-switch check does not count the form draft"
+        );
+
+        let open_count = window_count(window);
+        let close_button = capture
+            .frame(window)
+            .nodes()
+            .find(|(_, node)| node.id() == "settings-close")
+            .expect("the Settings Close button")
+            .1
+            .bounds()
+            .center();
+        window.simulate_click(close_button, Modifiers::default());
+        window.run_until_parked();
+        assert_eq!(
+            window_count(window),
+            open_count,
+            "the form draft holds the close"
+        );
+        assert_eq!(
+            accessible_name(&capture.frame(window), CONFIRM_ID),
+            Some("Discard".into())
+        );
+
+        window.simulate_keystrokes("escape");
+        window.run_until_parked();
+        window.update(|_, cx| {
+            assert_eq!(
+                section.read(cx).input_name.read(cx).value(),
+                "Draft profile",
+                "Cancel keeps the form and its draft"
+            );
+        });
+
+        window.simulate_keystrokes("ctrl-w");
+        window.run_until_parked();
+        window.simulate_keystrokes("tab");
+        window.simulate_keystrokes("enter");
+        window.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").expect("Enter"),
+        });
+        window.run_until_parked();
+        assert_eq!(
+            window_count(window),
+            open_count - 1,
+            "Discard closes the Settings window"
+        );
+    }
+
+    /// Opening the form without editing it is not a change: Settings closes at
+    /// once.
+    #[gpui::test]
+    fn an_opened_but_unchanged_auth_profile_form_closes_at_once(cx: &mut TestAppContext) {
+        use crate::settings::SettingsSectionId;
+        use crate::settings::keyboard_tests::open_settings;
+        use datatab_components::accessibility::FrameCapture;
+        use gpui::{Modifiers, VisualTestContext};
+
+        let (_settings, window) = open_settings(cx, SettingsSectionId::AuthProfiles);
+        let capture = FrameCapture::observe(window);
+        let window_count = |window: &VisualTestContext| window.windows().len();
+        let open_count = window_count(window);
+
+        let close_button = capture
+            .frame(window)
+            .nodes()
+            .find(|(_, node)| node.id() == "settings-close")
+            .expect("the Settings Close button")
+            .1
+            .bounds()
+            .center();
+        window.simulate_click(close_button, Modifiers::default());
+        window.run_until_parked();
+        assert_eq!(
+            window_count(window),
+            open_count - 1,
+            "an unchanged form closes at once"
+        );
     }
 }

@@ -446,6 +446,62 @@ fn a_dirty_untitled_tab_closed_through_the_funnel_asks_first(cx: &mut TestAppCon
     );
 }
 
+/// A document whose write is already sent cannot take it back: closing it
+/// offers to wait for the write, never to discard it. Discarding would close
+/// the tab while the write still lands.
+#[gpui::test]
+fn a_close_during_a_sent_write_offers_to_wait_not_to_discard(cx: &mut TestAppContext) {
+    let (workspace, app_state, window) = new_workspace(cx);
+
+    let document = window.update(|window, cx| {
+        cx.new(|cx| {
+            CodeDocument::new_with_language(app_state.clone(), None, QueryLanguage::Sql, window, cx)
+        })
+    });
+    let id = window.update(|_, cx| document.read(cx).id());
+
+    window.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            let mut pane = CodeDocument::into_pane(document.clone(), cx);
+            // Stand in for a document whose write is already on its way.
+            pane.write_in_flight = Some(Box::new(|_| true));
+            workspace.tab_manager.update(cx, |manager, cx| {
+                manager.open(Tab::Pane(Box::new(pane)), cx);
+            });
+            workspace.set_focus(crate::keymap::FocusTarget::Document, window, cx);
+        });
+    });
+    window.run_until_parked();
+
+    window.simulate_input("SELECT 1;");
+    window.run_until_parked();
+
+    window.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            assert!(
+                !workspace.close_tab(id, window, cx),
+                "the close waits for the user's answer"
+            );
+            assert!(
+                workspace.modal_unsaved_changes.read(cx).is_visible(),
+                "a document with a sent write still asks before closing"
+            );
+        });
+    });
+
+    window.update(|window, _| window.refresh());
+    window.run_until_parked();
+
+    assert!(
+        window.debug_bounds("unsaved-wait").is_some(),
+        "the dialog must offer to wait for the sent write"
+    );
+    assert!(
+        window.debug_bounds("unsaved-discard").is_none(),
+        "a sent write cannot be discarded, so the dialog must not offer it"
+    );
+}
+
 /// "Don't save" must remove the tab directly: routing the discard back
 /// through the funnel would re-open the same confirmation forever, and a
 /// funnel flush would save the very changes the user chose to drop.

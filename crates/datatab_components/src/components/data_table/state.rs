@@ -149,6 +149,10 @@ pub struct DataTableState {
     /// unless `positional_rows` is set).
     is_editable: bool,
 
+    /// Set while a save runs: the rows stay editable at the source, but no
+    /// new edit may start until the host reloads the page and clears it.
+    editing_suspended: bool,
+
     /// Whether the first row is the reference the others are compared to
     /// (the anchor of a similar-rows search): it is marked in the gutter and
     /// the rows under it are numbered from 1.
@@ -215,6 +219,7 @@ impl DataTableState {
             fk_columns: HashSet::new(),
             readonly_columns: HashSet::new(),
             is_editable: false,
+            editing_suspended: false,
             reference_row: false,
             positional_rows: false,
             is_insertable: false,
@@ -1035,9 +1040,27 @@ impl DataTableState {
     // --- Edit Mode ---
 
     /// Check if the table is editable (has primary key columns, or
-    /// identifies its rows by position).
+    /// identifies its rows by position) and no save is running.
     pub fn is_editable(&self) -> bool {
+        self.is_editable && !self.editing_suspended
+    }
+
+    /// Whether the source can be edited, whether or not a save currently
+    /// suspends editing. The save pipeline reads pending rows through this:
+    /// suspending editing must not stop the write that suspended it.
+    pub fn is_editable_ignoring_suspension(&self) -> bool {
         self.is_editable
+    }
+
+    /// Stops new edits from starting until `suspended` is cleared, without
+    /// making the source itself read-only.
+    pub fn set_editing_suspended(&mut self, suspended: bool) {
+        self.editing_suspended = suspended;
+    }
+
+    /// Whether new edits are suspended while a save runs.
+    pub fn is_editing_suspended(&self) -> bool {
+        self.editing_suspended
     }
 
     /// Set the primary key column indices and update editability.
@@ -1113,7 +1136,7 @@ impl DataTableState {
 
     /// Check if the table supports INSERT operations (add/duplicate rows).
     pub fn is_insertable(&self) -> bool {
-        self.is_insertable
+        self.is_insertable && !self.editing_suspended
     }
 
     /// Set whether the table supports INSERT operations.
@@ -1157,6 +1180,10 @@ impl DataTableState {
         cx: &mut Context<Self>,
     ) -> bool {
         use super::model::{ColumnKind, VisualRowSource};
+
+        if self.editing_suspended {
+            return false;
+        }
 
         if self.document.is_some() && self.is_nested_cell(coord) {
             cx.emit(DataTableEvent::StepIntoRequested {
@@ -1433,6 +1460,10 @@ impl DataTableState {
         col: usize,
         cell_value: super::model::CellValue,
     ) {
+        if self.editing_suspended {
+            return;
+        }
+
         let absent_cell = super::model::CellValue::text("");
         let base_cell = self.model.cell(base_idx, col).unwrap_or(&absent_cell);
 
@@ -1455,6 +1486,10 @@ impl DataTableState {
         cell_value: super::model::CellValue,
     ) {
         use super::model::VisualRowSource;
+
+        if self.editing_suspended {
+            return;
+        }
 
         match self
             .edit_buffer
@@ -1483,6 +1518,10 @@ impl DataTableState {
     /// whitespace is an edit.
     pub fn stage_pasted_text(&mut self, visual_row: usize, col: usize, text: &str) {
         use super::model::{CellValue, VisualRowSource};
+
+        if self.editing_suspended {
+            return;
+        }
 
         match self
             .edit_buffer
@@ -1597,6 +1636,21 @@ impl DataTableState {
             .snapshot_by_identity(&self.model, &self.pk_columns)
     }
 
+    /// Lift the pending edits the way [`DataTableState::snapshot_pending_edits`]
+    /// does, but match cells to the model that replaces this one by column id
+    /// instead of index. For a document grid, whose page can come back with
+    /// another set of columns.
+    pub fn snapshot_pending_edits_matching_columns(&self) -> KeyedPendingEdits {
+        if self.positional_rows {
+            return self
+                .edit_buffer
+                .snapshot_by_position_matching_columns(&self.model);
+        }
+
+        self.edit_buffer
+            .snapshot_by_identity_matching_columns(&self.model, &self.pk_columns)
+    }
+
     /// Lay edits taken with [`DataTableState::snapshot_pending_edits`] onto
     /// the current model. Returns how many edited rows were dropped because
     /// the model no longer holds them.
@@ -1608,6 +1662,22 @@ impl DataTableState {
         let dropped_rows = self.edit_buffer.restore_by_identity(edits, &self.model);
         cx.notify();
         dropped_rows
+    }
+
+    /// How many of `rows` cannot keep their pending edits across a reload
+    /// because their identity cannot be read from the current model. Read-only:
+    /// the snapshot and restore paths stay the only ones that touch the edits.
+    pub fn rows_without_identity(&self, rows: &[usize]) -> usize {
+        if self.positional_rows {
+            return rows
+                .iter()
+                .filter(|&&row| row >= self.model.row_count())
+                .count();
+        }
+
+        rows.iter()
+            .filter(|&&row| !self.model.row_identity_readable(row, &self.pk_columns))
+            .count()
     }
 
     /// Request saving the current row's changes.
@@ -1662,6 +1732,10 @@ impl DataTableState {
     /// Request saving all pending changes at once.
     /// Emits a single SaveAllRequested event with all pending deletes, inserts, and dirty rows.
     pub fn request_save_all(&mut self, cx: &mut Context<Self>) {
+        // A value still in the open editor becomes a staged change the way
+        // Enter makes it, before the lists below read the buffer (#790).
+        self.commit_pending_edit(cx);
+
         let pending_deletes = self.edit_buffer.pending_delete_rows();
         let dirty_rows = self.edit_buffer.dirty_rows();
         // Use array indices into `pending_inserts`, not virtual row indices.

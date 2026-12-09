@@ -158,6 +158,7 @@ components:
       dotenv: "~/.config/datatab/prod.env#DB_PASSWORD"
       file: "/run/secrets/db_password"
     hint:
+      auth: "via Auth Profile · resolved at runtime, never persisted on disk"
       env: "Read from the environment variable %{name} each time DataTab connects. DataTab does not store the value."
       dotenv: "Read from %{key} in %{path} each time DataTab connects. The file must be readable only by you."
       dotenv_missing_key: "Add the key after the path: ~/path/to/file.env#KEY"
@@ -716,6 +717,7 @@ document:
         many: "%{count} documents"
     commit:
       button: "Commit"
+      saving: "Saving changes…"
       busy: "Wait for the current commit to finish"
       invalid_value: "Cannot save %{path}: %{reason}"
       done:
@@ -767,6 +769,10 @@ document:
       not_document: "Every element of the JSON view must be a document"
       identity_changed: "The JSON view cannot change or reorder document identities (_id)"
       invalid: "The JSON view cannot be committed: %{error}"
+      unsaved:
+        one: "%{count} document edited in the JSON view"
+        many: "%{count} documents edited in the JSON view"
+      invalid_summary: "Invalid JSON in the JSON view"
     conflict:
       title: "%{label} changed on the server"
       on_top: "Someone changed %{changed} after this page loaded. Your change only touches %{edited}, so it can apply on top."
@@ -1552,9 +1558,12 @@ document:
         title:
           one: Delete row?
           many: "Delete %{count} rows?"
+          document: "Delete %{document}?"
         description:
           one: This action cannot be undone.
           many: "%{count} rows will be permanently deleted. This cannot be undone."
+          document: "%{document} (%{identity}) will be permanently deleted. This cannot be undone."
+          document_unnamed: "%{document} will be permanently deleted. This cannot be undone."
         cancel: Cancel
         delete: Delete
       filter:
@@ -1650,8 +1659,8 @@ document:
         redo: "Redo"
         reload_blocked: Save or revert your unsaved changes first
         edits_dropped:
-          one: "Unsaved changes on %{count} row were dropped: the row is not in the reloaded results"
-          many: "Unsaved changes on %{count} rows were dropped: the rows are not in the reloaded results"
+          one: "Unsaved changes on %{count} row were dropped: the row could not be matched in the reloaded results"
+          many: "Unsaved changes on %{count} rows were dropped: the rows could not be matched in the reloaded results"
       toolbar:
         refresh: Refresh
         builder: Builder
@@ -1822,6 +1831,7 @@ document:
         visual_mutation_direct: "Visual mutation (direct)"
         visual_mutation_single_transaction: "Visual mutation (single transaction)"
       error:
+        document_identity_failed: "Cannot identify the document: a valid _id or complete primary key is required"
         update_document_unsupported_id: "Cannot update document field: the document has an unsupported _id value"
         update_document_failed: "Failed to update document: %{error}"
         save_row_unsupported_pk: "Cannot save row: primary key uses an unsupported value type"
@@ -1830,6 +1840,7 @@ document:
         save_failed: "Save failed: %{error}"
         save_document_unsupported_id: "Cannot save document: it has an unsupported _id value"
         insert_failed: "Insert failed: %{error}"
+        insert_field_conflict: "Cannot insert the document: %{field} and its parent field both hold a value"
         insert_no_values: "Cannot insert: no values provided"
         delete_document_unsupported_id: "Cannot delete document: it has an unsupported _id value"
         delete_failed: "Delete failed: %{error}"
@@ -1859,8 +1870,11 @@ document:
           row: "Deleted %{done} of %{total} row(s), then failed: %{error}"
           document: "Deleted %{done} of %{total} document(s), then failed: %{error}"
         unidentified_delete:
-          row: "Deleted %{done} row(s); %{skipped} row(s) were not deleted because their primary key values could not be read. They stay marked for delete."
-          document: "Deleted %{done} document(s); %{skipped} document(s) were not deleted because their _id values could not be read. They stay marked for delete."
+          row: "Deleted %{done} row(s); %{skipped} row(s) were not deleted because their primary key values could not be read."
+          document: "Deleted %{done} document(s); %{skipped} document(s) were not deleted because their _id values could not be read."
+          marks_lost:
+            one: "1 of them has no readable key and will not keep the delete mark after the reload."
+            many: "%{count} of them have no readable key and will not keep the delete mark after the reload."
         chunk_size_reduced: "Chunk size reduced from %{original} to %{effective} — driver parameter limit forced the chunk floor below %{floor}. Processing will be slower than expected."
         chunk_size_adjusted: "Chunk size adjusted from %{original} to %{effective} to stay within driver parameter limits."
         execution_completed:
@@ -3554,6 +3568,7 @@ modals:
     confirm: Delete
   document_preview:
     title: Document Preview
+    add_title: Add document
   drop_table:
     title_named: "Drop table %{table}"
     title: Drop table
@@ -3646,6 +3661,7 @@ modals:
       one: "This document can't be saved from here — its changes are kept and the tab stays open"
       many: "%{count} documents can't be saved from here — their changes are kept and the tabs stay open"
     dont_save: Don't save
+    wait_then_close: "Wait, then close"
     cancel: Cancel
 reports:
   action:
@@ -3859,6 +3875,7 @@ settings:
   discard:
     title: Discard Unsaved Changes
     body: "You have unsaved changes. Discard them and switch to %{section}?"
+    close_body: "You have unsaved changes. Discard them and close Settings?"
   editor_panel:
     title:
       edit: "Edit %{noun}"
@@ -4327,6 +4344,9 @@ settings:
     header:
       title: Hooks
       subtitle: "Commands, scripts and Lua that run around connect and disconnect. Connections pick them in their Settings tab."
+    discard_dialog_title: Discard Hook Changes
+    discard_dialog:
+      body: You have unsaved hook changes. Discard them?
     list:
       new: "New hook"
       empty: No hooks defined
@@ -4445,6 +4465,9 @@ settings:
     create: Create
     section_title: "Auth profiles"
     section_description: "Reusable sign-ins for secrets, parameters and SSO. Connections reference them by name."
+    discard_dialog_title: Discard Auth Profile Changes
+    discard_dialog:
+      body: You have unsaved auth profile changes. Discard them?
     delete_dialog_title: Delete Auth Profile
     delete_dialog:
       body_none: 'Are you sure you want to delete "%{name}"?'
@@ -4577,6 +4600,9 @@ settings:
     new_client: New Trusted Client
     new_role: New Role
     new_policy: New Policy
+    discard_dialog_title: Discard MCP Changes
+    discard_dialog:
+      body: You have unsaved MCP changes. Discard them?
     empty:
       clients: No trusted clients configured.
       roles: No roles configured.
@@ -4714,11 +4740,16 @@ settings:
     delete_dialog_title: Delete Service
     delete_dialog:
       body: 'Are you sure you want to delete "%{name}"?'
+    discard_dialog_title: Discard RPC Service Changes
+    discard_dialog:
+      body: You have unsaved RPC service changes. Discard them?
     error:
       socket_id_required: Socket ID is required
       timeout_invalid: Timeout must be a valid number (milliseconds)
       duplicate_socket_id: "A service with socket ID '%{id}' already exists"
       save_failed: "Failed to save RPC service config: %{error}"
+      load_failed: "Could not read the saved RPC services: %{error}"
+      save_blocked: "RPC services were not saved because the saved list could not be read. Restart DataTab and try again."
     toast:
       saved: RPC service saved. Restart required to apply changes.
       deleted: RPC service deleted. Restart required to apply changes.
@@ -4771,6 +4802,12 @@ settings:
     delete_dialog_title: Delete SSH Tunnel
     delete_dialog:
       body: 'Are you sure you want to delete "%{name}"?'
+      body_one: 'Are you sure you want to delete "%{name}"? 1 connection uses this SSH tunnel and will connect directly: %{connections}.'
+      body_few: 'Are you sure you want to delete "%{name}"? %{count} connections use this SSH tunnel and will connect directly: %{connections}.'
+      body_many: 'Are you sure you want to delete "%{name}"? %{count} connections use this SSH tunnel and will connect directly.'
+    discard_dialog_title: Discard SSH Tunnel Changes
+    discard_dialog:
+      body: You have unsaved SSH tunnel changes. Discard them?
     action:
       test: "Test tunnel"
       import: "Import"
@@ -4825,8 +4862,9 @@ settings:
     delete_dialog_title: Delete Proxy
     delete_dialog:
       body_none: 'Are you sure you want to delete "%{name}"?'
-      body_one: 'Are you sure you want to delete "%{name}"? 1 connection using this proxy will be updated.'
-      body_many: 'Are you sure you want to delete "%{name}"? %{count} connections using this proxy will be updated.'
+      body_one: 'Are you sure you want to delete "%{name}"? 1 connection uses this proxy and will connect directly: %{connections}.'
+      body_few: 'Are you sure you want to delete "%{name}"? %{count} connections use this proxy and will connect directly: %{connections}.'
+      body_many: 'Are you sure you want to delete "%{name}"? %{count} connections use this proxy and will connect directly.'
     discard_dialog_title: Discard Proxy Changes
     discard_dialog:
       body: You have unsaved proxy changes. Discard them?
@@ -5216,6 +5254,11 @@ status_bar:
   no_connection: "No connection"
   ready: "Ready"
   connected_to: "Connected to %{name}"
+  connect_failed: "Failed to connect to %{name}"
+  connect_cancelled: "Connect to %{name} cancelled"
+  disconnected_from: "Disconnected from %{name}"
+  disconnect_failed: "Failed to disconnect from %{name}"
+  disconnect_cancelled: "Disconnect from %{name} cancelled"
   tasks_failed: "%{count} failed"
   background_tasks:
     one: "1 background task"

@@ -403,6 +403,7 @@ mod confirm_modal_routing_tests {
                             name: "query.sql".to_string(),
                             summary: "1 statement".to_string(),
                             action: CloseAction::Save,
+                            write_in_flight: false,
                         }],
                     },
                     cx,

@@ -70,6 +70,14 @@ in the order the page returns them.
   server after the page loaded, a card says whether your change can apply on
   top, shows the exact update, and offers **Reload document** or **Apply my
   change**.
+- A row duplicated and committed in Table view keeps its reference ObjectIds,
+  including those inside objects and arrays.
+- Grid edit and delete filters support ObjectId, text, integers, booleans,
+  and finite floating-point IDs. If a selected document cannot be identified,
+  bulk delete skips it and reports the number skipped. When the grid reloads,
+  it restores delete marks it can match by key and reports any marks it drops.
+  **Copy as Query** only generates an update or delete when the result contains
+  a complete, supported document identity.
 - Drivers that offer a native console (MongoDB) dock it under the collection:
   `` Ctrl+` `` shows or hides it. It runs one shell command at a time, such as
   `db.orders.find({"status": "paid"})`, against the collection's database and

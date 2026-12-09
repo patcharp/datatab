@@ -23,6 +23,13 @@ pub enum PendingStatus {
     Consumed,
 }
 
+/// The decision a person makes on a pending execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    Approve,
+    Reject,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingExecution {
     pub id: Uuid,
@@ -62,17 +69,38 @@ pub trait PendingExecutionStore: Send + Sync {
     /// can report how a request was resolved.
     fn get_execution(&self, id: Uuid) -> Result<Option<PendingExecution>, PendingStoreError>;
 
-    fn update_status(
+    /// Applies a person's decision in one atomic step. Only an entry that is
+    /// still `Pending` and not expired changes; every other entry is left as
+    /// it is and `None` is returned. A rejection stores its reason in the same
+    /// statement that writes the status, and an approval clears it. The entry
+    /// returned is the one this call wrote, not a later read.
+    ///
+    /// When auditing is enabled, a decision and its audit row are committed
+    /// together at decision time. A decision accepted before that guarantee
+    /// existed, or made while auditing was off, is not re-checked when it is
+    /// consumed. A volatile store has the weaker crash contract documented on
+    /// the store itself.
+    fn decide(
         &mut self,
         id: Uuid,
-        status: PendingStatus,
+        decision: ApprovalDecision,
+        rejection_reason: Option<&str>,
     ) -> Result<Option<PendingExecution>, PendingStoreError>;
 
-    /// Marks the entry `Rejected` and stores the reason the person gave.
-    fn record_rejection(
+    /// Applies `decision` to an unexpired `Pending` entry and calls
+    /// `before_commit` with the post-decision entry before committing the
+    /// mutation. If the entry is missing, not `Pending`, or expired,
+    /// `before_commit` is not called and `Ok(None)` is returned. If
+    /// `before_commit` returns `Err`, the entry is left unchanged.
+    ///
+    /// A store that cannot make the mutation and the callback's write durable
+    /// together must fail closed instead of committing the mutation first.
+    fn decide_atomic(
         &mut self,
         id: Uuid,
-        reason: Option<&str>,
+        decision: ApprovalDecision,
+        rejection_reason: Option<&str>,
+        before_commit: &mut dyn FnMut(&PendingExecution) -> Result<(), PendingStoreError>,
     ) -> Result<Option<PendingExecution>, PendingStoreError>;
 
     /// Returns only entries whose status is `Pending` AND whose `expires_at` is
@@ -81,9 +109,17 @@ pub trait PendingExecutionStore: Send + Sync {
 
     /// Finds the oldest approved, unexpired entry whose actor, connection,
     /// tool and payload equal `plan`'s and marks it `Consumed`, so one approval
-    /// authorizes exactly one call. The classification is not compared: an
-    /// approval requested through `request_execution` carries the escalated
-    /// class of that tool, not the class of the call it approves.
+    /// authorizes exactly one call. Expiry is checked again inside the write
+    /// that marks the entry consumed, with the clock read at that point: an
+    /// entry that expires after the candidate read is refused, and the next
+    /// still-valid match is used instead of being lost. The classification is
+    /// not compared: an approval requested through `request_execution` carries
+    /// the escalated class of that tool, not the class of the call it approves.
+    ///
+    /// Consumption does not re-check the audit row. The guarantee belongs to
+    /// the decision: an approval accepted while auditing was enabled committed
+    /// with its row at that moment. Approvals committed before that guarantee,
+    /// or while auditing was off, stay consumable as they were.
     fn consume_approved(
         &mut self,
         plan: &ExecutionPlan,
@@ -113,9 +149,120 @@ fn now_epoch_ms() -> i64 {
         .as_millis() as i64
 }
 
+/// An in-process pending execution store.
+///
+/// Its crash contract is weaker than a durable store's: `decide_atomic` writes
+/// the audit row before it changes the in-memory entry, but a crash after the
+/// audit write loses the entry with the process. An approval therefore cannot
+/// survive without its audit row, and cannot execute after a restart because
+/// the row is gone too.
 #[derive(Debug, Clone, Default)]
 pub struct InMemoryPendingExecutionStore {
     entries: Vec<PendingExecution>,
+}
+
+impl InMemoryPendingExecutionStore {
+    /// [`PendingExecutionStore::consume_approved`] with the clock injected, so
+    /// a test can make an approval expire between the candidate read and the
+    /// consuming write.
+    fn consume_approved_with_clock(
+        &mut self,
+        plan: &ExecutionPlan,
+        mut now: impl FnMut() -> i64,
+    ) -> Result<Option<PendingExecution>, PendingStoreError> {
+        let read_now = now();
+        let mut candidates: Vec<(i64, usize)> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                entry.status == PendingStatus::Approved
+                    && entry.expires_at.is_none_or(|exp| exp > read_now)
+                    && approval_matches_plan(&entry.plan, plan)
+            })
+            .map(|(index, entry)| (entry.created_at, index))
+            .collect();
+        candidates.sort_by_key(|&(created_at, _)| created_at);
+
+        for (_, index) in candidates {
+            // The expiry guard is part of the write, with the clock read now,
+            // so an approval that expires after the read is not consumed. The
+            // next still-valid candidate is tried instead.
+            let write_now = now();
+            let Some(entry) = self.entries.get_mut(index) else {
+                continue;
+            };
+            if entry.status != PendingStatus::Approved
+                || entry.expires_at.is_some_and(|exp| exp <= write_now)
+            {
+                continue;
+            }
+
+            entry.status = PendingStatus::Consumed;
+            return Ok(Some(entry.clone()));
+        }
+
+        Ok(None)
+    }
+
+    /// [`PendingExecutionStore::decide_atomic`] with the clock injected. The
+    /// clock is read again after the audit callback, at the write, so an entry
+    /// that expires while the callback runs is not decided (#721).
+    fn decide_atomic_with_clock(
+        &mut self,
+        id: Uuid,
+        decision: ApprovalDecision,
+        rejection_reason: Option<&str>,
+        before_commit: &mut dyn FnMut(&PendingExecution) -> Result<(), PendingStoreError>,
+        mut now: impl FnMut() -> i64,
+    ) -> Result<Option<PendingExecution>, PendingStoreError> {
+        let read_now = now();
+        let Some(index) = self.entries.iter().position(|entry| {
+            entry.id == id
+                && entry.status == PendingStatus::Pending
+                && entry
+                    .expires_at
+                    .is_none_or(|expires_at| expires_at > read_now)
+        }) else {
+            return Ok(None);
+        };
+
+        let Some(mut candidate) = self.entries.get(index).cloned() else {
+            return Ok(None);
+        };
+        match decision {
+            ApprovalDecision::Approve => {
+                candidate.status = PendingStatus::Approved;
+                candidate.rejection_reason = None;
+            }
+            ApprovalDecision::Reject => {
+                candidate.status = PendingStatus::Rejected;
+                candidate.rejection_reason = rejection_reason.map(str::to_string);
+            }
+        }
+
+        // The callback writes the audit row first; the entry changes only after
+        // that write succeeded, so a failure leaves it pending.
+        before_commit(&candidate)?;
+
+        // Re-check at the write, with the clock read there: an entry that
+        // expired while the audit row was written must not be decided.
+        let write_now = now();
+        let Some(slot) = self.entries.get_mut(index) else {
+            return Ok(None);
+        };
+        if slot.id != id
+            || slot.status != PendingStatus::Pending
+            || slot
+                .expires_at
+                .is_some_and(|expires_at| expires_at <= write_now)
+        {
+            return Ok(None);
+        }
+        *slot = candidate.clone();
+
+        Ok(Some(candidate))
+    }
 }
 
 impl PendingExecutionStore for InMemoryPendingExecutionStore {
@@ -150,37 +297,47 @@ impl PendingExecutionStore for InMemoryPendingExecutionStore {
             .cloned())
     }
 
-    fn update_status(
+    fn decide(
         &mut self,
         id: Uuid,
-        status: PendingStatus,
+        decision: ApprovalDecision,
+        rejection_reason: Option<&str>,
     ) -> Result<Option<PendingExecution>, PendingStoreError> {
-        let entry = self.entries.iter_mut().find(|entry| entry.id == id);
-        match entry {
-            Some(pending) => {
-                pending.status = status;
-                Ok(Some(pending.clone()))
+        let now = now_epoch_ms();
+        let Some(pending) = self.entries.iter_mut().find(|entry| {
+            entry.id == id
+                && entry.status == PendingStatus::Pending
+                && entry.expires_at.is_none_or(|expires_at| expires_at > now)
+        }) else {
+            return Ok(None);
+        };
+
+        match decision {
+            ApprovalDecision::Approve => {
+                pending.status = PendingStatus::Approved;
+                pending.rejection_reason = None;
             }
-            None => Ok(None),
+            ApprovalDecision::Reject => {
+                pending.status = PendingStatus::Rejected;
+                pending.rejection_reason = rejection_reason.map(str::to_string);
+            }
         }
+
+        Ok(Some(pending.clone()))
+    }
+
+    fn decide_atomic(
+        &mut self,
+        id: Uuid,
+        decision: ApprovalDecision,
+        rejection_reason: Option<&str>,
+        before_commit: &mut dyn FnMut(&PendingExecution) -> Result<(), PendingStoreError>,
+    ) -> Result<Option<PendingExecution>, PendingStoreError> {
+        self.decide_atomic_with_clock(id, decision, rejection_reason, before_commit, now_epoch_ms)
     }
 
     fn get_execution(&self, id: Uuid) -> Result<Option<PendingExecution>, PendingStoreError> {
         Ok(self.entries.iter().find(|entry| entry.id == id).cloned())
-    }
-
-    fn record_rejection(
-        &mut self,
-        id: Uuid,
-        reason: Option<&str>,
-    ) -> Result<Option<PendingExecution>, PendingStoreError> {
-        let entry = self.entries.iter_mut().find(|entry| entry.id == id);
-
-        Ok(entry.map(|pending| {
-            pending.status = PendingStatus::Rejected;
-            pending.rejection_reason = reason.map(str::to_string);
-            pending.clone()
-        }))
     }
 
     fn list_pending(&self) -> Result<Vec<PendingExecution>, PendingStoreError> {
@@ -200,22 +357,7 @@ impl PendingExecutionStore for InMemoryPendingExecutionStore {
         &mut self,
         plan: &ExecutionPlan,
     ) -> Result<Option<PendingExecution>, PendingStoreError> {
-        let now = now_epoch_ms();
-
-        let entry = self
-            .entries
-            .iter_mut()
-            .filter(|entry| {
-                entry.status == PendingStatus::Approved
-                    && entry.expires_at.is_none_or(|exp| exp > now)
-                    && approval_matches_plan(&entry.plan, plan)
-            })
-            .min_by_key(|entry| entry.created_at);
-
-        Ok(entry.map(|entry| {
-            entry.status = PendingStatus::Consumed;
-            entry.clone()
-        }))
+        self.consume_approved_with_clock(plan, now_epoch_ms)
     }
 
     fn purge_terminal_and_expired(&mut self, now_ms: i64) -> Result<usize, PendingStoreError> {
@@ -237,7 +379,8 @@ mod tests {
     use datatab_policy::ExecutionClassification;
 
     use super::{
-        ExecutionPlan, InMemoryPendingExecutionStore, PendingExecutionStore, PendingStatus,
+        ApprovalDecision, ExecutionPlan, InMemoryPendingExecutionStore, PendingExecutionStore,
+        PendingStatus,
     };
 
     fn sample_plan() -> ExecutionPlan {
@@ -296,18 +439,78 @@ mod tests {
     }
 
     #[test]
-    fn update_status_round_trips() {
+    fn decide_approve_round_trips() {
         let mut store = InMemoryPendingExecutionStore::default();
         let entry = store
             .create_pending(&sample_plan(), None)
             .expect("create should succeed");
 
         let updated = store
-            .update_status(entry.id, PendingStatus::Approved)
-            .expect("update should succeed")
+            .decide(entry.id, ApprovalDecision::Approve, None)
+            .expect("decide should succeed")
             .expect("should find the entry");
 
         assert_eq!(updated.status, PendingStatus::Approved);
+        assert!(updated.rejection_reason.is_none());
+    }
+
+    #[test]
+    fn decide_reject_stores_the_reason_in_the_same_write() {
+        let mut store = InMemoryPendingExecutionStore::default();
+        let entry = store
+            .create_pending(&sample_plan(), None)
+            .expect("create should succeed");
+
+        let updated = store
+            .decide(entry.id, ApprovalDecision::Reject, Some("wrong table"))
+            .expect("decide should succeed")
+            .expect("should find the entry");
+
+        assert_eq!(updated.status, PendingStatus::Rejected);
+        assert_eq!(updated.rejection_reason.as_deref(), Some("wrong table"));
+    }
+
+    #[test]
+    fn decide_leaves_an_already_decided_row_alone() {
+        let mut store = InMemoryPendingExecutionStore::default();
+        let entry = store
+            .create_pending(&sample_plan(), None)
+            .expect("create should succeed");
+        store
+            .decide(entry.id, ApprovalDecision::Reject, Some("first reason"))
+            .expect("decide should succeed")
+            .expect("should find the entry");
+
+        let second = store
+            .decide(entry.id, ApprovalDecision::Approve, None)
+            .expect("decide should succeed");
+
+        assert!(second.is_none(), "a decided row must not change again");
+        let stored = store
+            .get_execution(entry.id)
+            .expect("get_execution should succeed")
+            .expect("the row is kept");
+        assert_eq!(stored.status, PendingStatus::Rejected);
+        assert_eq!(stored.rejection_reason.as_deref(), Some("first reason"));
+    }
+
+    #[test]
+    fn decide_leaves_an_expired_pending_row_alone() {
+        let mut store = InMemoryPendingExecutionStore::default();
+        let entry = store
+            .create_pending(&sample_plan(), Some(1_000i64))
+            .expect("create should succeed");
+
+        let result = store
+            .decide(entry.id, ApprovalDecision::Approve, None)
+            .expect("decide should succeed");
+
+        assert!(result.is_none(), "an expired row must not change");
+        let stored = store
+            .get_execution(entry.id)
+            .expect("get_execution should succeed")
+            .expect("the row is kept until purge");
+        assert_eq!(stored.status, PendingStatus::Pending);
     }
 
     #[test]
@@ -343,8 +546,8 @@ mod tests {
             .expect("create should succeed");
 
         store
-            .update_status(entry.id, PendingStatus::Approved)
-            .expect("update should succeed");
+            .decide(entry.id, ApprovalDecision::Approve, None)
+            .expect("decide should succeed");
 
         let result = store.get_pending(entry.id).expect("get should not error");
         assert!(
@@ -360,8 +563,8 @@ mod tests {
             .create_pending(&sample_plan(), None)
             .expect("create should succeed");
         store
-            .update_status(entry.id, PendingStatus::Approved)
-            .expect("update should succeed");
+            .decide(entry.id, ApprovalDecision::Approve, None)
+            .expect("decide should succeed");
 
         let consumed = store
             .consume_approved(&sample_plan())
@@ -389,8 +592,8 @@ mod tests {
             .create_pending(&sample_plan(), None)
             .expect("create should succeed");
         store
-            .update_status(rejected.id, PendingStatus::Rejected)
-            .expect("update should succeed");
+            .decide(rejected.id, ApprovalDecision::Reject, None)
+            .expect("decide should succeed");
 
         let mut other_payload = sample_plan();
         other_payload.payload = serde_json::json!({"query": "drop table users"});
@@ -398,8 +601,8 @@ mod tests {
             .create_pending(&other_payload, None)
             .expect("create should succeed");
         store
-            .update_status(approved_other.id, PendingStatus::Approved)
-            .expect("update should succeed");
+            .decide(approved_other.id, ApprovalDecision::Approve, None)
+            .expect("decide should succeed");
 
         assert!(
             store
@@ -414,11 +617,18 @@ mod tests {
         let mut store = InMemoryPendingExecutionStore::default();
 
         let expired = store
-            .create_pending(&sample_plan(), Some(1_000i64))
+            .create_pending(&sample_plan(), None)
             .expect("create should succeed");
         store
-            .update_status(expired.id, PendingStatus::Approved)
-            .expect("update should succeed");
+            .decide(expired.id, ApprovalDecision::Approve, None)
+            .expect("decide should succeed")
+            .expect("the row is pending");
+        let expired_entry = store
+            .entries
+            .iter_mut()
+            .find(|entry| entry.id == expired.id)
+            .expect("the approved row exists");
+        expired_entry.expires_at = Some(1_000i64);
         assert!(
             store
                 .consume_approved(&sample_plan())
@@ -433,8 +643,8 @@ mod tests {
             .create_pending(&escalated, None)
             .expect("create should succeed");
         store
-            .update_status(approved.id, PendingStatus::Approved)
-            .expect("update should succeed");
+            .decide(approved.id, ApprovalDecision::Approve, None)
+            .expect("decide should succeed");
 
         let consumed = store
             .consume_approved(&sample_plan())
@@ -443,27 +653,144 @@ mod tests {
         assert_eq!(consumed.id, approved.id);
     }
 
+    fn scripted_clock(times: Vec<i64>) -> impl FnMut() -> i64 {
+        let mut times = times.into_iter();
+        move || {
+            times
+                .next()
+                .expect("the store read the clock more often than the test scripted")
+        }
+    }
+
+    #[test]
+    fn consume_approved_rejects_an_approval_that_expires_after_the_read() {
+        let mut store = InMemoryPendingExecutionStore::default();
+        let entry = store
+            .create_pending(&sample_plan(), None)
+            .expect("create should succeed");
+        store
+            .decide(entry.id, ApprovalDecision::Approve, None)
+            .expect("decide should succeed");
+        store
+            .entries
+            .iter_mut()
+            .find(|stored| stored.id == entry.id)
+            .expect("the approved row exists")
+            .expires_at = Some(2_000);
+
+        let consumed = store
+            .consume_approved_with_clock(&sample_plan(), scripted_clock(vec![1_000, 2_000]))
+            .expect("consume should succeed");
+
+        assert!(
+            consumed.is_none(),
+            "an approval that expired between the read and the write must not be consumed"
+        );
+        let stored = store
+            .get_execution(entry.id)
+            .expect("get_execution should succeed")
+            .expect("the row is kept");
+        assert_eq!(stored.status, PendingStatus::Approved);
+    }
+
+    #[test]
+    fn consume_approved_uses_a_later_match_when_the_oldest_expires_after_the_read() {
+        let mut store = InMemoryPendingExecutionStore::default();
+        let oldest = store
+            .create_pending(&sample_plan(), None)
+            .expect("create should succeed");
+        let later = store
+            .create_pending(&sample_plan(), None)
+            .expect("create should succeed");
+        for id in [oldest.id, later.id] {
+            store
+                .decide(id, ApprovalDecision::Approve, None)
+                .expect("decide should succeed");
+        }
+        for entry in &mut store.entries {
+            match entry.id {
+                id if id == oldest.id => {
+                    entry.created_at = 1;
+                    entry.expires_at = Some(2_000);
+                }
+                id if id == later.id => entry.created_at = 2,
+                _ => {}
+            }
+        }
+
+        let consumed = store
+            .consume_approved_with_clock(&sample_plan(), scripted_clock(vec![1_000, 2_000, 2_000]))
+            .expect("consume should succeed")
+            .expect("the later still-valid approval should be consumed");
+
+        assert_eq!(consumed.id, later.id);
+        assert_eq!(consumed.status, PendingStatus::Consumed);
+        let stored = store
+            .get_execution(oldest.id)
+            .expect("get_execution should succeed")
+            .expect("the row is kept");
+        assert_eq!(stored.status, PendingStatus::Approved);
+    }
+
+    #[test]
+    fn decide_atomic_rejects_an_entry_that_expires_during_the_audit_write() {
+        let mut store = InMemoryPendingExecutionStore::default();
+        let entry = store
+            .create_pending(&sample_plan(), Some(2_000))
+            .expect("create should succeed");
+
+        let mut callback_ran = false;
+        let result = store
+            .decide_atomic_with_clock(
+                entry.id,
+                ApprovalDecision::Approve,
+                None,
+                &mut |_| {
+                    callback_ran = true;
+                    Ok(())
+                },
+                scripted_clock(vec![1_000, 2_000]),
+            )
+            .expect("decide_atomic should not error");
+
+        assert!(callback_ran, "the audit callback runs before the write");
+        assert!(
+            result.is_none(),
+            "an entry that expires while its audit row is written must not be decided"
+        );
+        let stored = store
+            .get_execution(entry.id)
+            .expect("get_execution should succeed")
+            .expect("the row is kept");
+        assert_eq!(stored.status, PendingStatus::Pending);
+    }
+
     #[test]
     fn purge_keeps_live_approvals_and_drops_finished_entries() {
         let mut store = InMemoryPendingExecutionStore::default();
-        let approved = store
-            .create_pending(&sample_plan(), None)
-            .expect("create should succeed");
-        store
-            .update_status(approved.id, PendingStatus::Approved)
-            .expect("update should succeed");
-        let rejected = store
-            .create_pending(&sample_plan(), None)
-            .expect("create should succeed");
-        store
-            .update_status(rejected.id, PendingStatus::Rejected)
-            .expect("update should succeed");
         let consumed = store
             .create_pending(&sample_plan(), None)
             .expect("create should succeed");
         store
-            .update_status(consumed.id, PendingStatus::Consumed)
-            .expect("update should succeed");
+            .decide(consumed.id, ApprovalDecision::Approve, None)
+            .expect("decide should succeed")
+            .expect("the row is pending");
+        store
+            .consume_approved(&sample_plan())
+            .expect("consume should succeed")
+            .expect("the approved row matches");
+        let approved = store
+            .create_pending(&sample_plan(), None)
+            .expect("create should succeed");
+        store
+            .decide(approved.id, ApprovalDecision::Approve, None)
+            .expect("decide should succeed");
+        let rejected = store
+            .create_pending(&sample_plan(), None)
+            .expect("create should succeed");
+        store
+            .decide(rejected.id, ApprovalDecision::Reject, None)
+            .expect("decide should succeed");
 
         let purged = store
             .purge_terminal_and_expired(now_epoch_ms_for_tests())

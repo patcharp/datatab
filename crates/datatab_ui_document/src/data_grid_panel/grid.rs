@@ -1,5 +1,22 @@
 use super::*;
 
+/// Table events that change data or the page, which a running save owns.
+fn data_table_event_changes_data_or_page(event: &DataTableEvent) -> bool {
+    matches!(
+        event,
+        DataTableEvent::SortChanged(_)
+            | DataTableEvent::SaveRowRequested(_)
+            | DataTableEvent::DeleteRowRequested(_)
+            | DataTableEvent::AddRowRequested(_)
+            | DataTableEvent::DuplicateRowRequested(_)
+            | DataTableEvent::SetNullRequested { .. }
+            | DataTableEvent::ModalEditRequested { .. }
+            | DataTableEvent::CommitInsertRequested(_)
+            | DataTableEvent::CommitDeleteRequested(_)
+            | DataTableEvent::SaveAllRequested { .. }
+    )
+}
+
 impl DataGridPanel {
     /// Collects all cell values for `visual_row` from the current result.
     ///
@@ -160,6 +177,27 @@ impl DataGridPanel {
         let keep_edits = std::mem::take(&mut self.grid_table.keep_edits_on_reload)
             && reload != TableReload::NewColumns;
 
+        // The reloaded page can hold another set of columns than the model the
+        // edits were staged on. Take them before the model is built, so a
+        // document grid can keep a column the page dropped while it still
+        // holds an unsent value. Every other grid keeps matching by index.
+        let columns_by_name = self.source.is_collection() && self.is_document_collection(cx);
+        let carried_edits = if keep_edits {
+            self.grid_table.table_state.as_ref().map(|state| {
+                let state = state.read(cx);
+                if columns_by_name {
+                    state.snapshot_pending_edits_matching_columns()
+                } else {
+                    state.snapshot_pending_edits()
+                }
+            })
+        } else {
+            None
+        };
+        if let Some(edits) = &carried_edits {
+            self.keep_pending_edit_columns(edits);
+        }
+
         // For collections, update pk_columns from result metadata (is_primary_key flag)
         // This allows DynamoDB and other drivers to use their actual primary keys
         // instead of hardcoded "_id"
@@ -298,8 +336,6 @@ impl DataGridPanel {
             // and the record-mode flag survive it. Only the state that
             // addresses the rows being replaced is rebuilt here.
             let dropped_rows = table_state.update(cx, |state, cx| {
-                let carried_edits = keep_edits.then(|| state.snapshot_pending_edits());
-
                 // `initial_sort` describes the sort the incoming rows carry,
                 // so an absent one means "unsorted": leaving the previous sort
                 // in place would light up a header arrow the new rows do not
@@ -380,6 +416,11 @@ impl DataGridPanel {
 
         let subscription =
             cx.subscribe(&table_state, |this, _state, event: &DataTableEvent, cx| {
+                if this.document_save_running(cx) && data_table_event_changes_data_or_page(event) {
+                    // One gate: a save owns the grid until its reload lands.
+                    return;
+                }
+
                 match event {
                     DataTableEvent::SortChanged(sort) => match sort {
                         Some(sort_state) => {
@@ -512,6 +553,9 @@ impl DataGridPanel {
                         pending_inserts,
                         dirty_rows,
                     } => {
+                        // A save that starts straight at the row steps has
+                        // nothing landed yet.
+                        this.batch_landed_write = false;
                         this.handle_save_all(
                             pending_deletes.clone(),
                             pending_inserts.clone(),
@@ -564,8 +608,21 @@ impl DataGridPanel {
 
     /// Short summary of pending edits for the dirty-dot tooltip.
     ///
-    /// Returns `None` when no changes are staged.
+    /// Returns `None` when no changes are staged. A document write still in
+    /// flight counts as pending work, so closing it asks first.
     pub fn change_summary(&self, cx: &App) -> Option<String> {
+        if self.document_commit_running() {
+            return Some(datatab_i18n::t!("document.collection.commit.saving"));
+        }
+
+        // The JSON view keeps its edits in the editor text, not in the grid's
+        // edit buffer, so the close gate has to read them here too (#755).
+        if self.view_config.mode == crate::DataViewMode::Json
+            && let Some(summary) = self.json_draft_summary()
+        {
+            return Some(summary);
+        }
+
         let (inserts, updates, deletes) = self.pending_edit_counts(cx);
 
         crate::labels::pending_edits_summary(inserts, updates, deletes)

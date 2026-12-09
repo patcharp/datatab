@@ -130,6 +130,8 @@ impl AppAccessManager {
         Ok(AccessHandle::tunnel(local_port, Box::new(tunnel)))
     }
 
+    // The access manager trait fixes the error type for every provider.
+    #[allow(clippy::result_large_err)]
     async fn open_managed(
         &self,
         provider: &str,

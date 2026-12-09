@@ -174,6 +174,11 @@ enum ModalHeight {
     Fixed(Pixels),
     Max(Pixels),
     Fraction(f32),
+    /// A fraction of the containing area, capped at a preferred height.
+    FractionMax {
+        fraction: f32,
+        max: Pixels,
+    },
 }
 
 /// Vertical placement of the card inside the backdrop.
@@ -181,6 +186,9 @@ enum ModalHeight {
 enum ModalPlacement {
     Centered,
     Top(Pixels),
+    /// Anchored below the top, but the space above the card shrinks first
+    /// when the backdrop cannot hold both it and the card.
+    TopShrink(Pixels),
 }
 
 /// The modal dialog of the design system.
@@ -219,6 +227,10 @@ pub struct Modal {
     icon_color: Option<Hsla>,
     variant: ModalVariant,
     width: AbsoluteLength,
+    /// Width as a fraction of the containing backdrop, when set.
+    width_fraction: Option<f32>,
+    /// Preferred cap on a fraction width.
+    max_width: Option<Pixels>,
     height: ModalHeight,
     placement: ModalPlacement,
     header_extra: Option<AnyElement>,
@@ -236,6 +248,8 @@ pub struct Modal {
     fill: Option<Hsla>,
     border: Option<Hsla>,
     show_header: bool,
+    /// Panel chrome below the card that the card must not cover.
+    bottom_inset: Option<Pixels>,
     key_scroll: Option<ScrollHandle>,
 }
 
@@ -248,6 +262,8 @@ impl Modal {
             icon_color: None,
             variant: ModalVariant::Default,
             width: ModalMetrics::WIDTH.into(),
+            width_fraction: None,
+            max_width: None,
             height: ModalHeight::Auto,
             placement: ModalPlacement::Centered,
             header_extra: None,
@@ -265,6 +281,7 @@ impl Modal {
             fill: None,
             border: None,
             show_header: true,
+            bottom_inset: None,
             key_scroll: None,
         }
     }
@@ -299,6 +316,18 @@ impl Modal {
     /// Card width (default: `ModalMetrics::WIDTH`), capped at 95% of the viewport.
     pub fn width(mut self, width: impl Into<AbsoluteLength>) -> Self {
         self.width = width.into();
+        self.width_fraction = None;
+        self
+    }
+
+    /// Size the card as a fraction of the containing backdrop, capped at
+    /// `max` so a tall or wide window keeps the preferred card size.
+    ///
+    /// Use this instead of [`Modal::width`] when the backdrop is a panel
+    /// rather than the whole window.
+    pub fn width_fraction_max(mut self, fraction: f32, max: Pixels) -> Self {
+        self.width_fraction = Some(fraction);
+        self.max_width = Some(max);
         self
     }
 
@@ -318,10 +347,34 @@ impl Modal {
         self
     }
 
+    /// Size the card as a fraction of the containing backdrop, capped at
+    /// `max` so a tall window keeps the preferred card height. Use this when
+    /// the backdrop is a panel rather than the whole window.
+    pub fn height_fraction_max(mut self, fraction: f32, max: Pixels) -> Self {
+        self.height = ModalHeight::FractionMax { fraction, max };
+        self
+    }
+
     /// Anchor the card `offset` below the top of the backdrop instead of
     /// centering it.
     pub fn top_offset(mut self, offset: Pixels) -> Self {
         self.placement = ModalPlacement::Top(offset);
+        self
+    }
+
+    /// Anchor the card up to `offset` below the top of the backdrop, but give
+    /// that space above it up first when the backdrop is too short for both.
+    /// The card keeps its size until the space above it has gone.
+    pub fn top_offset_shrink(mut self, offset: Pixels) -> Self {
+        self.placement = ModalPlacement::TopShrink(offset);
+        self
+    }
+
+    /// Keep `inset` at the bottom of the backdrop clear, for panel chrome the
+    /// card sits above (a panel footer, say). The card's relative height is
+    /// measured against the remaining area.
+    pub fn bottom_inset(mut self, inset: Pixels) -> Self {
+        self.bottom_inset = Some(inset);
         self
     }
 
@@ -634,8 +687,6 @@ impl RenderOnce for Modal {
 
         let mut card = div()
             .relative()
-            .w(self.width)
-            .max_w(viewport.width * MAX_VIEWPORT_WIDTH)
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -644,11 +695,25 @@ impl RenderOnce for Modal {
             .when(self.show_header, |card| card.child(header))
             .children(self.children);
 
+        card = match self.width_fraction {
+            Some(fraction) => card.w(gpui::relative(fraction)),
+            None => card.w(self.width),
+        };
+
+        card = card.max_w(viewport.width * MAX_VIEWPORT_WIDTH);
+
+        if let Some(max_width) = self.max_width {
+            card = card.max_w(max_width);
+        }
+
         card = match self.height {
             ModalHeight::Auto => card.max_h(viewport.height * MAX_VIEWPORT_HEIGHT),
             ModalHeight::Fixed(height) => card.h(height),
             ModalHeight::Max(height) => card.max_h(height),
             ModalHeight::Fraction(fraction) => card.h(gpui::relative(fraction)),
+            ModalHeight::FractionMax { fraction, max } => {
+                card.h(gpui::relative(fraction)).max_h(max)
+            }
         };
 
         // `flex_1` lets the body take its content height and shrink to scroll
@@ -714,10 +779,19 @@ impl RenderOnce for Modal {
                 }
             });
 
+        let mut top_spacer = None;
         backdrop = match self.placement {
             ModalPlacement::Centered => backdrop.items_center(),
             ModalPlacement::Top(offset) => backdrop.items_start().pt(offset),
+            ModalPlacement::TopShrink(offset) => {
+                top_spacer = Some(div().h(offset).flex_shrink(1.0));
+                backdrop.flex_col().items_center().justify_start()
+            }
         };
+
+        if let Some(inset) = self.bottom_inset {
+            backdrop = backdrop.pb(inset);
+        }
 
         // The keymap binds Escape, Enter and the scroll keys in the `Modal`
         // key context. The backdrop sits below the window root, so these
@@ -741,7 +815,10 @@ impl RenderOnce for Modal {
             });
         }
 
-        let backdrop = backdrop.child(card);
+        let backdrop = match top_spacer {
+            Some(spacer) => backdrop.child(spacer).child(card.flex_shrink_0()),
+            None => backdrop.child(card),
+        };
 
         // The trap tracks the modal's focus handle and keeps Tab and Shift+Tab
         // cycling inside the modal, so they never reach the view behind it.

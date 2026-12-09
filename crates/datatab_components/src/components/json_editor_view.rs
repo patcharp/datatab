@@ -205,6 +205,7 @@ impl JsonEditorView {
 
         let footer = div()
             .flex()
+            .flex_wrap()
             .flex_shrink_0()
             .items_center()
             .justify_end()

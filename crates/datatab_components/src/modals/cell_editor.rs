@@ -75,6 +75,14 @@ impl CellEditorModal {
         self.visible
     }
 
+    /// Whether the dialog is open with text that differs from what it opened
+    /// with: a value its own Save hands over, and a grid's Save commits before
+    /// it writes (#790).
+    pub fn has_unsaved_input(&self, cx: &App) -> bool {
+        let value = self.input.read(cx).value().to_string();
+        self.visible && value != self.opened_value
+    }
+
     /// Opens the editor on a cell. `column` is the column's name and type,
     /// shown in the title ("Edit properties (jsonb)").
     #[allow(clippy::too_many_arguments)]

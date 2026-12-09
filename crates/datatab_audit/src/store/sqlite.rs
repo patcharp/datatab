@@ -12,7 +12,7 @@ use datatab_storage::migrations::aud_schema;
 use datatab_storage::repositories::audit::AuditEventDto;
 use datatab_storage::{
     AppendAuditEventExtended, AuditAggregateParams, AuditQueryFilter as StorageAuditQueryFilter,
-    AuditRepository, error::RepositoryError,
+    AuditRepository, OwnedAuditEventExtended, error::RepositoryError,
 };
 use rusqlite::Connection;
 
@@ -128,6 +128,28 @@ impl SqliteAuditStore {
         Ok(Self { repo, path })
     }
 
+    /// Wraps an existing repository, whose connection the caller shares with
+    /// the pending execution store and the decision writer.
+    pub fn from_repository(repo: AuditRepository, path: PathBuf) -> Self {
+        Self { repo, path }
+    }
+
+    /// Creates a private in-memory store, used by the app's degraded audit
+    /// startup where no file may be touched.
+    pub fn in_memory() -> Result<Self, AuditError> {
+        let conn = Connection::open_in_memory()?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(AuditError::Sqlite)?;
+        aud_schema::create_aud_audit_events(&conn, false)?;
+
+        let repo = AuditRepository::new(Arc::new(Mutex::new(conn)));
+
+        Ok(Self {
+            repo,
+            path: PathBuf::from(":memory:"),
+        })
+    }
+
     /// Returns the database path.
     pub fn path(&self) -> &Path {
         &self.path
@@ -208,49 +230,24 @@ impl SqliteAuditStore {
     /// This is the primary method for recording events from service layers.
     /// The event is validated and stored with the full RF-050/RF-051 schema.
     pub fn record(&self, event: EventRecord) -> Result<EventRecord, AuditError> {
-        let legacy_tool_id = Self::projected_legacy_tool_id(&event);
-        let legacy_decision = Self::projected_legacy_decision(&event);
+        let extended = OwnedAuditEventExtended::from_event(&event);
+        self.record_prepared(event, extended)
+    }
 
-        // Build the extended event for storage
-        let extended_event = AppendAuditEventExtended {
-            actor_id: event.actor_id.as_deref().unwrap_or("system"),
-            tool_id: &legacy_tool_id,
-            decision: &legacy_decision,
-            reason: event
-                .error_message
-                .as_deref()
-                .filter(|_| event.action == "mcp_reject_execution"),
-            profile_id: None,
-            classification: None,
-            duration_ms: event.duration_ms,
-            created_at_epoch_ms: event.ts_ms,
-            level: Some(event.level.as_str()),
-            category: Some(event.category.as_str()),
-            action: Some(&event.action),
-            outcome: Some(event.outcome.as_str()),
-            actor_type: Some(event.actor_type.as_str()),
-            source_id: Some(event.source_id.as_str()),
-            summary: Some(&event.summary),
-            connection_id: event.connection_id.as_deref(),
-            database_name: event.database_name.as_deref(),
-            driver_id: event.driver_id.as_deref(),
-            object_type: event.object_type.as_deref(),
-            object_id: event.object_id.as_deref(),
-            details_json: event.details_json.as_deref(),
-            error_code: event.error_code.as_deref(),
-            error_message: event.error_message.as_deref(),
-            session_id: event.session_id.as_deref(),
-            correlation_id: event.correlation_id.as_deref(),
-        };
-
-        let dto = self
+    /// Inserts an event that `AuditService` already validated, redacted,
+    /// fingerprinted and projected, and returns it with the assigned id.
+    pub(crate) fn record_prepared(
+        &self,
+        event: EventRecord,
+        extended_event: OwnedAuditEventExtended,
+    ) -> Result<EventRecord, AuditError> {
+        let id = self
             .repo
-            .append_extended(extended_event)
+            .append_extended_owned(extended_event)
             .map_err(to_audit_error)?;
 
-        // Return the event with the assigned ID
         let mut result = event;
-        result.id = Some(dto.id);
+        result.id = Some(id);
         Ok(result)
     }
 
@@ -424,6 +421,18 @@ mod tests {
         };
 
         store.record(event).expect("record should succeed");
+    }
+
+    #[test]
+    fn in_memory_store_records_an_event() {
+        let store = SqliteAuditStore::in_memory().expect("in-memory store should open");
+
+        insert_event_in_store(&store, 1_000, Some("query"), Some("success"), Some("info"));
+
+        let events = store
+            .query_extended(&AuditQueryFilter::default())
+            .expect("query should succeed");
+        assert_eq!(events.len(), 1);
     }
 
     #[test]

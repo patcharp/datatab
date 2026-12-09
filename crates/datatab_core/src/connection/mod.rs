@@ -10,6 +10,7 @@ pub mod profile_manager;
 pub(crate) mod proxy;
 pub mod proxy_manager;
 pub(crate) mod root_section;
+pub mod ssh_refusal;
 pub mod ssh_tunnel_manager;
 pub(crate) mod tree;
 pub mod tree_manager;

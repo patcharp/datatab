@@ -1,7 +1,8 @@
 use crate::tokens::SettingsMetrics;
+use datatab_app::keymap::Command;
 use datatab_components::components::tree_nav::FlatRow;
 use datatab_components::composites::{Island, ListRow};
-use datatab_components::controls::{Button, Input};
+use datatab_components::controls::{Button, Dropdown, Input};
 use datatab_components::primitives::{Chamfer, ChamferRing, Icon, Kbd, Text};
 use datatab_components::tokens::{ChamferCut, ChromeColors, Fields, IslandMetrics};
 use datatab_ui_base::keymap::{RunCommand, run_command};
@@ -9,16 +10,38 @@ use datatab_ui_base::platform;
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::ActiveTheme;
-use gpui_component::dialog::{Dialog, DialogButtonProps};
 use gpui_component::scroll::ScrollableElement;
 
 use super::{
-    SETTINGS_SIDEBAR_GRIP_WIDTH, SETTINGS_SIDEBAR_MAX_WIDTH, SETTINGS_SIDEBAR_MIN_WIDTH,
-    SettingsCoordinator, SettingsFocus, layout,
+    ActiveSettingsSection, SETTINGS_SIDEBAR_GRIP_WIDTH, SETTINGS_SIDEBAR_MAX_WIDTH,
+    SETTINGS_SIDEBAR_MIN_WIDTH, SettingsCoordinator, SettingsFocus, layout,
 };
 
 impl SettingsCoordinator {
-    fn section_display_name(section: super::SettingsSectionId) -> String {
+    fn handle_general_dropdown_tab(
+        &mut self,
+        command: Command,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let forward = match command {
+            Command::CycleFocusForward => true,
+            Command::CycleFocusBackward => false,
+            _ => return false,
+        };
+        let ActiveSettingsSection::General(section) = &self.active_section_entity else {
+            return false;
+        };
+        if self.confirmation_blocks_keys(cx) {
+            return false;
+        }
+
+        section.update(cx, |section, cx| {
+            section.accept_open_dropdown_on_tab(forward, &self.focus_handle, window, cx)
+        })
+    }
+
+    pub(super) fn section_display_name(section: super::SettingsSectionId) -> String {
         match section {
             super::SettingsSectionId::General => datatab_i18n::t!("settings.nav.general"),
             super::SettingsSectionId::Audit => datatab_i18n::t!("settings.nav.audit"),
@@ -221,11 +244,13 @@ impl Render for SettingsCoordinator {
             self.sidebar_width = super::scaled_default_sidebar_width(cx);
         }
 
-        if self.pending_focus_return {
-            self.pending_focus_return = false;
+        let confirmation = self.render_confirmation(window, cx);
+        // Focusing the dialog can blur a section input. Its usual focus
+        // return would move focus behind the dialog.
+        if std::mem::take(&mut self.pending_focus_return) && confirmation.is_none() {
             self.focus_area = SettingsFocus::Content;
             self.active_section_entity.focus_in(window, cx);
-            self.focus_handle.focus(window, cx);
+            Dropdown::focus_after_input_blur(&self.focus_handle, window, cx);
         }
 
         // A section asked to open a portability overlay; do it here where a
@@ -246,10 +271,16 @@ impl Render for SettingsCoordinator {
 
         let _ = self.app_state.read(cx);
 
+        let settings_for_close = cx.entity().downgrade();
+        let close_settings: platform::TitleBarHandler = Box::new(move |window, cx| {
+            let _ = settings_for_close.update(cx, |settings, cx| settings.try_close(window, cx));
+        });
+
         let csd_title_bar = platform::render_shell_title_bar(
             window,
             cx,
             &datatab_i18n::t!("connection_manager.tab.settings"),
+            Some(close_settings),
         );
 
         let has_title_row = csd_title_bar.is_some();
@@ -262,7 +293,19 @@ impl Render for SettingsCoordinator {
             .flex()
             .flex_col()
             .track_focus(&self.focus_handle)
-            .key_context(self.root_key_context())
+            // Settings' form navigation binds Tab too. Leave it to Root's
+            // focus trap while the confirmation owns the keyboard.
+            .when(confirmation.is_none(), |root| {
+                root.key_context(self.root_key_context())
+            })
+            .capture_action(cx.listener(|this, action: &RunCommand, window, cx| {
+                // General accepts the highlight before the dropdown handles focus traversal.
+                if run_command(action)
+                    .is_some_and(|command| this.handle_general_dropdown_tab(command, window, cx))
+                {
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(cx.listener(|this, action: &RunCommand, window, cx| {
                 let handled = run_command(action)
                     .is_some_and(|command| this.handle_command(command, window, cx));
@@ -290,46 +333,40 @@ impl Render for SettingsCoordinator {
                             .child(self.render_sidebar(window, cx)),
                     )
                     .child(self.render_sidebar_grip(cx))
-                    .child(Island::new().flex_1().min_w_0().h_full().child(
-                        layout::section_container(self.active_section_view.clone()).h_full(),
-                    )),
+                    .child(
+                        Island::new().flex_1().min_w_0().h_full().child(
+                            layout::section_container(self.active_section_view.clone())
+                                .h_full()
+                                // A click on a form control moves the keyboard to
+                                // the section, as Ctrl+L does. Without this the
+                                // navigation's j / k kept moving in the sidebar
+                                // after a pointer chose a control (#642).
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        if this.focus_area != SettingsFocus::Content {
+                                            this.focus_area = SettingsFocus::Content;
+                                            // The click also tells the page it has
+                                            // the keyboard, so its own keys and
+                                            // Escape work without Ctrl+L first
+                                            // (#642, #745).
+                                            this.active_section_entity.focus_in(window, cx);
+                                            cx.notify();
+                                        }
+                                    }),
+                                ),
+                        ),
+                    ),
             )
             // Settings status footer
             .child(self.render_settings_footer(window, cx))
-            .when_some(self.pending_section_confirm, |element, target_section| {
-                let confirm_entity = cx.entity().clone();
-                let cancel_entity = confirm_entity.clone();
-                let section_name = Self::section_display_name(target_section);
-
-                element.child(
-                    Dialog::new(cx)
-                        .title(datatab_i18n::t!("settings.discard.title"))
-                        .button_props(DialogButtonProps::default().show_cancel(true))
-                        .overlay_closable(false)
-                        .close_button(false)
-                        .on_ok(move |_, window, cx| {
-                            confirm_entity.update(cx, |this, cx| {
-                                this.confirm_section_transition(window, cx);
-                            });
-                            true
-                        })
-                        .on_cancel(move |_, _, cx| {
-                            cancel_entity.update(cx, |this, cx| {
-                                this.cancel_section_transition(cx);
-                            });
-                            true
-                        })
-                        .child(Text::body(crate::labels::settings_discard_body(
-                            &section_name,
-                        ))),
-                )
-            })
             .when(self.export_modal.read(cx).is_visible(), |root| {
                 root.child(self.export_modal.clone())
             })
             .when(self.import_visible, |root| {
                 root.child(self.import_panel.clone())
             })
+            .children(confirmation)
     }
 }
 
@@ -414,8 +451,8 @@ impl SettingsCoordinator {
                 Button::new("settings-close", datatab_i18n::t!("settings.action.close"))
                     .secondary()
                     .when_some(super::close_shortcut(), Button::kbd)
-                    .on_click(cx.listener(|this, _, window, _cx| {
-                        this.try_close(window);
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.try_close(window, cx);
                     })),
             )
             .when_some(section_actions, |footer, actions| footer.child(actions))
@@ -505,7 +542,12 @@ mod section_title_i18n_tests {
 
     #[test]
     fn discard_dialog_and_close_action_keys_resolve() {
-        for key in ["settings.discard.title", "settings.action.close"] {
+        for key in [
+            "settings.discard.title",
+            "settings.discard.body",
+            "settings.discard.close_body",
+            "settings.action.close",
+        ] {
             let value = datatab_i18n::t!(key, locale = "en");
 
             assert!(!value.is_empty(), "key {key} resolved empty");

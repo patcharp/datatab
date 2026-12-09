@@ -151,7 +151,10 @@ fn only_predicate(
 
 /// Leaves a text field of the rail: Escape closes a completion list first,
 /// then hands the keyboard back to the rail.
-fn leave_field(builder: &gpui::Entity<QueryBuilderPanel>, window: &mut VisualTestContext) {
+pub(crate) fn leave_field(
+    builder: &gpui::Entity<QueryBuilderPanel>,
+    window: &mut VisualTestContext,
+) {
     for _ in 0..2 {
         let on_rail = window.update(|window, cx| {
             builder
@@ -366,4 +369,224 @@ fn the_sql_preview_takes_vim_motions(cx: &mut TestAppContext) {
     });
     assert_eq!(text, before, "the preview is read-only");
     assert_eq!(cursor, 1, "l moved the cursor");
+}
+
+/// A builder text field focused by the pointer (a click, not Ctrl+L) must make
+/// the grid report the builder's key context, so the sidebar's letters do not
+/// run as shortcuts while the user types.
+#[gpui::test]
+fn a_pointer_focused_builder_field_reports_the_query_builder_context(cx: &mut TestAppContext) {
+    let (panel, window) = host_table_grid_with_rail(cx);
+    window.update(|window, cx| {
+        panel.update(cx, |panel, cx| panel.open_query_builder(window, cx));
+    });
+    window.run_until_parked();
+    let builder = sql_builder(&panel, window);
+    let limit = window
+        .update(|_, cx| builder.read(cx).limit_input_state.clone())
+        .expect("the builder draws its limit field");
+
+    window.update(|window, cx| {
+        window.activate_window();
+        limit.update(cx, |state, cx| state.focus(window, cx));
+    });
+    window.run_until_parked();
+
+    assert_eq!(
+        context(&panel, window),
+        ContextId::QueryBuilder,
+        "a builder field focused by the pointer keeps the builder's key context"
+    );
+}
+
+/// A click on a builder control moves the rail cursor onto it, so the next
+/// Down and Enter keep working the control the pointer chose instead of
+/// jumping back to the first row.
+#[gpui::test]
+fn clicking_a_filter_operator_puts_the_rail_cursor_on_it(cx: &mut TestAppContext) {
+    let (panel, window) = host_table_grid_with_rail(cx);
+    window.update(|window, cx| {
+        panel.update(cx, |panel, cx| panel.open_query_builder(window, cx));
+    });
+    window.run_until_parked();
+    let builder = sql_builder(&panel, window);
+
+    keys(window, "ctrl-l j a");
+    let predicate = only_predicate(&builder, window).expect("A adds a condition");
+    let row = format!("where-predicate-{}", predicate.node_id);
+    // The keyboard cursor starts nowhere, as after a pointer added the row.
+    window.update(|_, cx| builder.update(cx, |builder, _| builder.rail.reset()));
+    assert_eq!(cursor_row(&builder, window), None);
+
+    let selector = format!("qb-pred-cmp-dd-{}", predicate.node_id);
+    let trigger = window
+        .debug_bounds(selector.leak())
+        .expect("the condition draws its operator dropdown");
+    window.simulate_click(trigger.center(), gpui::Modifiers::none());
+    window.run_until_parked();
+
+    assert_eq!(
+        cursor_row(&builder, window).as_deref(),
+        Some(row.as_str()),
+        "the rail cursor follows the control the pointer clicked"
+    );
+}
+
+/// The "alias.column" entry of the Columns card is an `EditorState`, not an
+/// `InputState`; it must still put the grid in the builder's key context when
+/// the pointer focuses it, or its letters run grid shortcuts.
+#[gpui::test]
+fn a_pointer_focused_alias_column_field_reports_the_query_builder_context(cx: &mut TestAppContext) {
+    let (panel, window) = host_table_grid_with_rail(cx);
+    window.update(|window, cx| {
+        panel.update(cx, |panel, cx| panel.open_query_builder(window, cx));
+    });
+    window.run_until_parked();
+    let builder = sql_builder(&panel, window);
+    window.update(|_, cx| {
+        builder.update(cx, |builder, cx| {
+            builder.set_all_columns(false, cx);
+            builder.toggle_column_picker(cx);
+        });
+    });
+    window.run_until_parked();
+    let input = window
+        .update(|_, cx| builder.read(cx).add_column_input_state.clone())
+        .expect("the Columns card draws its alias.column entry");
+    window.update(|window, cx| {
+        window.activate_window();
+        input.update(cx, |state, cx| state.focus(window, cx));
+    });
+    window.run_until_parked();
+
+    let (focused, tracked) = window.update(|window, cx| {
+        use gpui::Focusable as _;
+        (
+            input.read(cx).focus_handle(cx).is_focused(window),
+            builder.read(cx).text_input_has_focus(),
+        )
+    });
+    assert!(focused, "the alias.column entry took the keyboard");
+    assert!(tracked, "the builder tracked the alias.column entry");
+    assert_eq!(
+        context(&panel, window),
+        ContextId::QueryBuilder,
+        "the alias.column entry keeps the builder's key context"
+    );
+}
+
+/// Closing the Columns picker hides its focused entry; the grid's keys must be
+/// back even though the input never sent a blur.
+#[gpui::test]
+fn closing_the_column_picker_gives_the_grid_keys_back(cx: &mut TestAppContext) {
+    let (panel, window) = host_table_grid_with_rail(cx);
+    window.update(|window, cx| {
+        panel.update(cx, |panel, cx| panel.open_query_builder(window, cx));
+    });
+    window.run_until_parked();
+    let builder = sql_builder(&panel, window);
+    window.update(|_, cx| {
+        builder.update(cx, |builder, cx| {
+            builder.set_all_columns(false, cx);
+            builder.toggle_column_picker(cx);
+        });
+    });
+    window.run_until_parked();
+    let input = window
+        .update(|_, cx| builder.read(cx).add_column_input_state.clone())
+        .expect("the Columns card draws its alias.column entry");
+    window.update(|window, cx| {
+        window.activate_window();
+        input.update(cx, |state, cx| state.focus(window, cx));
+    });
+    window.run_until_parked();
+    assert_eq!(context(&panel, window), ContextId::QueryBuilder);
+
+    window.update(|_, cx| {
+        builder.update(cx, |builder, cx| builder.toggle_column_picker(cx));
+    });
+    window.run_until_parked();
+
+    assert_eq!(
+        context(&panel, window),
+        ContextId::Results,
+        "a hidden field must not keep the builder's key context"
+    );
+}
+
+/// A mode switch hides the previous mode's fields; the grid's keys must be
+/// back even without a blur.
+#[gpui::test]
+fn switching_mode_gives_the_grid_keys_back(cx: &mut TestAppContext) {
+    use crate::query_builder::BuilderMode;
+
+    let (panel, window) = host_table_grid_with_rail(cx);
+    window.update(|window, cx| {
+        panel.update(cx, |panel, cx| panel.open_query_builder(window, cx));
+    });
+    window.run_until_parked();
+    let builder = sql_builder(&panel, window);
+    window.update(|_, cx| {
+        builder.update(cx, |builder, cx| {
+            builder.set_all_columns(false, cx);
+            builder.toggle_column_picker(cx);
+        });
+    });
+    window.run_until_parked();
+    let input = window
+        .update(|_, cx| builder.read(cx).add_column_input_state.clone())
+        .expect("the Columns card draws its alias.column entry");
+    window.update(|window, cx| {
+        window.activate_window();
+        input.update(cx, |state, cx| state.focus(window, cx));
+    });
+    window.run_until_parked();
+    assert_eq!(context(&panel, window), ContextId::QueryBuilder);
+
+    window.update(|_, cx| {
+        builder.update(cx, |builder, cx| {
+            builder.switch_builder_mode(BuilderMode::Update, cx)
+        });
+    });
+    window.run_until_parked();
+
+    assert_eq!(
+        context(&panel, window),
+        ContextId::Results,
+        "a mode switch must not leave the old mode's field owning the keys"
+    );
+}
+
+/// Turning on "all columns (*)" hides the Columns card's alias.column entry;
+/// the grid's keys must be back even though the input never sent a blur.
+#[gpui::test]
+fn turning_on_all_columns_gives_the_grid_keys_back(cx: &mut TestAppContext) {
+    let (panel, window) = host_table_grid_with_rail(cx);
+    window.update(|window, cx| {
+        panel.update(cx, |panel, cx| panel.open_query_builder(window, cx));
+    });
+    window.run_until_parked();
+    let builder = sql_builder(&panel, window);
+    let input = window
+        .update(|_, cx| builder.read(cx).add_column_input_state.clone())
+        .expect("the builder keeps its alias.column entry");
+    // Seed the remembered keyboard without a real focus, so no GPUI blur can
+    // clear it: this is the no-blur path the fix must cover.
+    window.update(|_, cx| {
+        builder.update(cx, |builder, _| {
+            builder.remember_input_focus_for_test(input.downgrade().into());
+        });
+    });
+    assert!(window.update(|_, cx| builder.read(cx).text_input_has_focus()));
+    assert_eq!(context(&panel, window), ContextId::QueryBuilder);
+
+    window.update(|_, cx| {
+        builder.update(cx, |builder, cx| builder.set_all_columns(true, cx));
+    });
+
+    assert_eq!(
+        context(&panel, window),
+        ContextId::Results,
+        "a hidden column entry must not keep the builder's key context"
+    );
 }

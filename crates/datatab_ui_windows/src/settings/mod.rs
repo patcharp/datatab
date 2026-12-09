@@ -1,6 +1,7 @@
 mod about_section;
 mod audit_section;
 mod auth_profiles_section;
+pub(crate) mod confirmation;
 mod drivers;
 mod drivers_section;
 mod form_nav;
@@ -56,7 +57,8 @@ use updates_section::UpdatesSection;
 
 pub use self::auth_profiles_section::SettingsLoginHandle;
 pub use self::open_window::{
-    SettingsEventForwarder, open_or_focus_settings, set_settings_event_forwarder,
+    QuitGuard, SettingsEventForwarder, guard_quit, open_or_focus_settings,
+    set_settings_event_forwarder,
 };
 pub use self::section_trait::{SettingsSection, SettingsSectionId};
 
@@ -314,6 +316,21 @@ impl ActiveSettingsSection {
         }
     }
 
+    /// A draft the section's `is_dirty` does not report, which leaving the
+    /// section would drop: switching sections or closing the window.
+    fn has_unsaved_close_draft(&self, cx: &App) -> bool {
+        match self {
+            Self::Audit(section) => section.read(cx).has_unsaved_field_draft(cx),
+            Self::AuthProfiles(section) => section.read(cx).has_unsaved_form_changes(cx),
+            Self::Keybindings(section) => section.read(cx).has_unsaved_draft(cx),
+            #[cfg(feature = "mcp")]
+            Self::McpRoles(section) | Self::McpPolicies(section) => {
+                section.read(cx).has_unsaved_form_draft(cx)
+            }
+            _ => false,
+        }
+    }
+
     fn render_footer_actions(
         &self,
         window: &mut Window,
@@ -482,6 +499,14 @@ pub struct SettingsCoordinator {
     active_section_entity: ActiveSettingsSection,
     active_section_view: AnyView,
     pending_section_confirm: Option<SettingsSectionId>,
+    /// Set when closing the window is waiting on the discard dialog.
+    pending_close_confirm: bool,
+    /// Set when the discard dialog asked by a quit: Discard then goes on
+    /// quitting instead of only closing the window.
+    pending_quit_close: bool,
+    /// The quit that Discard resumes. Called after the window is removed.
+    quit_discard: Option<QuitDiscardHandler>,
+    confirmation_focus: confirmation::ConfirmationFocus,
     pending_focus_return: bool,
     sidebar_width: Pixels,
     /// Set once the user drags the navigation; until then its width follows
@@ -504,6 +529,10 @@ pub struct SettingsCoordinator {
 }
 
 pub type SettingsWindow = SettingsCoordinator;
+
+/// What a quit does when its Settings discard dialog is answered with
+/// Discard, after the Settings window has closed.
+pub type QuitDiscardHandler = std::rc::Rc<dyn Fn(&mut App)>;
 
 pub struct DismissEvent;
 

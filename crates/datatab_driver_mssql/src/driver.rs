@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use datatab_core::QueryGenerator;
 use datatab_core::secrecy::{ExposeSecret, SecretString};
+use datatab_core::ssh_refusal::TUNNEL_NOT_OPENED;
 use datatab_core::{
     AddColumnRequest, AlterColumnRequest, CodeGenCapabilities, CodeGenerator, ColumnAssignment,
     ColumnInfo, ColumnMeta, Connection, ConnectionErrorFormatter, ConnectionExt, ConnectionProfile,
@@ -35,6 +36,8 @@ use tiberius::{AuthMethod, Client, Config, EncryptionLevel, SqlBrowser};
 use tokio::net::TcpStream;
 use tokio::runtime::{Builder, Runtime};
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
+
+mod uri_tunnel;
 
 type TiberiusClient = Client<Compat<TcpStream>>;
 
@@ -621,11 +624,21 @@ impl DbDriver for MssqlDriver {
         let config = extract_mssql_config(&profile.config)?;
         if config.use_uri {
             let uri = config.uri.as_deref().unwrap_or_default();
-            if uri.starts_with("sqlserver://") || uri.starts_with("mssql://") {
+            if uri_tunnel::is_url(uri) {
                 let parsed = split_mssql_uri(uri)
                     .map_err(|error| DbError::InvalidProfile(error.to_string()))?;
                 parse_uri_query_params(parsed.params)
                     .map_err(|error| DbError::InvalidProfile(error.to_string()))?;
+            }
+            if config.ssh_tunnel.is_some() || uri_tunnel::has_saved_ssh(profile) {
+                uri_tunnel::validate(uri)?;
+            } else if !uri_tunnel::is_url(uri)
+                && let Err(error) = uri_tunnel::parse_direct(uri)
+                && uri_tunnel::is_certificate_conflict(&error)
+            {
+                return Err(DbError::InvalidProfile(
+                    uri_tunnel::CERTIFICATE_CONFLICT.into(),
+                ));
             }
         } else {
             encryption_for(&config.ssl_mode)?;
@@ -646,7 +659,14 @@ impl DbDriver for MssqlDriver {
         let ssh_secret = ssh_secret.map(|value| value.expose_secret());
 
         if config.use_uri {
-            return self.connect_with_uri(config.uri.as_deref().unwrap_or(""), password);
+            let uri = config.uri.as_deref().unwrap_or_default();
+            if let Some(tunnel_config) = &config.ssh_tunnel {
+                return uri_tunnel::connect_via_ssh(uri, password, tunnel_config, ssh_secret);
+            }
+            if uri_tunnel::has_saved_ssh(profile) {
+                return Err(DbError::InvalidProfile(TUNNEL_NOT_OPENED.into()));
+            }
+            return self.connect_with_uri(uri, password);
         }
 
         if let Some(tunnel_config) = &config.ssh_tunnel {
@@ -1055,24 +1075,6 @@ fn build_runtime() -> Result<Runtime, DbError> {
         })
 }
 
-/// Short, non-reversible fingerprint of a password for diagnostic logs.
-///
-/// Uses SHA-256 with a fixed seed string and returns the leading 16 hex chars
-/// of the digest. The point is to let users compare two values for equality
-/// (e.g. "did the password reaching tiberius differ from what I typed?")
-/// without ever exposing the password itself.
-fn password_fingerprint(password: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(b"datatab-mssql-password-fingerprint:v1");
-    hasher.update(password.as_bytes());
-    let digest = hasher.finalize();
-    // SHA-256 always produces a 32-byte digest, so `get(..8)` is infallible —
-    // the `unwrap_or_default` is just to keep clippy's indexing_slicing lint
-    // happy without an `expect`.
-    hex::encode(digest.get(..8).unwrap_or_default())
-}
-
 async fn establish_tiberius(config: Config) -> Result<TiberiusClient, tiberius::error::Error> {
     // `connect_named` falls back to a direct `host:port` connect when no
     // instance is set, and performs a SQL Browser (UDP 1434) lookup when
@@ -1080,6 +1082,23 @@ async fn establish_tiberius(config: Config) -> Result<TiberiusClient, tiberius::
     let tcp = TcpStream::connect_named(&config).await?;
     tcp.set_nodelay(true)?;
     enable_tcp_keepalive(&tcp)?;
+    connect_tiberius(config, tcp).await
+}
+
+fn tiberius_login_config(mut config: Config) -> Config {
+    // Keep DataTab's existing wait and cancellation behavior. Leave the LOGIN7
+    // workstation field empty even if the connection string sets WorkstationID.
+    config.command_timeout(None);
+    config.handshake_timeout(None);
+    config.client_name("");
+    config
+}
+
+async fn connect_tiberius(
+    config: Config,
+    tcp: TcpStream,
+) -> Result<TiberiusClient, tiberius::error::Error> {
+    let config = tiberius_login_config(config);
     Client::connect(config, tcp.compat_write()).await
 }
 
@@ -1095,11 +1114,31 @@ fn enable_tcp_keepalive(tcp: &TcpStream) -> std::io::Result<()> {
     socket2::SockRef::from(tcp).set_tcp_keepalive(&keepalive)
 }
 
-/// Whether an error means the session's socket is gone, so the client can
-/// never be used again and the session has to be re-established.
+/// Whether the client must be dropped and the session re-established.
 fn is_transport_lost(error: &tiberius::error::Error) -> bool {
+    match error {
+        // Tiberius reports malformed UTF-16 metadata as I/O even when the socket is intact.
+        tiberius::error::Error::Io {
+            kind: std::io::ErrorKind::InvalidData,
+            message,
+        } if message == "Invalid UTF-16 data." => false,
+        // Tiberius returns the original I/O error when a write or stream
+        // drain poisons the client. Its private flag is only exposed on reuse.
+        tiberius::error::Error::Io { .. } => true,
+        tiberius::error::Error::Protocol(message) => {
+            message.as_ref()
+                == "connection was left in an inconsistent state by a cancelled write and can no longer be used; open a new connection"
+        }
+        tiberius::error::Error::Server(token) => is_kill_code(token.code()),
+        _ => false,
+    }
+}
+
+fn is_retryable_metadata_error(error: &tiberius::error::Error) -> bool {
     use std::io::ErrorKind;
 
+    // Keep the existing metadata retry policy. The additional poisoned-client
+    // cases recover on the next call because the current batch may have run.
     match error {
         tiberius::error::Error::Io { kind, .. } => matches!(
             kind,
@@ -1125,17 +1164,17 @@ enum ClientError {
 }
 
 /// Failure returned by [`MssqlConnection::with_client_checked`], preserving
-/// whether the call itself observed a lost transport.
+/// whether the caller may retry a metadata read after losing the transport.
 struct ClientCallError {
     error: DbError,
-    transport_lost: bool,
+    retry_metadata: bool,
 }
 
 impl From<DbError> for ClientCallError {
     fn from(error: DbError) -> Self {
         Self {
             error,
-            transport_lost: false,
+            retry_metadata: false,
         }
     }
 }
@@ -1195,41 +1234,20 @@ impl MssqlDriver {
         password: Option<&str>,
     ) -> Result<Box<dyn Connection>, DbError> {
         let uri = inject_password_into_mssql_uri(base_uri, password);
-        log::info!("Connecting to SQL Server via URI {}", sanitize_uri(&uri));
-        if let Some(pw) = password {
-            log::debug!(
-                "URI auth payload — password_chars: {}, password_bytes: {}, password_fingerprint: {}",
-                pw.chars().count(),
-                pw.len(),
-                password_fingerprint(pw),
-            );
-        }
+        log_mssql_uri_connecting(&uri);
 
-        // Prefer our own URL parser when the URI looks like one
-        // (`sqlserver://` / `mssql://`). Tiberius's ADO parser is too
-        // permissive: it accepts our URL as a single key=value pair
-        // (key=`sqlserver://user:<password>@host:port/?instance`, value=`NAME`) and
-        // returns a Config with empty host/auth that then dials a
-        // default `localhost:1433`. ADO/JDBC parsers stay available for
-        // genuine `Server=…;` / `jdbc:sqlserver://…` connection strings.
-        let is_mssql_url = uri.starts_with("sqlserver://") || uri.starts_with("mssql://");
-        let config = if is_mssql_url {
-            parse_mssql_url(&uri).map_err(|e| format_mssql_uri_error(&e, base_uri))?
-        } else {
-            let mut config = Config::from_ado_string(&uri)
-                .or_else(|_| Config::from_jdbc_string(&uri))
-                .map_err(|e| format_mssql_uri_error(&e, base_uri))?;
-
-            // tiberius parses `Application Name=` / `ApplicationName=` out of
-            // the raw string but exposes no getter on `Config`, so we scan
-            // the same raw string ourselves to decide whether the caller
-            // already set one before applying our default.
-            if !ado_sets_application_name(&uri) {
-                config.application_name(datatab_core::client_identity());
+        let config = uri_tunnel::parse_direct(&uri).map_err(|error| {
+            if uri_tunnel::is_url(&uri) {
+                format_mssql_uri_error(&error, base_uri)
+            } else if uri_tunnel::is_certificate_conflict(&error) {
+                DbError::InvalidProfile(uri_tunnel::CERTIFICATE_CONFLICT.into())
+            } else {
+                // The parser can quote parts of a connection string in its error.
+                let message = "Invalid SQL Server connection string";
+                log::error!("SQL Server URI connection failed: {message}");
+                DbError::connection_failed(message)
             }
-
-            config
-        };
+        })?;
 
         let reconnect_config = config.clone();
         let runtime = build_runtime()?;
@@ -1284,13 +1302,6 @@ impl MssqlDriver {
         );
 
         let resolved_password = password.unwrap_or("");
-        log::debug!(
-            "Auth payload — user_len: {}, password_chars: {}, password_bytes: {}, password_fingerprint: {}",
-            config.user.chars().count(),
-            resolved_password.chars().count(),
-            resolved_password.len(),
-            password_fingerprint(resolved_password),
-        );
 
         let tiberius_config = build_tiberius_config(&MssqlConnectParams {
             host: &config.host,
@@ -1595,7 +1606,7 @@ impl QueryCancelHandle for MssqlCancelHandle {
             tokio::time::timeout(deadline, async move {
                 let tcp = TcpStream::connect_named(&config).await?;
                 tcp.set_nodelay(true)?;
-                let mut killer = Client::connect(config, tcp.compat_write()).await?;
+                let mut killer = connect_tiberius(config, tcp).await?;
                 if !self.session_is_current(incarnation) {
                     return Ok(false);
                 }
@@ -1941,7 +1952,7 @@ impl MssqlConnection {
                 error: DbError::ConnectionFailed(
                     "SQL Server connection has been closed".to_string().into(),
                 ),
-                transport_lost: self.poisoned.load(Ordering::SeqCst),
+                retry_metadata: self.poisoned.load(Ordering::SeqCst),
             });
         };
 
@@ -1967,7 +1978,7 @@ impl MssqlConnection {
                 }
                 Err(ClientCallError {
                     error: format_mssql_query_error(&error),
-                    transport_lost,
+                    retry_metadata: is_retryable_metadata_error(&error),
                 })
             }
         }
@@ -2226,7 +2237,7 @@ impl MssqlConnection {
                     Ok(value)
                 }
             }
-            Err(failure) if failure.transport_lost => {
+            Err(failure) if failure.retry_metadata => {
                 if self.is_cancelled_for_generation(Some(cancel_gen_before)) {
                     return Err(DbError::Cancelled);
                 }
@@ -5297,9 +5308,9 @@ fn parse_uri_query_params(params: &str) -> Result<UriQueryParams, tiberius::erro
     Ok(out)
 }
 
-fn apply_uri_credentials(config: &mut Config, credentials: &str) {
+fn uri_authentication(credentials: &str) -> Option<AuthMethod> {
     if credentials.is_empty() {
-        return;
+        return None;
     }
     let (user_part, password_part) = match credentials.find(':') {
         Some(colon) => (&credentials[..colon], &credentials[colon + 1..]),
@@ -5311,7 +5322,7 @@ fn apply_uri_credentials(config: &mut Config, credentials: &str) {
     let password = urlencoding::decode(password_part)
         .map(|cow| cow.into_owned())
         .unwrap_or_default();
-    config.authentication(AuthMethod::sql_server(user, password));
+    Some(AuthMethod::sql_server(user, password))
 }
 
 fn parse_mssql_url(uri: &str) -> Result<Config, tiberius::error::Error> {
@@ -5334,7 +5345,9 @@ fn parse_mssql_url(uri: &str) -> Result<Config, tiberius::error::Error> {
         config.database(decoded);
     }
 
-    apply_uri_credentials(&mut config, parsed.credentials);
+    if let Some(authentication) = uri_authentication(parsed.credentials) {
+        config.authentication(authentication);
+    }
 
     match (instance, parsed.explicit_port) {
         (Some(name), _) => {
@@ -5629,9 +5642,24 @@ fn format_mssql_query_error(e: &tiberius::error::Error) -> DbError {
     MssqlErrorFormatter::route_query_error(formatted)
 }
 
+fn mssql_uri_for_display(uri: &str) -> String {
+    if uri_tunnel::is_url(uri) {
+        sanitize_uri(uri)
+    } else {
+        "connection string".into()
+    }
+}
+
+fn log_mssql_uri_connecting(uri: &str) {
+    log::info!(
+        "Connecting to SQL Server via URI {}",
+        mssql_uri_for_display(uri)
+    );
+}
+
 fn format_mssql_uri_error(e: &tiberius::error::Error, uri: &str) -> DbError {
-    let sanitized = sanitize_uri(uri);
-    let formatted = MSSQL_ERROR_FORMATTER.format_uri_error(e, &sanitized);
+    let display_uri = mssql_uri_for_display(uri);
+    let formatted = MSSQL_ERROR_FORMATTER.format_uri_error(e, &display_uri);
     log::error!("SQL Server URI connection failed: {}", formatted.message);
     formatted.into_connection_error()
 }
@@ -6160,6 +6188,7 @@ fn dependents_from_rows(rows: Vec<(String, String, String)>) -> Vec<datatab_core
 
 #[cfg(test)]
 mod tests {
+    mod password_logging;
     mod referential_actions;
     mod sslmode;
     mod tls_metadata;
@@ -6484,7 +6513,7 @@ mod tests {
     }
 
     #[test]
-    fn transport_loss_is_recognized_only_for_dead_socket_errors() {
+    fn transport_loss_recognizes_client_poison_and_io_errors() {
         use std::io::ErrorKind;
 
         let io = |kind: ErrorKind| tiberius::error::Error::Io {
@@ -6499,6 +6528,8 @@ mod tests {
             ErrorKind::NotConnected,
             ErrorKind::UnexpectedEof,
             ErrorKind::TimedOut,
+            ErrorKind::PermissionDenied,
+            ErrorKind::InvalidData,
         ] {
             assert!(
                 is_transport_lost(&io(kind)),
@@ -6506,9 +6537,18 @@ mod tests {
             );
         }
 
+        assert!(is_transport_lost(&tiberius::error::Error::Protocol(
+            "connection was left in an inconsistent state by a cancelled write and can no longer be used; open a new connection".into()
+        )));
+        assert!(is_transport_lost(&tiberius::error::Error::Io {
+            kind: ErrorKind::BrokenPipe,
+            message: "Invalid UTF-16 data.".into(),
+        }));
         for error in [
-            io(ErrorKind::PermissionDenied),
-            io(ErrorKind::InvalidData),
+            tiberius::error::Error::Io {
+                kind: ErrorKind::InvalidData,
+                message: "Invalid UTF-16 data.".into(),
+            },
             tiberius::error::Error::Protocol("unexpected token".into()),
             tiberius::error::Error::Conversion("bad value".into()),
         ] {
@@ -6820,7 +6860,7 @@ mod tests {
     #[test]
     fn tiberius_off_mode_never_uses_ca() {
         let debug = tiberius_debug("off", true, Some("/etc/ssl/corp-ca.pem"));
-        assert!(debug.contains("trust: TrustAll"), "{debug}");
+        assert!(debug.contains("extra_cas: [], bypass: true"), "{debug}");
     }
 
     #[test]
@@ -6851,22 +6891,39 @@ mod tests {
     #[test]
     fn tiberius_on_mode_trusts_any_cert_even_with_ca() {
         let debug = tiberius_debug("on", true, Some("/etc/ssl/corp-ca.pem"));
-        assert!(debug.contains("trust: TrustAll"), "{debug}");
+        assert!(debug.contains("extra_cas: [], bypass: true"), "{debug}");
     }
 
     #[test]
     fn tiberius_required_without_ca_validates_against_system_roots() {
         let debug = tiberius_debug("required", false, None);
-        assert!(debug.contains("trust: Default"), "{debug}");
+        assert!(
+            debug.contains("source: Native, extra_cas: [], bypass: false"),
+            "{debug}"
+        );
     }
 
     #[test]
     fn tiberius_required_with_ca_trusts_the_given_ca() {
         let debug = tiberius_debug("required", false, Some("/etc/ssl/corp-ca.pem"));
+        assert!(debug.contains("encryption: Required"), "{debug}");
         assert!(
-            debug.contains("trust: CaCertificateLocation(\"/etc/ssl/corp-ca.pem\")"),
+            debug.contains(
+                "source: Native, extra_cas: [File(\"/etc/ssl/corp-ca.pem\")], bypass: false"
+            ),
             "{debug}"
         );
+    }
+
+    #[test]
+    fn tiberius_login_disables_deadlines_and_clears_workstation() {
+        let mut config = Config::new();
+        config.client_name("example-workstation");
+        let config = tiberius_login_config(config);
+        assert_eq!(config.get_command_timeout(), None);
+        assert_eq!(config.get_handshake_timeout(), None);
+        // Tiberius has no getter for the configured workstation.
+        assert!(format!("{config:?}").contains("client_name: Some(\"\")"));
     }
 
     #[test]
@@ -8548,13 +8605,11 @@ mod query_safety_tests {
         let header_len =
             u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
         let sql_bytes = payload.get(header_len..)?;
-        if sql_bytes.len() % 2 != 0 {
+        let (pairs, remainder) = sql_bytes.as_chunks::<2>();
+        if !remainder.is_empty() {
             return None;
         }
-        let units: Vec<u16> = sql_bytes
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-            .collect();
+        let units: Vec<u16> = pairs.iter().copied().map(u16::from_le_bytes).collect();
         Some(String::from_utf16_lossy(&units))
     }
 
@@ -8918,6 +8973,39 @@ mod query_safety_tests {
             .expect("ping after transport loss should recover first and succeed");
         assert_eq!(server.connections_accepted.load(Ordering::SeqCst), 2);
         assert!(!connection.poisoned.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn mssql_poisoned_client_recovers_on_next_call_without_replaying_metadata() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for error in [
+            tiberius::error::Error::Protocol(
+                "connection was left in an inconsistent state by a cancelled write and can no longer be used; open a new connection".into(),
+            ),
+            tiberius::error::Error::Io {
+                kind: std::io::ErrorKind::WriteZero,
+                message: "test write failed".into(),
+            },
+        ] {
+            let server = FakeTdsServer::start(false);
+            let connection = server.connect();
+            let attempts = AtomicUsize::new(0);
+            let result = connection.read_metadata(|| {
+                connection.with_client_checked(|_, _| -> Result<(), _> {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    Err(error.clone().into())
+                })
+            });
+            assert!(result.is_err());
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+            assert!(connection.poisoned.load(Ordering::SeqCst));
+            assert_eq!(server.connections_accepted.load(Ordering::SeqCst), 1);
+
+            connection.ping().expect("next call recovers the session");
+            assert!(!connection.poisoned.load(Ordering::SeqCst));
+            assert_eq!(server.connections_accepted.load(Ordering::SeqCst), 2);
+        }
     }
 
     #[test]

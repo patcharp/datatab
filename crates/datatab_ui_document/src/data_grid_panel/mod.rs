@@ -543,6 +543,9 @@ struct PendingActions {
     /// The JSON view has to be reloaded with the page. Deferred to render
     /// because setting an editor's text needs a `Window`.
     json_reload: bool,
+    /// Text to load into the JSON editor instead of the page's baseline: the
+    /// new page with the unsent documents' typed text laid back on it.
+    json_reload_text: Option<String>,
 }
 
 /// How the grid should treat the state held by an existing `DataTableState`
@@ -918,12 +921,23 @@ pub struct DataGridPanel {
     /// grid owns the close gesture: the tab must not go before the edits land,
     /// and must not go if they did not.
     close_after_apply: bool,
+    /// A close is waiting on a document commit or an Add Document insert,
+    /// armed by [`DataGridPanel::apply_for_close`] and reported once it ends.
+    close_after_document_save: bool,
     /// Whether the batch pump has a write in flight.
     ///
     /// Set when `process_next_batch_op` dispatches an operation and cleared when
     /// that operation reports back. `apply_for_close` reads it so a second close
     /// request cannot re-enter the pump and start the held rows concurrently.
     batch_op_in_flight: bool,
+    /// Whether a write of the save now running has already landed.
+    ///
+    /// Set by every row step that lands (a delete, an insert, a row patch) and
+    /// by a field commit that landed before the row steps ran. A later step's
+    /// failure reads it to reload the page and show what did land; a save that
+    /// landed nothing leaves the grid as it is. Cleared when the save ends,
+    /// whether its reload was queued or not.
+    batch_landed_write: bool,
     /// Pending "Save chart from collection" state.
     pub(super) pending_collection_chart_save: Option<CollectionChartSaveState>,
     pub(crate) pending_mutation_exec: Option<PendingMutationExec>,
@@ -1517,7 +1531,9 @@ impl DataGridPanel {
             pending_delete_confirm: None,
             pending_batch_remaining: None,
             close_after_apply: false,
+            close_after_document_save: false,
             batch_op_in_flight: false,
+            batch_landed_write: false,
             pending_collection_chart_save: None,
             pending_mutation_exec: None,
             limited_rows: LimitedRows::default(),

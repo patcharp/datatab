@@ -17,6 +17,7 @@ pub mod language_service;
 pub mod query_generator;
 pub mod query_parser;
 mod script_host;
+mod uri_tunnel;
 
 pub use document_codec::MongoDocumentCodec;
 pub use driver::{MONGODB_FORM, MONGODB_METADATA, MongoDriver};

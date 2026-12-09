@@ -1,5 +1,6 @@
 use super::DataGridPanel;
-use datatab_core::{QueryResult, Value};
+use datatab_components::components::data_table::model::TableModel;
+use datatab_core::{ColumnMeta, DocumentFilter, QueryResult, Value};
 use gpui::{App, Context};
 
 /// Returns `(column_index, column_name)` for every column marked as a primary key.
@@ -12,6 +13,60 @@ pub(super) fn extract_pk_columns(result: &QueryResult) -> Vec<(usize, String)> {
         .filter(|(_, col)| col.is_primary_key)
         .map(|(idx, col)| (idx, col.name.clone()))
         .collect()
+}
+
+pub(super) fn document_key_columns(
+    columns: &[ColumnMeta],
+) -> impl Iterator<Item = (usize, &ColumnMeta)> {
+    let has_marked_keys = columns.iter().any(|column| column.is_primary_key);
+    columns.iter().enumerate().filter(move |(_, column)| {
+        if has_marked_keys {
+            column.is_primary_key
+        } else {
+            column.name == "_id"
+        }
+    })
+}
+
+/// Builds a filter only when every key has a supported, non-null value.
+pub(super) fn document_row_filter(
+    columns: &[ColumnMeta],
+    row: &[Value],
+    grid_row: Option<(&TableModel, usize)>,
+) -> Option<DocumentFilter> {
+    let mut filter = serde_json::Map::new();
+    for (index, column) in document_key_columns(columns) {
+        if column.name.is_empty() || column.name.starts_with('$') {
+            return None;
+        }
+        let value = row.get(index)?;
+        let encoded = match value {
+            Value::ObjectId(id) => serde_json::json!({"$oid": id}),
+            Value::Text(text) => serde_json::json!(text),
+            Value::Int(number) => serde_json::json!(number),
+            Value::Float(number) => serde_json::Number::from_f64(*number)?.into(),
+            Value::Bool(boolean) => serde_json::json!(boolean),
+            _ => return None,
+        };
+
+        let encoded = if let Some((model, row_index)) = grid_row {
+            // The grid stores ObjectIds as text. Keep its filter bytes after
+            // checking the cell against the original, typed key.
+            let cell = model.cell(row_index, index)?.to_value();
+            match (value, cell) {
+                (Value::ObjectId(id), Value::Text(text)) if id == &text => text.into(),
+                (value, cell) if value == &cell => encoded,
+                _ => return None,
+            }
+        } else {
+            encoded
+        };
+
+        if filter.insert(column.name.clone(), encoded).is_some() {
+            return None;
+        }
+    }
+    (!filter.is_empty()).then(|| DocumentFilter::new(filter.into()))
 }
 
 /// Joins a multi-line query onto one line, collapsing every whitespace run to
@@ -46,6 +101,27 @@ pub(super) fn value_to_json(value: &Value) -> serde_json::Value {
         }
         Value::ObjectId(oid) => serde_json::json!({"$oid": oid}),
         Value::Unsupported(type_name) => serde_json::json!({"$unsupported": type_name}),
+    }
+}
+
+/// `value_to_json`, except that a `Decimal128` is written as the extended JSON
+/// object the insert path reads, at any depth. Every other value keeps the JSON
+/// [`value_to_json`] writes, so a copy sends only its decimals differently: a
+/// non-finite double stays `null` as before.
+pub(super) fn value_to_duplicate_json(value: &Value) -> serde_json::Value {
+    match value {
+        Value::Decimal(decimal) => serde_json::json!({"$numberDecimal": decimal}),
+        Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(value_to_duplicate_json).collect())
+        }
+        Value::Document(doc) => {
+            let map: serde_json::Map<String, serde_json::Value> = doc
+                .iter()
+                .map(|(key, value)| (key.clone(), value_to_duplicate_json(value)))
+                .collect();
+            serde_json::Value::Object(map)
+        }
+        other => value_to_json(other),
     }
 }
 

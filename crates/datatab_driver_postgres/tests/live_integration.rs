@@ -2580,6 +2580,470 @@ fn postgres_query_safety_invalid_single_statement_with_trailing_nested_comment_r
 }
 
 // ---------------------------------------------------------------------------
+// Editor schema
+// ---------------------------------------------------------------------------
+
+const EDITOR_SCHEMA_SELECT: &str = "SELECT * FROM editor_items";
+
+/// Drops the schemas these tests create. They share one server now, so a
+/// previous run must leave nothing for the next one to collide with.
+const DROP_EDITOR_SCHEMAS: &str =
+    "DROP SCHEMA IF EXISTS other CASCADE; DROP SCHEMA IF EXISTS another CASCADE";
+
+fn with_editor_schema(
+    run: impl FnOnce(&dyn datatab_core::Connection) -> Result<(), DbError>,
+) -> Result<(), DbError> {
+    containers::with_postgres_url(|uri| {
+        let (connection, _) = connect_postgres(uri)?;
+        connection.execute(&QueryRequest::new(DROP_EDITOR_SCHEMAS))?;
+        connection.execute(&QueryRequest::new(
+            "CREATE SCHEMA other; CREATE TABLE other.editor_items (id int); \
+             INSERT INTO other.editor_items VALUES (1)",
+        ))?;
+        let outcome = run(connection.as_ref());
+        let _ = connection.execute(&QueryRequest::new(DROP_EDITOR_SCHEMAS));
+        outcome
+    })
+}
+
+fn editor_schema_request(sql: &str, schema: Option<&str>) -> QueryRequest {
+    let mut request = QueryRequest::new(sql);
+    request.execution_context = Some(datatab_core::ExecutionContext {
+        schema: schema.map(str::to_owned),
+        ..Default::default()
+    });
+    request
+}
+
+fn show_search_path(connection: &dyn datatab_core::Connection) -> Result<Value, DbError> {
+    Ok(connection
+        .execute(&QueryRequest::new("SHOW search_path"))?
+        .rows[0][0]
+        .clone())
+}
+
+fn warning_messages(result: &datatab_core::QueryResult) -> Vec<String> {
+    result
+        .server_notices()
+        .into_iter()
+        .filter(|notice| notice.severity == "WARNING")
+        .map(|notice| notice.message)
+        .collect()
+}
+
+fn assert_warning_mentions(result: &datatab_core::QueryResult, expected: &[&str]) {
+    let warnings = warning_messages(result);
+    assert_eq!(
+        warnings.len(),
+        1,
+        "expected exactly one warning, got {warnings:?}"
+    );
+    for text in expected {
+        assert!(
+            warnings[0].contains(text),
+            "expected the warning to mention {text:?}: {}",
+            warnings[0]
+        );
+    }
+}
+
+fn assert_no_warning(result: &datatab_core::QueryResult) {
+    let warnings = warning_messages(result);
+    assert!(warnings.is_empty(), "expected no warning, got {warnings:?}");
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_editor_schema_resolves_unqualified_table() -> Result<(), DbError> {
+    with_editor_schema(|connection| {
+        let request = editor_schema_request(EDITOR_SCHEMA_SELECT, Some("other"));
+        assert_eq!(
+            connection.execute(&request)?.rows,
+            vec![vec![Value::Int(1)]]
+        );
+
+        let bounded = connection.execute(&request.with_limit(1))?;
+        assert_eq!(bounded.rows, vec![vec![Value::Int(1)]]);
+
+        let batch = editor_schema_request("SELECT * FROM editor_items; SELECT 2", Some("other"));
+        let unbounded = connection.execute(&batch)?;
+        assert_eq!(unbounded.rows, vec![vec![Value::Text("1".into())]]);
+        assert_eq!(unbounded.additional_results.len(), 1);
+        let bounded = connection.execute(&batch.with_limit(2))?;
+        assert_eq!(bounded.rows, vec![vec![Value::Int(1)]]);
+        assert_eq!(bounded.additional_results.len(), 1);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_editor_schema_restores_path_and_skips_default_contexts() -> Result<(), DbError> {
+    with_editor_schema(|connection| {
+        let original = show_search_path(connection)?;
+        connection.execute(&editor_schema_request(EDITOR_SCHEMA_SELECT, Some("other")))?;
+        assert_eq!(show_search_path(connection)?, original);
+
+        for schema in [None, Some(""), Some("public")] {
+            let result = connection.execute(&editor_schema_request("SHOW search_path", schema))?;
+            assert_eq!(result.rows[0][0], original);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_editor_schema_keeps_user_search_path() -> Result<(), DbError> {
+    with_editor_schema(|connection| {
+        let request = editor_schema_request("SET search_path TO pg_catalog", Some("other"));
+        connection.execute(&request)?;
+        assert_eq!(
+            show_search_path(connection)?,
+            Value::Text("pg_catalog".into())
+        );
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_editor_schema_rollback_with_different_schema() -> Result<(), DbError> {
+    with_editor_schema(|connection| {
+        let original = show_search_path(connection)?;
+        connection.execute(&QueryRequest::new("CREATE SCHEMA another"))?;
+        connection.execute(&editor_schema_request("BEGIN", Some("other")))?;
+        let active = show_search_path(connection)?;
+        assert!(matches!(&active, Value::Text(path) if path.starts_with("\"other\",")));
+        let requested = editor_schema_request("SHOW search_path", Some("another"));
+        assert_eq!(connection.execute(&requested)?.rows[0][0], active);
+        connection.execute(&editor_schema_request("ROLLBACK", Some("another")))?;
+        assert_eq!(show_search_path(connection)?, original);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_editor_schema_warns_when_transaction_keeps_earlier_schema() -> Result<(), DbError> {
+    with_editor_schema(|connection| {
+        connection.execute(&editor_schema_request("BEGIN", Some("other")))?;
+        let result = connection.execute(&editor_schema_request(
+            EDITOR_SCHEMA_SELECT,
+            Some("another"),
+        ))?;
+        assert_eq!(result.rows, vec![vec![Value::Int(1)]]);
+        assert_warning_mentions(&result, &["Schema \"another\"", "not applied", "other"]);
+        connection.execute(&editor_schema_request("ROLLBACK", Some("another")))?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_editor_schema_warns_when_transaction_has_no_earlier_schema() -> Result<(), DbError> {
+    with_editor_schema(|connection| {
+        let original = show_search_path(connection)?;
+        connection.execute(&QueryRequest::new("BEGIN"))?;
+        let result =
+            connection.execute(&editor_schema_request("SHOW search_path", Some("another")))?;
+        assert_eq!(result.rows[0][0], original);
+        assert_warning_mentions(&result, &["Schema \"another\"", "not applied"]);
+        connection.execute(&QueryRequest::new("ROLLBACK"))?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_editor_schema_warns_when_public_hides_driver_path() -> Result<(), DbError> {
+    with_editor_schema(|connection| {
+        connection.execute(&editor_schema_request("BEGIN", Some("other")))?;
+        let result =
+            connection.execute(&editor_schema_request("SHOW search_path", Some("public")))?;
+        assert!(matches!(&result.rows[0][0], Value::Text(path) if path.starts_with("\"other\",")));
+        assert_warning_mentions(&result, &["No schema was applied", "other"]);
+        connection.execute(&QueryRequest::new("ROLLBACK"))?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_editor_schema_does_not_warn_when_pick_matches() -> Result<(), DbError> {
+    with_editor_schema(|connection| {
+        connection.execute(&editor_schema_request("BEGIN", Some("other")))?;
+        let result =
+            connection.execute(&editor_schema_request("SHOW search_path", Some("other")))?;
+        assert_no_warning(&result);
+        connection.execute(&QueryRequest::new("ROLLBACK"))?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_editor_schema_does_not_warn_in_ordinary_transaction() -> Result<(), DbError> {
+    with_editor_schema(|connection| {
+        connection.execute(&QueryRequest::new("BEGIN"))?;
+        let result = connection.execute(&QueryRequest::new("SHOW search_path"))?;
+        assert_no_warning(&result);
+        connection.execute(&QueryRequest::new("ROLLBACK"))?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_editor_schema_applies_after_commit() -> Result<(), DbError> {
+    with_editor_schema(|connection| {
+        connection.execute(&editor_schema_request("BEGIN", Some("other")))?;
+        connection.execute(&QueryRequest::new("COMMIT"))?;
+        let result =
+            connection.execute(&editor_schema_request("SHOW search_path", Some("another")))?;
+        assert_no_warning(&result);
+        assert!(
+            matches!(&result.rows[0][0], Value::Text(path) if path.starts_with("\"another\","))
+        );
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_editor_schema_sends_no_warning_in_aborted_transaction() -> Result<(), DbError> {
+    with_editor_schema(|connection| {
+        let original = show_search_path(connection)?;
+        connection.execute(&editor_schema_request("BEGIN", Some("other")))?;
+        let error = connection
+            .execute(&editor_schema_request(
+                "SELECT id / 0 FROM editor_items",
+                Some("other"),
+            ))
+            .expect_err("division by zero must abort the block");
+        assert_eq!(error_code(&error), Some("22012"));
+
+        let failed = connection
+            .execute(&editor_schema_request("SHOW search_path", Some("another")))
+            .expect_err("an aborted transaction must fail the request as before");
+        assert_eq!(error_code(&failed), Some("25P02"));
+
+        connection.execute(&QueryRequest::new("ROLLBACK"))?;
+        assert_eq!(show_search_path(connection)?, original);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_editor_schema_warns_without_breaking_isolation_setup() -> Result<(), DbError> {
+    with_editor_schema(|connection| {
+        connection.execute(&editor_schema_request("BEGIN", Some("other")))?;
+        let result = connection.execute(&editor_schema_request(
+            "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+            Some("another"),
+        ))?;
+        assert_warning_mentions(&result, &["Schema \"another\"", "not applied", "other"]);
+        let isolation = connection.execute(&QueryRequest::new("SHOW transaction_isolation"))?;
+        assert_eq!(isolation.rows[0][0], Value::Text("serializable".into()));
+        connection.execute(&QueryRequest::new("ROLLBACK"))?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_editor_schema_restores_after_commit() -> Result<(), DbError> {
+    with_editor_schema(|connection| {
+        let original = show_search_path(connection)?;
+        connection.execute(&editor_schema_request("BEGIN", Some("other")))?;
+        connection.execute(&editor_schema_request("COMMIT", Some("other")))?;
+        assert_eq!(show_search_path(connection)?, original);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_editor_schema_recovers_after_aborted_block() -> Result<(), DbError> {
+    with_editor_schema(|connection| {
+        let original = show_search_path(connection)?;
+        connection.execute(&editor_schema_request("BEGIN", Some("other")))?;
+        let error = connection
+            .execute(&editor_schema_request(
+                "SELECT id / 0 FROM editor_items",
+                Some("other"),
+            ))
+            .expect_err("division by zero must abort the block");
+        assert_eq!(error_code(&error), Some("22012"));
+        connection.execute(&editor_schema_request("ROLLBACK", Some("other")))?;
+        assert_eq!(show_search_path(connection)?, original);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_editor_schema_applies_to_read_only_request() -> Result<(), DbError> {
+    with_editor_schema(|connection| {
+        let original = show_search_path(connection)?;
+        let request = editor_schema_request(EDITOR_SCHEMA_SELECT, Some("other"))
+            .with_read_only(ReadOnlyEnforcement::Required);
+        assert_eq!(
+            connection.execute(&request)?.rows,
+            vec![vec![Value::Int(1)]]
+        );
+        assert_eq!(show_search_path(connection)?, original);
+
+        connection.execute(&QueryRequest::new("BEGIN"))?;
+        assert!(matches!(
+            connection.execute(&request),
+            Err(DbError::NotSupported(_))
+        ));
+        assert_eq!(show_search_path(connection)?, original);
+        connection.execute(&QueryRequest::new("ROLLBACK"))?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_editor_schema_applies_to_explain_sql() -> Result<(), DbError> {
+    with_editor_schema(|connection| {
+        let original = show_search_path(connection)?;
+        let request = editor_schema_request("EXPLAIN SELECT * FROM editor_items", Some("other"))
+            .with_limit(100);
+        let result = connection.execute(&request)?;
+        assert!(matches!(&result.rows[0][0], Value::Text(plan) if plan.contains("editor_items")));
+        assert!(result.server_notices().is_empty());
+        assert_eq!(show_search_path(connection)?, original);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_editor_schema_preserves_transaction_isolation_setup() -> Result<(), DbError> {
+    with_editor_schema(|connection| {
+        let original = show_search_path(connection)?;
+        connection.execute(&editor_schema_request("BEGIN", Some("other")))?;
+        connection.execute(&editor_schema_request(
+            "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+            Some("other"),
+        ))?;
+        let isolation = connection.execute(&QueryRequest::new("SHOW transaction_isolation"))?;
+        assert_eq!(isolation.rows[0][0], Value::Text("serializable".into()));
+        connection.execute(&editor_schema_request("ROLLBACK", Some("other")))?;
+        assert_eq!(show_search_path(connection)?, original);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_editor_schema_user_path_rolls_back() -> Result<(), DbError> {
+    with_editor_schema(|connection| {
+        let original = show_search_path(connection)?;
+        connection.execute(&editor_schema_request("BEGIN", Some("other")))?;
+        connection.execute(&editor_schema_request(
+            "SET search_path TO pg_catalog",
+            Some("other"),
+        ))?;
+        assert_eq!(
+            show_search_path(connection)?,
+            Value::Text("pg_catalog".into())
+        );
+        connection.execute(&editor_schema_request("ROLLBACK", Some("other")))?;
+        assert_eq!(show_search_path(connection)?, original);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_editor_schema_keeps_semicolon_in_base_identifier() -> Result<(), DbError> {
+    with_editor_schema(|connection| {
+        connection.execute(&QueryRequest::new(
+            r#"SET application_name TO editor_schema_test;
+               SET search_path TO "base; SET application_name TO unexpected", public"#,
+        ))?;
+        let original = show_search_path(connection)?;
+        let result =
+            connection.execute(&editor_schema_request(EDITOR_SCHEMA_SELECT, Some("other")))?;
+        assert_eq!(result.rows, vec![vec![Value::Int(1)]]);
+        assert!(result.additional_results.is_empty());
+        assert!(result.server_notices().is_empty());
+        assert_eq!(show_search_path(connection)?, original);
+        let application = connection.execute(&QueryRequest::new("SHOW application_name"))?;
+        assert_eq!(
+            application.rows[0][0],
+            Value::Text("editor_schema_test".into())
+        );
+        Ok(())
+    })
+}
+
+fn assert_local_path_ends_at_commit(run_select: bool) -> Result<(), DbError> {
+    with_editor_schema(|connection| {
+        let original = show_search_path(connection)?;
+        for sql in ["BEGIN", "SET LOCAL search_path TO pg_catalog"] {
+            connection.execute(&editor_schema_request(sql, Some("other")))?;
+        }
+        if run_select {
+            connection.execute(&editor_schema_request("SELECT 1", Some("other")))?;
+        }
+        connection.execute(&editor_schema_request("COMMIT", Some("other")))?;
+        assert_eq!(show_search_path(connection)?, original);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_editor_schema_preserves_set_local_through_select() -> Result<(), DbError> {
+    assert_local_path_ends_at_commit(true)
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_editor_schema_preserves_set_local_through_commit() -> Result<(), DbError> {
+    assert_local_path_ends_at_commit(false)
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_editor_schema_restores_unquoted_base_path() -> Result<(), DbError> {
+    with_editor_schema(|connection| {
+        connection.execute(&QueryRequest::new(
+            "SELECT set_config('search_path', 'my-schema', false)",
+        ))?;
+        let original = show_search_path(connection)?;
+        assert_eq!(original, Value::Text("my-schema".into()));
+        let request = editor_schema_request(EDITOR_SCHEMA_SELECT, Some("other"));
+        assert_eq!(
+            connection.execute(&request)?.rows,
+            vec![vec![Value::Int(1)]]
+        );
+        assert_eq!(show_search_path(connection)?, original);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_editor_schema_leaves_existing_block_path_alone() -> Result<(), DbError> {
+    with_editor_schema(|connection| {
+        let original = show_search_path(connection)?;
+        connection.execute(&QueryRequest::new("sTaRt TrAnSaCtIoN"))?;
+        let request = editor_schema_request("SHOW search_path", Some("other"));
+        assert_eq!(connection.execute(&request)?.rows[0][0], original);
+        connection.execute(&QueryRequest::new("ROLLBACK"))?;
+        assert_eq!(show_search_path(connection)?, original);
+        Ok(())
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Read-only enforcement
 // ---------------------------------------------------------------------------
 

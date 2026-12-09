@@ -602,12 +602,16 @@ pub trait DocumentQueryCodec: Send + Sync {
         None
     }
 
-    /// Hexadecimal digits in an object identifier, when the driver runs
-    /// every string of exactly that many hexadecimal digits as one: such
-    /// text cannot be sent as a string. Defaults to `None`, where text
-    /// always stays text.
+    /// Number of hexadecimal digits in an object identifier, if supported.
     fn object_id_hex_digits(&self) -> Option<usize> {
         None
+    }
+
+    /// Whether this text would be interpreted as an object identifier at this path.
+    fn text_runs_as_object_id(&self, _field_path: &str, text: &str) -> bool {
+        self.object_id_hex_digits().is_some_and(|digits| {
+            text.len() == digits && text.bytes().all(|b| b.is_ascii_hexdigit())
+        })
     }
 }
 
@@ -1108,9 +1112,12 @@ mod tests {
     }
 
     /// A codec that only answers what every codec must.
-    struct PlainCodec;
+    struct PlainCodec(Option<usize>);
 
     impl DocumentQueryCodec for PlainCodec {
+        fn object_id_hex_digits(&self) -> Option<usize> {
+            self.0
+        }
         fn render_find(&self, _spec: &DocumentQuerySpec) -> Result<DocumentFindSlots, DbError> {
             Ok(DocumentFindSlots::default())
         }
@@ -1138,11 +1145,16 @@ mod tests {
 
     #[test]
     fn a_codec_without_spellings_of_its_own_uses_neutral_ones() {
-        let codec = PlainCodec;
+        let codec = PlainCodec(None);
 
         assert_eq!(codec.operator_label(Gte), "gte");
         assert_eq!(codec.operator_label(ElemMatch), "elem_match");
         assert_eq!(codec.object_id_wrapper(), None);
         assert_eq!(codec.object_id_hex_digits(), None);
+        assert!(!codec.text_runs_as_object_id("_id", "abcd"));
+        let codec = PlainCodec(Some(4));
+        assert!(codec.text_runs_as_object_id("any.path", "aB09"));
+        assert!(!codec.text_runs_as_object_id("_id", "abcd0"));
+        assert!(!codec.text_runs_as_object_id("_id", "abcx"));
     }
 }

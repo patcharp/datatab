@@ -1,26 +1,17 @@
 use datatab_mcp::{McpGovernanceService, McpRuntime};
 
 fn build_runtime(rt: &datatab_storage::StorageRuntime) -> McpRuntime {
-    let audit_path = datatab_audit::temp_sqlite_path(&format!(
-        "mcp_persistence_test_audit_{}.sqlite",
-        uuid::Uuid::new_v4()
-    ));
     #[expect(
         clippy::expect_used,
-        reason = "test setup: failing to initialize the audit service must abort the test \
-            loudly"
+        reason = "test setup: failing to open the unified audit and pending store must abort \
+            the test loudly"
     )]
-    let audit = datatab_audit::AuditService::new_sqlite(&audit_path)
-        .expect("audit service should initialize");
-
-    #[expect(
-        clippy::expect_used,
-        reason = "test setup: failing to open the pending-execution store must abort the \
-            test loudly"
-    )]
-    let store = rt
-        .pending_executions()
-        .expect("pending_executions store should open");
+    let (repo, store, writer) = rt
+        .audit_and_pending_executions()
+        .expect("the unified audit and pending store should open");
+    let audit =
+        datatab_audit::AuditService::from_repository(repo, rt.datatab_db_path().to_path_buf())
+            .with_decision_writer(writer);
 
     McpRuntime::new(audit, Box::new(store))
 }

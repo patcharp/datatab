@@ -29,6 +29,24 @@ const COMMIT_SHORTCUT: &str = "Cmd S";
 #[cfg(not(target_os = "macos"))]
 const COMMIT_SHORTCUT: &str = "Ctrl S";
 
+/// Whether `keystroke` is the save key a text buffer binds to
+/// `Command::SaveQuery`, as the effective keymap says. The JSON view's
+/// editor takes the key itself because the window root reports the results
+/// context, which binds no save key (#777).
+fn is_json_view_save_key(keystroke: &Keystroke) -> bool {
+    let keymap = datatab_ui_base::keymap::effective_keymap();
+
+    keymap
+        .keys_for_command(
+            datatab_app::keymap::ContextId::TextInput,
+            datatab_app::keymap::Command::SaveQuery,
+        )
+        .is_some_and(|keys| {
+            keys.is_single()
+                && *keys.first() == datatab_ui_base::keymap::key_chord_from_gpui(keystroke)
+        })
+}
+
 /// Narrowest the filter slot gets; below it the query bar wraps instead, so
 /// the slot stays readable beside the builder rail.
 const FILTER_SLOT_MIN_WIDTH: Pixels = px(260.0);
@@ -441,6 +459,13 @@ impl DataGridPanel {
         } else {
             0
         };
+        // Inserts and deletes are row operations, not field edits, but saving
+        // them is still this button's job. Unreadable JSON cannot be saved, so
+        // it only enables Revert (#769). A value still in the open editor is
+        // work Commit collects, so it turns the button on (#790).
+        let has_pending = self.has_pending_edits(cx) || pending > 0 || self.has_unsaved_input(cx);
+        let has_pending_revert =
+            has_pending || (mode == DataViewMode::Json && self.has_unsent_json_edits());
         let json_error = (mode == DataViewMode::Json)
             .then(|| self.collection.json_draft.error.clone())
             .flatten();
@@ -466,7 +491,13 @@ impl DataGridPanel {
                 .child(div().text_color(theme.warning).child(detail))
         });
 
-        let committing = self.collection.committing;
+        let saving = self.document_save_running(cx);
+        let saving_label = saving.then(|| {
+            div()
+                .text_size(CollectionMetrics::PENDING_FONT)
+                .text_color(muted)
+                .child(datatab_i18n::t!("document.collection.commit.saving"))
+        });
 
         div()
             .flex()
@@ -490,6 +521,7 @@ impl DataGridPanel {
                         .child(error),
                 )
             })
+            .when_some(saving_label, |row, label| row.child(label))
             .when_some(pending_label, |row, label| row.child(label))
             .when(editable, |row| {
                 row.child(
@@ -499,7 +531,7 @@ impl DataGridPanel {
                     )
                     .secondary()
                     .icon(AppIcon::RotateCcw)
-                    .disabled(pending == 0 || committing)
+                    .disabled(!has_pending_revert || saving)
                     .tab_stop(false)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.revert_document_edits(window, cx);
@@ -513,7 +545,7 @@ impl DataGridPanel {
                     .primary()
                     .icon(AppIcon::Check)
                     .kbd(COMMIT_SHORTCUT)
-                    .disabled(pending == 0 || committing)
+                    .disabled(!has_pending || saving)
                     .tab_stop(false)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.commit_document_edits(cx);
@@ -634,6 +666,19 @@ impl DataGridPanel {
 
         container
             .id("collection-json-view")
+            .debug_selector(|| "collection-json-view".into())
+            // The window root reports the results context while this editor
+            // holds the keyboard, and that layer binds no save key. Take the
+            // text buffer's save key here, as the delimited text view does,
+            // and run the commit the button runs (#777).
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if !is_json_view_save_key(&event.keystroke) {
+                    return;
+                }
+
+                cx.stop_propagation();
+                this.dispatch_command(datatab_app::keymap::Command::SaveQuery, window, cx);
+            }))
             .size_full()
             .flex()
             .flex_col()

@@ -1395,6 +1395,19 @@ fn dropdown_layer() -> KeymapLayer {
     layer.bind(KeyChord::new("k", Modifiers::none()), Command::SelectPrev);
     layer.bind(KeyChord::new("up", Modifiers::none()), Command::SelectPrev);
 
+    for (key, command) in [
+        ("home", Command::SelectFirst),
+        ("end", Command::SelectLast),
+        ("pagedown", Command::PageDown),
+        ("pageup", Command::PageUp),
+    ] {
+        layer.bind_with_predicate(
+            KeyChord::new(key, Modifiers::none()),
+            command,
+            bolt::keymap::OPEN_DROPDOWN_CONTEXT,
+        );
+    }
+
     layer.bind(KeyChord::new("enter", Modifiers::none()), Command::Execute);
     // Opens a closed dropdown, confirms an open one, and toggles the
     // highlighted item of a multi-select.

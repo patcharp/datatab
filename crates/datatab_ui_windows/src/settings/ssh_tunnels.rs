@@ -9,7 +9,7 @@ use gpui::*;
 use uuid::Uuid;
 
 use super::form_nav::FormGridNav;
-use super::form_section::FormSection;
+use super::form_section::{FormLoad, FormLoadFocus, FormSection};
 use super::ssh_tunnels_section::{
     SshFocus, SshFormField, SshManualValues, SshTestStatus, SshTunnelsSection,
 };
@@ -454,22 +454,26 @@ impl SshTunnelsSection {
         cx.notify();
     }
 
-    pub(super) fn confirm_delete_tunnel(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn confirm_delete_tunnel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tunnel_id) = self.pending_delete_tunnel_id.take() else {
             return;
         };
 
         let deleted_idx = self.app_state.update(cx, |state, cx| {
-            let idx = state.ssh_tunnels().iter().position(|t| t.id == tunnel_id);
-            if let Some(index) = idx {
-                state.remove_ssh_tunnel(index);
-            }
+            let idx = state
+                .ssh_tunnels()
+                .iter()
+                .position(|t| t.id == tunnel_id)
+                .filter(|&index| state.remove_ssh_tunnel(index).is_some());
             cx.emit(AppStateChanged);
             idx
         });
 
-        if self.editing_tunnel_id == Some(tunnel_id) {
-            self.editing_tunnel_id = None;
+        if deleted_idx.is_some() && self.editing_tunnel_id == Some(tunnel_id) {
+            let focus = self.ssh_focus;
+            self.clear_form(window, cx);
+            self.ssh_focus = focus;
+            self.pending_ssh_key_path = None;
         }
 
         if let Some(deleted_idx) = deleted_idx {
@@ -592,7 +596,7 @@ impl SshTunnelsSection {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pending_delete_tunnel_id.is_some() {
+        if self.pending_delete_tunnel_id.is_some() || self.pending_form_load.is_some() {
             return;
         }
 
@@ -609,13 +613,11 @@ impl SshTunnelsSection {
         match self.ssh_focus {
             SshFocus::ProfileList => match (chord.key.as_str(), chord.modifiers) {
                 ("j", modifiers) | ("down", modifiers) if modifiers == Modifiers::none() => {
-                    self.ssh_move_next_profile(cx);
-                    self.ssh_load_selected_profile(window, cx);
+                    self.ssh_request_list_move(1, window, cx);
                     cx.notify();
                 }
                 ("k", modifiers) | ("up", modifiers) if modifiers == Modifiers::none() => {
-                    self.ssh_move_prev_profile(cx);
-                    self.ssh_load_selected_profile(window, cx);
+                    self.ssh_request_list_move(-1, window, cx);
                     cx.notify();
                 }
                 ("l", modifiers) | ("right", modifiers) | ("enter", modifiers)
@@ -636,22 +638,16 @@ impl SshTunnelsSection {
                     self.request_import(cx);
                 }
                 ("n", modifiers) if modifiers == Modifiers::none() => {
-                    self.ssh_selected_idx = None;
-                    self.ssh_load_selected_profile(window, cx);
-                    self.ssh_enter_form(window, cx);
+                    self.request_form_load(FormLoad::new_form(FormLoadFocus::Form), window, cx);
                     cx.notify();
                 }
                 ("g", modifiers) if modifiers == Modifiers::none() => {
-                    self.ssh_selected_idx = None;
-                    self.ssh_load_selected_profile(window, cx);
+                    self.request_form_load(FormLoad::new_form(FormLoadFocus::List), window, cx);
                     cx.notify();
                 }
-                ("G", modifiers) if modifiers == Modifiers::none() => {
-                    let count = self.ssh_tunnel_count(cx);
-                    if count > 0 {
-                        self.ssh_selected_idx = Some(count - 1);
-                        self.ssh_load_selected_profile(window, cx);
-                    }
+                // `G` arrives as `g` with Shift, not as an uppercase key.
+                ("g", modifiers) if modifiers == Modifiers::shift() => {
+                    self.ssh_request_last(window, cx);
                     cx.notify();
                 }
                 _ => {}
@@ -697,7 +693,8 @@ impl SshTunnelsSection {
                     self.move_first();
                     cx.notify();
                 }
-                ("G", modifiers) if modifiers == Modifiers::none() => {
+                // `G` arrives as `g` with Shift, not as an uppercase key.
+                ("g", modifiers) if modifiers == Modifiers::shift() => {
                     self.move_last();
                     cx.notify();
                 }
@@ -731,82 +728,65 @@ impl SshTunnelsSection {
         }
     }
 
-    pub(super) fn edit_tunnel_at_selected_index(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let tunnels = self.app_state.read(cx).ssh_tunnels().to_vec();
+    /// Asks to load the tunnel the list cursor reaches with `step` (+1 next,
+    /// -1 previous), keeping the current selection when there is nowhere to
+    /// go. The reload is what discards a form edit, so it asks first.
+    fn ssh_request_list_move(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let load = match self.ssh_target_after_move(step, cx) {
+            Some(idx) => {
+                let tunnels = self.app_state.read(cx).ssh_tunnels().to_vec();
+                match tunnels.get(idx).map(|tunnel| tunnel.id) {
+                    Some(id) => FormLoad::entry(id, FormLoadFocus::Keep),
+                    None => FormLoad::new_form(FormLoadFocus::List),
+                }
+            }
+            None => FormLoad::new_form(FormLoadFocus::List),
+        };
 
-        if let Some(idx) = self.ssh_selected_idx
-            && let Some(tunnel) = tunnels.get(idx)
-        {
-            self.edit_tunnel(tunnel, window, cx);
+        self.request_form_load(load, window, cx);
+    }
+
+    fn ssh_request_last(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tunnels = self.app_state.read(cx).ssh_tunnels().to_vec();
+        if let Some(tunnel) = tunnels.last() {
+            self.request_form_load(FormLoad::entry(tunnel.id, FormLoadFocus::Keep), window, cx);
         }
     }
 
-    fn ssh_move_next_profile(&mut self, cx: &App) {
+    /// The list index `step` moves the cursor to, or `None` for the empty
+    /// selection the cursor rests on before the first tunnel and after it
+    /// leaves the last one.
+    fn ssh_target_after_move(&self, step: isize, cx: &App) -> Option<usize> {
         let count = self.ssh_tunnel_count(cx);
         if count == 0 {
-            self.ssh_selected_idx = None;
-            return;
+            return None;
         }
 
-        match self.ssh_selected_idx {
-            None => self.ssh_selected_idx = Some(0),
-            Some(idx) if idx + 1 < count => self.ssh_selected_idx = Some(idx + 1),
-            _ => {}
+        match (self.ssh_selected_idx, step) {
+            (None, 1) => Some(0),
+            (None, _) => None,
+            (Some(idx), 1) => Some((idx + 1).min(count - 1)),
+            (Some(0), _) => None,
+            (Some(idx), _) => Some(idx - 1),
         }
-    }
-
-    fn ssh_move_prev_profile(&mut self, cx: &App) {
-        let count = self.ssh_tunnel_count(cx);
-        if count == 0 {
-            self.ssh_selected_idx = None;
-            return;
-        }
-
-        match self.ssh_selected_idx {
-            Some(idx) if idx > 0 => self.ssh_selected_idx = Some(idx - 1),
-            Some(0) => self.ssh_selected_idx = None,
-            _ => {}
-        }
-    }
-
-    fn ssh_load_selected_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let tunnels = self.app_state.read(cx).ssh_tunnels().to_vec();
-
-        if let Some(idx) = self.ssh_selected_idx
-            && idx >= tunnels.len()
-        {
-            self.ssh_selected_idx = if tunnels.is_empty() {
-                None
-            } else {
-                Some(tunnels.len() - 1)
-            };
-        }
-
-        if let Some(idx) = self.ssh_selected_idx
-            && let Some(tunnel) = tunnels.get(idx)
-        {
-            self.edit_tunnel(tunnel, window, cx);
-            return;
-        }
-
-        self.clear_form(window, cx);
-        self.ssh_focus = SshFocus::ProfileList;
     }
 
     fn ssh_enter_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tunnels = self.app_state.read(cx).ssh_tunnels().to_vec();
+        let entry = self
+            .ssh_selected_idx
+            .and_then(|idx| tunnels.get(idx))
+            .map(|tunnel| tunnel.id);
+
+        if let Some(entry) = entry {
+            self.request_form_load(FormLoad::entry(entry, FormLoadFocus::Form), window, cx);
+            return;
+        }
+
         self.ssh_focus = SshFocus::Form;
         self.ssh_form_field = SshFormField::Name;
         self.ssh_editing_field = false;
-
-        if self.ssh_selected_idx.is_some() {
-            self.ssh_load_selected_profile(window, cx);
-        } else {
-            self.clear_form(window, cx);
-        }
+        cx.notify();
     }
 
     pub(super) fn validate_ssh_form_field(&mut self) {

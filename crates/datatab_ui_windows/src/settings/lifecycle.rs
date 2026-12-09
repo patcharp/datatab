@@ -65,7 +65,7 @@ impl SettingsCoordinator {
             },
         );
 
-        Self {
+        let settings = Self {
             app_state,
             sidebar_tree,
             nav_search,
@@ -75,6 +75,10 @@ impl SettingsCoordinator {
             active_section_entity,
             active_section_view,
             pending_section_confirm: None,
+            pending_close_confirm: false,
+            pending_quit_close: false,
+            quit_discard: None,
+            confirmation_focus: super::confirmation::ConfirmationFocus::new(cx),
             pending_focus_return: false,
             sidebar_width: scaled_default_sidebar_width(cx),
             sidebar_user_resized: false,
@@ -88,7 +92,18 @@ impl SettingsCoordinator {
             pending_import_open: false,
             _subscriptions: section_subscription,
             _portability_subscriptions: vec![import_sub, nav_search_sub],
-        }
+        };
+
+        // The window's own close (the compositor's request) asks like the
+        // Close button before an unsaved change is dropped.
+        let settings_for_close = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            settings_for_close
+                .update(cx, |settings, cx| settings.should_close_window(window, cx))
+                .unwrap_or(true)
+        });
+
+        settings
     }
 
     /// Subscribe to a profile section's portability events, deferring the actual
@@ -260,7 +275,13 @@ impl SettingsCoordinator {
             }
             SettingsSectionId::Services => {
                 let section = cx.new(|cx| ServicesSection::new(app_state, window, cx));
-                (ActiveSettingsSection::Services(section), vec![])
+                let focus_sub = cx.subscribe(&section, |this, _, event: &SectionFocusEvent, cx| {
+                    if matches!(event, SectionFocusEvent::RequestFocusReturn) {
+                        this.pending_focus_return = true;
+                        cx.notify();
+                    }
+                });
+                (ActiveSettingsSection::Services(section), vec![focus_sub])
             }
             SettingsSectionId::Hooks => {
                 let section = cx.new(|cx| HooksSection::new(app_state, window, cx));
@@ -337,6 +358,9 @@ impl SettingsCoordinator {
         self.sidebar_tree
             .select_by_id(Self::tree_id_for_section(section));
         self.pending_section_confirm = None;
+        self.pending_close_confirm = false;
+        self.pending_quit_close = false;
+        self.quit_discard = None;
 
         #[cfg(feature = "mcp")]
         self.app_state.update(cx, |state, cx| {
@@ -368,7 +392,9 @@ impl SettingsCoordinator {
             return;
         }
 
-        if self.active_section_entity.is_dirty(cx) {
+        if self.active_section_entity.is_dirty(cx)
+            || self.active_section_entity.has_unsaved_close_draft(cx)
+        {
             self.pending_section_confirm = Some(section);
             cx.notify();
             return;
@@ -400,8 +426,91 @@ impl SettingsCoordinator {
         cx.notify();
     }
 
-    pub(super) fn try_close(&mut self, window: &mut Window) {
+    pub(super) fn try_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.close_waits(cx) {
+            window.remove_window();
+        }
+    }
+
+    /// Whether closing must wait: a dialog already owns the window, or an
+    /// unsaved change opens the same discard dialog as the section switch and
+    /// waits for the answer.
+    fn close_waits(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.confirmation_blocks_keys(cx) {
+            return true;
+        }
+
+        if self.active_section_entity.is_dirty(cx)
+            || self.active_section_entity.has_unsaved_close_draft(cx)
+        {
+            self.pending_close_confirm = true;
+            cx.notify();
+            return true;
+        }
+
+        false
+    }
+
+    /// The window's own close (the compositor's request): returns whether it
+    /// may close now.
+    fn should_close_window(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> bool {
+        !self.close_waits(cx)
+    }
+
+    /// Whether a quit must wait: another dialog already owns the window, or an
+    /// unsaved change opens the same discard dialog the Close button opens.
+    /// Discard then goes on quitting as well as closing the window.
+    pub fn request_quit_guard(
+        &mut self,
+        on_discard: QuitDiscardHandler,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        // A Close dialog already asks. Its Discard then finishes this quit
+        // too, instead of only closing the window.
+        if self.pending_close_confirm {
+            self.pending_quit_close = true;
+            self.quit_discard = Some(on_discard);
+            return true;
+        }
+
+        if self.confirmation_blocks_keys(cx) {
+            return true;
+        }
+
+        if self.active_section_entity.is_dirty(cx)
+            || self.active_section_entity.has_unsaved_close_draft(cx)
+        {
+            self.pending_quit_close = true;
+            self.pending_close_confirm = true;
+            self.quit_discard = Some(on_discard);
+            cx.notify();
+            return true;
+        }
+
+        false
+    }
+
+    /// Discard of the close prompt: the change is dropped with the window. A
+    /// quit the prompt guarded goes on quitting.
+    pub(super) fn confirm_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let quit = self.pending_quit_close;
+        self.pending_close_confirm = false;
+        self.pending_quit_close = false;
+        let on_discard = self.quit_discard.take();
+
         window.remove_window();
+
+        if quit && let Some(on_discard) = on_discard {
+            on_discard(cx);
+        }
+    }
+
+    /// Cancel of the close prompt: the window stays open with the change.
+    pub(super) fn cancel_close(&mut self, cx: &mut Context<Self>) {
+        self.pending_close_confirm = false;
+        self.pending_quit_close = false;
+        self.quit_discard = None;
+        cx.notify();
     }
 
     fn dispatch_key_event(
@@ -410,10 +519,6 @@ impl SettingsCoordinator {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pending_section_confirm.is_some() {
-            return;
-        }
-
         let chord = key_chord_from_gpui(&event.keystroke);
 
         if self.nav_search_focused(window, cx) {
@@ -487,17 +592,13 @@ impl SettingsCoordinator {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.handle_window_command(command, window, cx) {
+        if self.confirmation_blocks_keys(cx) || self.handle_window_command(command, window, cx) {
             return true;
         }
 
         let Some(keystroke) = section_key(command) else {
             return false;
         };
-
-        if self.pending_section_confirm.is_some() {
-            return false;
-        }
 
         let event = KeyDownEvent {
             keystroke,
@@ -519,6 +620,19 @@ impl SettingsCoordinator {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.confirmation_blocks_keys(cx) {
+            return;
+        }
+
+        // A text field with the keyboard receives typed characters itself. The
+        // section's letter shortcuts must not also run, however the field got
+        // the keyboard (#712). Escape, Enter, Tab and the arrows are not
+        // typed text, so the form keeps leaving and moving between fields.
+        if text_field_has_keyboard(window) && is_typed_text(&key_chord_from_gpui(&event.keystroke))
+        {
+            return;
+        }
+
         let root_focused = self.focus_handle.is_focused(window);
 
         if root_focused && is_section_key_default(&key_chord_from_gpui(&event.keystroke)) {
@@ -528,21 +642,16 @@ impl SettingsCoordinator {
         self.dispatch_key_event(event, window, cx);
     }
 
-    /// Runs a command of the keymap's `Settings` context. Returns whether it
-    /// applied; nothing does while the discard-changes prompt is open.
+    /// Runs a command of the keymap's `Settings` context.
     pub(super) fn handle_window_command(
         &mut self,
         command: Command,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.pending_section_confirm.is_some() {
-            return false;
-        }
-
         match command {
             Command::CloseWindow => {
-                self.try_close(window);
+                self.try_close(window, cx);
                 true
             }
             Command::SaveQuery => {
@@ -719,6 +828,26 @@ fn section_key(command: Command) -> Option<gpui::Keystroke> {
     };
 
     gpui::Keystroke::parse(key).ok()
+}
+
+/// Whether the focused element is a text field: a section input, the
+/// navigation search, a dropdown search box, a textarea or the code editor.
+/// `Input` is the key context the keymap's own `!Input` predicates use.
+fn text_field_has_keyboard(window: &Window) -> bool {
+    window
+        .context_stack()
+        .iter()
+        .any(|context| context.contains("Input"))
+}
+
+/// Whether `chord` is a key a focused text field receives as typed text: a
+/// bare printable character or Space, with no Ctrl, Alt or platform modifier.
+/// The arrows, Enter, Tab, the function keys and every modified chord are not
+/// typed text.
+fn is_typed_text(chord: &datatab_app::keymap::KeyChord) -> bool {
+    let bare = !chord.modifiers.ctrl && !chord.modifiers.alt && !chord.modifiers.platform;
+
+    bare && (chord.key == "space" || chord.key.chars().count() == 1)
 }
 
 /// Whether `chord` is one of the keys the FormNavigation or Settings context

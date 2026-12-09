@@ -20,8 +20,73 @@ use crate::ui::document::pane::QuitDisposition;
 use crate::ui::overlays::modals::{
     DirtySummaryEntry, UnsavedChangesOutcome, UnsavedChangesRequest,
 };
+use datatab_core::LogErr as _;
 
 impl Workspace {
+    /// Opens the Settings discard dialog when the Settings window holds an
+    /// unsaved change, bringing the window forward first. Returns `true` when
+    /// the quit must wait for its answer; Discard then calls back to continue
+    /// the quit.
+    pub(super) fn prompt_settings_before_quit(
+        &mut self,
+        window: &mut Window,
+        allow_settings_retry: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let workspace = cx.entity().downgrade();
+        let main_window = self.main_window;
+        let on_discard: datatab_ui_windows::settings::QuitDiscardHandler =
+            std::rc::Rc::new(move |cx| {
+                let workspace = workspace.clone();
+                main_window
+                    .update(cx, move |_root, window, cx| {
+                        workspace
+                            .update(cx, |workspace, cx| {
+                                workspace.continue_quit_after_settings(window, cx);
+                            })
+                            .log_err();
+                    })
+                    .log_err();
+            });
+
+        match datatab_ui_windows::settings::guard_quit(
+            &self.app_state,
+            on_discard,
+            allow_settings_retry,
+            cx,
+        ) {
+            datatab_ui_windows::settings::QuitGuard::Clear => false,
+            datatab_ui_windows::settings::QuitGuard::Waiting => true,
+            datatab_ui_windows::settings::QuitGuard::Retry => {
+                // The Settings window is out of the app's window list while
+                // it dispatches the action that asked. Ask once more after
+                // the dispatch has returned; that retry cannot retry again.
+                let workspace = cx.entity().downgrade();
+                window.defer(cx, move |window, cx| {
+                    workspace
+                        .update(cx, |workspace, cx| {
+                            if workspace.request_quit_with_settings_retry(window, cx, false) {
+                                cx.emit(QuitConfirmed);
+                            }
+                        })
+                        .log_err();
+                });
+                true
+            }
+        }
+    }
+
+    /// Continues a quit whose Settings discard dialog the user answered with
+    /// Discard. The Settings window closed with the change, so the document
+    /// question follows when one is needed.
+    pub(in crate::ui::views::workspace) fn continue_quit_after_settings(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.continue_quit(Vec::new(), window, cx);
+    }
+
     /// Opens the unsaved-changes prompt for the documents a quit cannot save
     /// on its own, leaving out `discard`, the documents whose changes the
     /// user already chose to drop in this quit, and takes the keyboard.
@@ -93,6 +158,7 @@ impl Workspace {
                 name: tab.tab_title(cx),
                 summary: tab.change_summary(cx).unwrap_or_default(),
                 action: tab.as_pane().close_action(),
+                write_in_flight: tab.as_pane().write_in_flight(cx),
             })
             .collect()
     }

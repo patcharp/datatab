@@ -63,7 +63,7 @@ impl KeyCommand for RunCommand {
 /// [`CommandSet`] (the `RunCommand` action and the semantic commands mapped
 /// onto the product's `Command` ids).
 ///
-/// The set carries the dropdown's five menu keys, the vim leader
+/// The set carries the dropdown's menu commands, the vim leader
 /// commands the editors' hosts answer (`FocusSearch` in `vim/binding.rs`,
 /// the dialog save in the `VimHost` impls) and the palette's new-tab
 /// confirm, so one table serves every component and a running app cannot
@@ -80,6 +80,18 @@ pub fn install_keymap_seams(cx: &mut App) {
         // The dropdown's menu keys (the keymap layer in `datatab_ui_base`).
         .map(BoltCommand::SelectNext, Command::SelectNext.id())
         .map(BoltCommand::SelectPrev, Command::SelectPrev.id())
+        .map(BoltCommand::SelectFirst, Command::SelectFirst.id())
+        .map(BoltCommand::SelectLast, Command::SelectLast.id())
+        .map(BoltCommand::PageDown, Command::PageDown.id())
+        .map(BoltCommand::PageUp, Command::PageUp.id())
+        .map(
+            BoltCommand::CycleFocusForward,
+            Command::CycleFocusForward.id(),
+        )
+        .map(
+            BoltCommand::CycleFocusBackward,
+            Command::CycleFocusBackward.id(),
+        )
         .map(BoltCommand::Execute, Command::Execute.id())
         .map(BoltCommand::ExpandCollapse, Command::ExpandCollapse.id())
         .map(BoltCommand::Cancel, Command::Cancel.id())

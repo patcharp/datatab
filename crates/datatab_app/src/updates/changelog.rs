@@ -906,8 +906,8 @@ Initial words that belong to no entry.
             .expect("the package version parses");
         let release = release_for_version(bundled(), &current).expect("notes for this build");
 
-        assert_eq!(release.version(), Some(&version("0.1.3")));
-        assert_eq!(release.date.as_deref(), Some("2026-11-16"));
+        assert_eq!(release.version(), Some(&version("0.1.5")));
+        assert_eq!(release.date.as_deref(), Some("2026-12-09"));
 
         let titles: Vec<&str> = release
             .sections
@@ -916,7 +916,7 @@ Initial words that belong to no entry.
             .map(|entry| entry.title.as_str())
             .collect();
         assert!(
-            titles.contains(&"macOS disk images"),
+            titles.contains(&"Start-up errors"),
             "unexpected notes: {titles:?}"
         );
     }

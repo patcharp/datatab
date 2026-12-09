@@ -169,6 +169,10 @@ impl ConnectionErrorFormatter for RedshiftErrorFormatter {
         host: &str,
         port: u16,
     ) -> FormattedError {
+        if let Some(message) = tls_error_message(error, &format!("{host}:{port}")) {
+            return FormattedError::new(message);
+        }
+
         let source = error
             .downcast_ref::<postgres::Error>()
             .map(Self::flatten_error)
@@ -182,6 +186,10 @@ impl ConnectionErrorFormatter for RedshiftErrorFormatter {
         error: &(dyn std::error::Error + 'static),
         sanitized_uri: &str,
     ) -> FormattedError {
+        if let Some(message) = tls_error_message(error, sanitized_uri) {
+            return FormattedError::new(message);
+        }
+
         let source = error
             .downcast_ref::<postgres::Error>()
             .map(Self::flatten_error)
@@ -199,6 +207,111 @@ impl ConnectionErrorFormatter for RedshiftErrorFormatter {
 
         FormattedError::new(message)
     }
+}
+
+/// Turns a rustls handshake or certificate error into plain words. The target
+/// is `host:port` for a form or SSH connection and the sanitized URI for a URI
+/// connection; no certificate contents or key material are ever included.
+fn tls_error_message(error: &(dyn std::error::Error + 'static), target: &str) -> Option<String> {
+    let mut pending: Vec<&(dyn std::error::Error + 'static)> = vec![error];
+    let mut seen = 0;
+    while let Some(source) = pending.pop() {
+        seen += 1;
+        if seen > 32 {
+            break;
+        }
+        if let Some(rustls) = source.downcast_ref::<rustls::Error>() {
+            return Some(describe_rustls_error(rustls, target));
+        }
+        if let Some(io_error) = source.downcast_ref::<std::io::Error>()
+            && let Some(inner) = io_error.get_ref()
+        {
+            pending.push(inner);
+        }
+        if let Some(next) = source.source() {
+            pending.push(next);
+        }
+    }
+    None
+}
+
+pub(crate) fn describe_rustls_error(error: &rustls::Error, target: &str) -> String {
+    use rustls::{AlertDescription, CertificateError, InvalidMessage, PeerIncompatible};
+
+    match error {
+        rustls::Error::PeerIncompatible(
+            PeerIncompatible::ServerDoesNotSupportTls12Or13
+            | PeerIncompatible::Tls12NotOffered
+            | PeerIncompatible::Tls12NotOfferedOrEnabled,
+        )
+        | rustls::Error::AlertReceived(AlertDescription::ProtocolVersion)
+        | rustls::Error::InvalidMessage(InvalidMessage::UnknownProtocolVersion) => format!(
+            "TLS handshake with {target} failed: the server only offers TLS 1.0 or TLS 1.1, which DataTab no longer accepts. Upgrade the server to TLS 1.2 or TLS 1.3."
+        ),
+        rustls::Error::InvalidCertificate(
+            CertificateError::UnsupportedSignatureAlgorithmContext {
+                signature_algorithm_id,
+                ..
+            },
+        ) if is_sha1_oid(signature_algorithm_id) => format!(
+            "TLS certificate verification failed for {target}: the server's certificate is signed with SHA-1, which is no longer trusted. Replace it with a SHA-256 (or stronger) certificate."
+        ),
+        rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer) => format!(
+            "TLS certificate verification failed for {target}: the server's certificate is not signed by a trusted CA. Set the root CA certificate file, or choose sslmode=require if you do not intend to verify the CA."
+        ),
+        rustls::Error::InvalidCertificate(CertificateError::NotValidForName) => format!(
+            "TLS hostname verification failed for {target}: the server's certificate does not match the host. Connect using a name on the certificate, or use sslmode=verify-ca."
+        ),
+        rustls::Error::InvalidCertificate(CertificateError::NotValidForNameContext {
+            presented,
+            ..
+        }) if presented.is_empty() => format!(
+            "TLS hostname verification failed for {target}: the server's certificate has no Subject Alternative Name (SAN) entry. Reissue the certificate with a SAN, or use sslmode=verify-ca."
+        ),
+        rustls::Error::InvalidCertificate(CertificateError::NotValidForNameContext { .. }) => {
+            format!(
+                "TLS hostname verification failed for {target}: the server's certificate does not match the host. Connect using a name on the certificate, or use sslmode=verify-ca."
+            )
+        }
+        rustls::Error::InvalidCertificate(
+            CertificateError::Expired
+            | CertificateError::ExpiredContext { .. }
+            | CertificateError::NotValidYet
+            | CertificateError::NotValidYetContext { .. },
+        ) => format!(
+            "TLS certificate verification failed for {target}: the server's certificate has expired or is not yet valid."
+        ),
+        rustls::Error::InvalidCertificate(CertificateError::Other(other))
+            if format!("{other:?}").contains("CaUsedAsEndEntity") =>
+        {
+            format!(
+                "TLS certificate verification failed for {target}: the server presented a CA certificate (CA:TRUE) instead of a server leaf certificate."
+            )
+        }
+        _ => format!("TLS handshake with {target} failed: {error}"),
+    }
+}
+
+/// The bare and DER-wrapped forms of the SHA-1 signature OIDs webpki can
+/// report: sha1WithRSA, ecdsa-with-SHA1, dsa-with-SHA1 and the obsolete
+/// 1.3.14.3.2.29.
+fn is_sha1_oid(oid: &[u8]) -> bool {
+    let oid = oid
+        .strip_prefix(&[0x06])
+        .and_then(|rest| {
+            let (length, body) = rest.split_first()?;
+            let (oid_body, trailing) = body.split_at_checked(usize::from(*length))?;
+            (trailing.is_empty() || trailing == [0x05, 0x00]).then_some(oid_body)
+        })
+        .unwrap_or(oid);
+
+    matches!(
+        oid,
+        [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x05]
+            | [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x01]
+            | [0x2a, 0x86, 0x48, 0xce, 0x38, 0x04, 0x03]
+            | [0x2b, 0x0e, 0x03, 0x02, 0x1d]
+    )
 }
 
 pub(crate) static REDSHIFT_ERROR_FORMATTER: RedshiftErrorFormatter = RedshiftErrorFormatter;
@@ -336,5 +449,60 @@ mod tests {
             None
         );
         assert_eq!(RedshiftErrorFormatter::statement_position(None), None);
+    }
+}
+
+#[cfg(test)]
+mod tls_error_tests {
+    use super::{describe_rustls_error, is_sha1_oid};
+    use rustls::{CertificateError, PeerIncompatible};
+
+    const SHA1_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x05];
+
+    #[test]
+    fn a_tls_10_or_11_server_is_described_in_plain_words() {
+        let error =
+            rustls::Error::PeerIncompatible(PeerIncompatible::ServerDoesNotSupportTls12Or13);
+
+        let message = describe_rustls_error(&error, "cluster.example.com:5439");
+
+        assert!(message.contains("only offers TLS 1.0 or TLS 1.1"));
+        assert!(message.contains("Upgrade the server to TLS 1.2 or TLS 1.3"));
+    }
+
+    #[test]
+    fn a_sha1_certificate_is_described_in_plain_words() {
+        let error = rustls::Error::InvalidCertificate(
+            CertificateError::UnsupportedSignatureAlgorithmContext {
+                signature_algorithm_id: SHA1_WITH_RSA.to_vec(),
+                supported_algorithms: Vec::new(),
+            },
+        );
+
+        let message = describe_rustls_error(&error, "cluster.example.com:5439");
+
+        assert!(message.contains("signed with SHA-1"));
+        assert!(message.contains("Replace it with a SHA-256"));
+    }
+
+    #[test]
+    fn the_sha1_oid_is_recognised_bare_and_der_wrapped() {
+        assert!(is_sha1_oid(SHA1_WITH_RSA));
+
+        let mut wrapped = vec![0x06, SHA1_WITH_RSA.len() as u8];
+        wrapped.extend_from_slice(SHA1_WITH_RSA);
+        assert!(is_sha1_oid(&wrapped));
+    }
+
+    #[test]
+    fn an_unknown_issuer_names_the_root_ca_file_and_require() {
+        let message = describe_rustls_error(
+            &CertificateError::UnknownIssuer.into(),
+            "cluster.example.com:5439",
+        );
+
+        assert!(message.contains("not signed by a trusted CA"));
+        assert!(message.contains("root CA certificate file"));
+        assert!(message.contains("sslmode=require"));
     }
 }

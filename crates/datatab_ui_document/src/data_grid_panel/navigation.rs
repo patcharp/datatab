@@ -5,11 +5,33 @@ use super::{
 };
 use datatab_app::keymap::Command;
 use datatab_components::components::data_table::{Direction, Edge, SortState as TableSortState};
+use datatab_components::controls::Dropdown;
 use datatab_core::{DriverCapabilities, OrderByColumn, Pagination, SortDirection, TableRef};
 use datatab_ui_base::AppStateEntity;
 use gpui::*;
 use std::cmp::Ordering;
 use uuid::Uuid;
+
+/// Keyboard commands that change data or the page, which a running save owns.
+fn command_changes_data_or_page(cmd: Command) -> bool {
+    matches!(
+        cmd,
+        Command::SaveQuery
+            | Command::Undo
+            | Command::Redo
+            | Command::Execute
+            | Command::RunQuery
+            | Command::FindSimilarRows
+            | Command::ClearFilter
+            | Command::RefreshSchema
+            | Command::ResultsNextPage
+            | Command::ResultsPrevPage
+            | Command::PageDown
+            | Command::PageUp
+            | Command::ResultsAddRow
+            | Command::ResultsDeleteRow
+    )
+}
 
 /// Whether the driver behind `profile_id` can order a view on the server.
 ///
@@ -134,6 +156,10 @@ impl DataGridPanel {
         direction: SortDirection,
         cx: &mut Context<Self>,
     ) {
+        if self.document_save_running(cx) {
+            return;
+        }
+
         // A grid whose driver cannot sort offers no sort, so a request from a
         // path that is not the header (the context menu) does nothing.
         if self.table_sort_unavailable(cx).is_some() {
@@ -228,6 +254,10 @@ impl DataGridPanel {
         reason = "current indexes original_order, which apply_local_sort builds and apply_result_search filters in step with result.rows; the order and sort state are reset wherever the rows are replaced"
     )]
     pub(super) fn handle_sort_clear(&mut self, cx: &mut Context<Self>) {
+        if self.document_save_running(cx) {
+            return;
+        }
+
         if self.table_sort_unavailable(cx).is_some() {
             return;
         }
@@ -408,7 +438,8 @@ impl DataGridPanel {
     /// unsaved edits are refused like a refresh, since the reload would drop
     /// them.
     fn page_change_blocked(&self, cx: &mut Context<Self>) -> bool {
-        matches!(self.source, DataSource::QueryResult { .. })
+        self.document_save_running(cx)
+            || matches!(self.source, DataSource::QueryResult { .. })
             || self.reload_blocked_by_pending_edits(cx)
     }
 
@@ -704,16 +735,19 @@ impl DataGridPanel {
     }
 
     pub fn exit_edit_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.focus.switching_input {
-            self.focus.switching_input = false;
+        let switching_input = std::mem::take(&mut self.focus.switching_input);
+        if self.focus.edit_state != EditState::Editing {
             return;
         }
 
-        if self.focus.edit_state == EditState::Editing {
-            self.focus.edit_state = EditState::Navigating;
+        if !Dropdown::keep_focus_after_input_blur(&self.focus_handle, window, cx) {
+            if switching_input {
+                return;
+            }
             window.focus(&self.focus_handle, cx);
-            cx.notify();
         }
+        self.focus.edit_state = EditState::Navigating;
+        cx.notify();
     }
 
     /// Runs `cmd` as a chart key (see `chart::keyboard`) while the result
@@ -811,6 +845,11 @@ impl DataGridPanel {
         }
 
         if self.dispatch_chart_key(cmd, cx) {
+            return true;
+        }
+
+        if self.document_save_running(cx) && command_changes_data_or_page(cmd) {
+            // One gate: a save owns the grid until its reload lands.
             return true;
         }
 
@@ -981,12 +1020,28 @@ impl DataGridPanel {
             }
             Command::CycleResultView => self.cycle_result_view(window, cx),
             Command::SaveQuery if self.commits_document_patches(cx) => {
+                // The Commit button is off while a save runs, nothing has
+                // changed, or the JSON text cannot be read; the key does what
+                // the button does, so it sends and reports nothing then
+                // (#777).
+                let has_pending =
+                    self.has_pending_edits(cx) || self.pending_document_edit_count(cx) > 0;
+                if self.view_config.mode == crate::DataViewMode::Json && !has_pending {
+                    return true;
+                }
+
                 self.commit_document_edits(cx);
                 true
             }
             Command::SaveQuery => {
                 if let Some(table_state) = &self.grid_table.table_state
-                    && table_state.read(cx).has_pending_operations()
+                    && {
+                        let state = table_state.read(cx);
+                        // A value still in the open editor is work this press
+                        // saves, so it reaches the save the way it does once
+                        // Enter stages it (#790).
+                        state.has_pending_operations() || state.is_editing()
+                    }
                 {
                     table_state.update(cx, |state, cx| state.request_save_all(cx));
                     return true;

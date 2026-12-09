@@ -11,10 +11,13 @@ pub mod history_manager_sqlite;
 pub mod hook_executor;
 pub mod keymap;
 pub mod mcp_command;
+#[cfg(feature = "mcp")]
+pub mod pending_approvals;
 pub mod portability;
 pub mod proxy;
 pub mod rpc_services;
 pub mod secret_provider_registry;
+pub mod startup_failure;
 pub mod updates;
 
 pub use access_manager::AppAccessManager;

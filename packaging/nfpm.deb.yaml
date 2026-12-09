@@ -24,6 +24,7 @@ recommends:
   - fontconfig
   - hicolor-icon-theme
   - xdg-utils
+  - zenity
 contents:
   - src: target/${TARGET}/release/datatab
     dst: /usr/bin/${APP_ID}

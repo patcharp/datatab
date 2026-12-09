@@ -1,4 +1,6 @@
 mod keyword;
+mod search_path;
+mod uri_tunnel;
 
 use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
@@ -10,6 +12,7 @@ use std::time::Instant;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use datatab_core::ServerNotice;
 use datatab_core::secrecy::{ExposeSecret, SecretString};
+use datatab_core::ssh_refusal::TUNNEL_NOT_OPENED;
 use datatab_core::{
     AddColumnRequest, AddEnumValueRequest, AddForeignKeyRequest, AlterColumnRequest,
     CodeGenCapabilities, CodeGenScope, CodeGenerator, CodeGeneratorInfo, ColumnInfo, ColumnKind,
@@ -34,7 +37,6 @@ use datatab_core::{
     generate_delete_template, generate_drop_table, generate_insert_template, generate_select_star,
     generate_truncate, generate_update_template, render_semantic_filter_sql, sanitize_uri, ssh_tab,
     strip_leading_comments, validate_ddl_fragment, when_checked, when_unchecked, with_default,
-    with_help,
 };
 use datatab_ssh::{OpenedSshTunnel, SshTunnel};
 use half::f16;
@@ -43,9 +45,9 @@ use postgres::{
     CancelToken as PgCancelToken, Client, NoTls, SimpleQueryMessage,
     fallible_iterator::FallibleIterator,
 };
-use postgres_native_tls::MakeTlsConnector;
 
-use crate::tls::{PgTlsFiles, TlsVerification, build_tls_connector, take_uri_tls_files};
+use crate::tls::adapter::MakeRustlsConnect;
+use crate::tls::{PgTlsFiles, TlsVerification, build_client_config, take_uri_tls_files};
 use serde_json::Value as JsonValue;
 use uuid::Uuid;
 
@@ -662,10 +664,7 @@ pub static POSTGRES_FORM: LazyLock<DriverFormDef> = LazyLock::new(|| DriverFormD
                             ),
                             "use_uri",
                         ),
-                        with_help(
-                            field_password(),
-                            "via Auth Profile · resolved at runtime, never persisted on disk",
-                        ),
+                        field_password(),
                     ],
                 },
             ],
@@ -708,7 +707,11 @@ impl DbDriver for PostgresDriver {
     fn validate_profile(&self, profile: &ConnectionProfile) -> Result<(), DbError> {
         let config = extract_postgres_config(&profile.config)?;
         if config.use_uri {
-            parse_pg_uri_sslmode(config.uri.as_deref().unwrap_or_default())?;
+            let uri = config.uri.as_deref().unwrap_or_default();
+            parse_pg_uri_sslmode(uri)?;
+            if config.ssh_tunnel.is_some() || uri_tunnel::has_saved_ssh(profile) {
+                uri_tunnel::validate(uri)?;
+            }
         } else {
             parse_pg_sslmode(&config.ssl_mode)?;
         }
@@ -728,7 +731,14 @@ impl DbDriver for PostgresDriver {
         let ssh_secret = ssh_secret.map(|value| value.expose_secret());
 
         if config.use_uri {
-            return self.connect_with_uri(config.uri.as_deref().unwrap_or(""), password);
+            let uri = config.uri.as_deref().unwrap_or_default();
+            if let Some(tunnel_config) = &config.ssh_tunnel {
+                return self.connect_uri_via_ssh(uri, password, tunnel_config, ssh_secret);
+            }
+            if uri_tunnel::has_saved_ssh(profile) {
+                return Err(DbError::InvalidProfile(TUNNEL_NOT_OPENED.into()));
+            }
+            return self.connect_with_uri(uri, password);
         }
 
         if let Some(tunnel_config) = &config.ssh_tunnel {
@@ -1223,9 +1233,10 @@ fn connect_postgres(
             .map_err(|e| format_pg_error(&e, params.host, params.port));
     }
 
-    let tls = MakeTlsConnector::new(build_tls_connector(
+    let tls = MakeRustlsConnect::new(build_client_config(
         ssl_mode.tls_verification(),
         params.tls_files,
+        false,
     )?);
 
     match connect_client(&conn_string, ssl_mode, tls.clone(), notices) {
@@ -1248,8 +1259,53 @@ fn connect_postgres(
 /// A server that refuses TLS never gets here: the client already continues in
 /// plaintext on the same socket.
 fn is_tls_negotiation_failure(error: &postgres::Error) -> bool {
-    error.as_db_error().is_none()
-        && std::error::Error::source(error).is_some_and(|source| source.is::<native_tls::Error>())
+    error.as_db_error().is_none() && find_rustls_error(error).is_some()
+}
+
+/// Finds the rustls error inside a `postgres::Error`'s cause chain.
+///
+/// tokio-rustls wraps a handshake failure in `io::Error`; the wire client wraps
+/// that again. The chain is walked rather than matched one level deep, so a
+/// `prefer` retry sees the handshake failure wherever the wrapper put it.
+pub(crate) fn find_rustls_error<'a>(
+    error: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a rustls::Error> {
+    let mut pending: Vec<&(dyn std::error::Error + 'static)> = vec![error];
+    let mut seen = 0;
+    while let Some(source) = pending.pop() {
+        seen += 1;
+        if seen > 32 {
+            break;
+        }
+        if let Some(rustls) = source.downcast_ref::<rustls::Error>() {
+            return Some(rustls);
+        }
+        if let Some(io_error) = source.downcast_ref::<std::io::Error>()
+            && let Some(inner) = io_error.get_ref()
+        {
+            pending.push(inner);
+        }
+        if let Some(next) = source.source() {
+            pending.push(next);
+        }
+    }
+    None
+}
+
+fn prepare_pg_uri(
+    base_uri: &str,
+    password: Option<&str>,
+) -> Result<(String, PgSslMode, PgTlsFiles), DbError> {
+    let uri = inject_password_into_pg_uri(base_uri, password);
+    let uri = with_client_identity(&uri);
+    let ssl_mode = parse_pg_uri_sslmode(&uri)?;
+    let uri = with_protocol_sslmode(&uri)?;
+    let (uri, tls_files) = if is_connection_url(&uri) {
+        take_uri_tls_files(&uri)
+    } else {
+        (uri, PgTlsFiles::default())
+    };
+    Ok((uri, ssl_mode, tls_files))
 }
 
 impl PostgresDriver {
@@ -1258,16 +1314,7 @@ impl PostgresDriver {
         base_uri: &str,
         password: Option<&str>,
     ) -> Result<Box<dyn Connection>, DbError> {
-        let uri = inject_password_into_pg_uri(base_uri, password);
-        let uri = with_client_identity(&uri);
-
-        let ssl_mode = parse_pg_uri_sslmode(&uri)?;
-        let uri = with_protocol_sslmode(&uri)?;
-        let (uri, tls_files) = if is_connection_url(&uri) {
-            take_uri_tls_files(&uri)
-        } else {
-            (uri, PgTlsFiles::default())
-        };
+        let (uri, ssl_mode, tls_files) = prepare_pg_uri(base_uri, password)?;
         let notices = NoticeBuffer::default();
 
         if ssl_mode == PgSslMode::Disable {
@@ -1279,6 +1326,7 @@ impl PostgresDriver {
 
             return Ok(Box::new(PostgresConnection {
                 client: Arc::new(Mutex::new(client)),
+                search_path: Mutex::default(),
                 notices,
                 ssh_tunnel: None,
                 cancel_token,
@@ -1288,9 +1336,13 @@ impl PostgresDriver {
             }));
         }
 
-        let tls = MakeTlsConnector::new(build_tls_connector(
+        let direct = parse_pg_config(&uri, ssl_mode).is_ok_and(|config| {
+            config.get_ssl_negotiation() == postgres::config::SslNegotiation::Direct
+        });
+        let tls = MakeRustlsConnect::new(build_client_config(
             ssl_mode.tls_verification(),
             &tls_files,
+            direct,
         )?);
 
         let (client, cancel_tls) = match connect_client(&uri, ssl_mode, tls.clone(), &notices) {
@@ -1309,8 +1361,37 @@ impl PostgresDriver {
 
         Ok(Box::new(PostgresConnection {
             client: Arc::new(Mutex::new(client)),
+            search_path: Mutex::default(),
             notices,
             ssh_tunnel: None,
+            cancel_token,
+            cancel_tls,
+            active_query: Arc::new(RwLock::new(None)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }))
+    }
+
+    fn connect_uri_via_ssh(
+        &self,
+        uri: &str,
+        password: Option<&str>,
+        tunnel_config: &SshTunnelConfig,
+        ssh_secret: Option<&str>,
+    ) -> Result<Box<dyn Connection>, DbError> {
+        let notices = NoticeBuffer::default();
+        let (client, cancel_tls, tunnel) =
+            uri_tunnel::connect(uri, password, &notices, |host, port| {
+                let opened = datatab_ssh::open_tunnel(tunnel_config, ssh_secret, host, port)?;
+                Ok((opened.tunnel.local_port(), opened.tunnel))
+            })?;
+        let cancel_token = client.cancel_token();
+        log::info!("[CONNECT] PostgreSQL URI connection established via SSH tunnel");
+
+        Ok(Box::new(PostgresConnection {
+            client: Arc::new(Mutex::new(client)),
+            search_path: Mutex::default(),
+            notices,
+            ssh_tunnel: Some(tunnel),
             cancel_token,
             cancel_tls,
             active_query: Arc::new(RwLock::new(None)),
@@ -1338,6 +1419,7 @@ impl PostgresDriver {
 
         Ok(Box::new(PostgresConnection {
             client: Arc::new(Mutex::new(client)),
+            search_path: Mutex::default(),
             notices,
             ssh_tunnel: None,
             cancel_token,
@@ -1400,6 +1482,7 @@ impl PostgresDriver {
 
         Ok(Box::new(PostgresConnection {
             client: Arc::new(Mutex::new(client)),
+            search_path: Mutex::default(),
             notices,
             ssh_tunnel: Some(tunnel),
             cancel_token,
@@ -1572,6 +1655,8 @@ fn parse_pg_uri_sslmode(uri: &str) -> Result<PgSslMode, DbError> {
 
 pub struct PostgresConnection {
     client: Arc<Mutex<Client>>,
+    /// Accessed only while holding the client lock.
+    search_path: Mutex<search_path::SearchPath>,
     /// Notices the server sent on `client`. Only read under the `client`
     /// lock, so a drain sees exactly the notices of the calls made while it
     /// was held.
@@ -1595,7 +1680,7 @@ pub struct PostgresConnection {
 enum CancelTls {
     /// `disable`, or `prefer` after the TLS handshake failed.
     Plain,
-    Tls(MakeTlsConnector),
+    Tls(MakeRustlsConnect),
 }
 
 fn send_cancel_request(token: &PgCancelToken, tls: &CancelTls) -> Result<(), DbError> {
@@ -2020,6 +2105,12 @@ impl Connection for PostgresConnection {
         // notices, so the drained buffer holds only the user's statements.
         self.notices.clear();
 
+        let mut search_path = self
+            .search_path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut skipped_schema = search_path.before_request(&mut client, req);
+
         let routed = if req.read_only.is_required() {
             Some(execute_read_only_request(
                 &mut client,
@@ -2056,14 +2147,21 @@ impl Connection for PostgresConnection {
         };
 
         if let Some(outcome) = routed {
-            let notices = self.notices.take();
+            let mut notices = self.notices.take();
+            if let Some(message) = skipped_schema.take() {
+                notices.push(ServerNotice {
+                    severity: "WARNING".to_string(),
+                    message,
+                });
+            }
+            search_path.after_request(&mut client);
             return outcome.map(|mut result| {
                 result.set_server_notices(notices);
                 result
             });
         }
 
-        let (columns, rows) = {
+        let outcome: Result<_, DbError> = (|| {
             // Prepare the statement first to get column metadata
             let stmt = client.prepare(&req.sql).map_err(|e| {
                 if e.code() == Some(&postgres::error::SqlState::QUERY_CANCELED) {
@@ -2097,10 +2195,19 @@ impl Connection for PostgresConnection {
                 }
             })?;
 
-            (columns, rows)
-        };
+            Ok((columns, rows))
+        })();
 
-        let notices = self.notices.take();
+        let mut notices = self.notices.take();
+        if let Some(message) = skipped_schema.take() {
+            notices.push(ServerNotice {
+                severity: "WARNING".to_string(),
+                message,
+            });
+        }
+        search_path.after_request(&mut client);
+        drop(search_path);
+        let (columns, rows) = outcome?;
         drop(active_query_guard);
         drop(client);
 
@@ -3628,10 +3735,8 @@ fn pg_array_element_type(type_name: &str) -> Option<&'static str> {
 
     let elem = if let Some(stripped) = normalized.strip_prefix('_') {
         stripped
-    } else if let Some(stripped) = normalized.strip_suffix("[]") {
-        stripped.trim()
     } else {
-        return None;
+        normalized.strip_suffix("[]")?.trim()
     };
 
     // Map driver-reported element names to a canonical PostgreSQL type name
@@ -5230,6 +5335,10 @@ impl ConnectionErrorFormatter for PostgresErrorFormatter {
         host: &str,
         port: u16,
     ) -> FormattedError {
+        if let Some(message) = tls_error_message(error, &format!("{host}:{port}")) {
+            return FormattedError::new(message);
+        }
+
         let source = error
             .downcast_ref::<postgres::Error>()
             .map(Self::flatten_error)
@@ -5243,6 +5352,10 @@ impl ConnectionErrorFormatter for PostgresErrorFormatter {
         error: &(dyn std::error::Error + 'static),
         sanitized_uri: &str,
     ) -> FormattedError {
+        if let Some(message) = tls_error_message(error, sanitized_uri) {
+            return FormattedError::new(message);
+        }
+
         let source = error
             .downcast_ref::<postgres::Error>()
             .map(Self::flatten_error)
@@ -5260,6 +5373,92 @@ impl ConnectionErrorFormatter for PostgresErrorFormatter {
 
         FormattedError::new(message)
     }
+}
+
+/// Turns a rustls handshake or certificate error into plain words. The target
+/// is `host:port` for a form or SSH connection and the sanitized URI for a URI
+/// connection; no certificate contents or key material are ever included.
+fn tls_error_message(error: &(dyn std::error::Error + 'static), target: &str) -> Option<String> {
+    find_rustls_error(error).map(|error| describe_rustls_error(error, target))
+}
+
+pub(crate) fn describe_rustls_error(error: &rustls::Error, target: &str) -> String {
+    use rustls::{AlertDescription, CertificateError, InvalidMessage, PeerIncompatible};
+
+    match error {
+        rustls::Error::PeerIncompatible(
+            PeerIncompatible::ServerDoesNotSupportTls12Or13
+            | PeerIncompatible::Tls12NotOffered
+            | PeerIncompatible::Tls12NotOfferedOrEnabled,
+        )
+        | rustls::Error::AlertReceived(AlertDescription::ProtocolVersion)
+        | rustls::Error::InvalidMessage(InvalidMessage::UnknownProtocolVersion) => format!(
+            "TLS handshake with {target} failed: the server only offers TLS 1.0 or TLS 1.1, which DataTab no longer accepts. Upgrade the server to TLS 1.2 or TLS 1.3."
+        ),
+        rustls::Error::InvalidCertificate(
+            CertificateError::UnsupportedSignatureAlgorithmContext {
+                signature_algorithm_id,
+                ..
+            },
+        ) if is_sha1_oid(signature_algorithm_id) => format!(
+            "TLS certificate verification failed for {target}: the server's certificate is signed with SHA-1, which is no longer trusted. Replace it with a SHA-256 (or stronger) certificate."
+        ),
+        rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer) => format!(
+            "TLS certificate verification failed for {target}: the server's certificate is not signed by a trusted CA. Set the root CA certificate file, or choose sslmode=require if you do not intend to verify the CA."
+        ),
+        rustls::Error::InvalidCertificate(CertificateError::NotValidForName) => format!(
+            "TLS hostname verification failed for {target}: the server's certificate does not match the host. Connect using a name on the certificate, or use sslmode=verify-ca."
+        ),
+        rustls::Error::InvalidCertificate(CertificateError::NotValidForNameContext {
+            presented,
+            ..
+        }) if presented.is_empty() => format!(
+            "TLS hostname verification failed for {target}: the server's certificate has no Subject Alternative Name (SAN) entry. Reissue the certificate with a SAN, or use sslmode=verify-ca."
+        ),
+        rustls::Error::InvalidCertificate(CertificateError::NotValidForNameContext { .. }) => {
+            format!(
+                "TLS hostname verification failed for {target}: the server's certificate does not match the host. Connect using a name on the certificate, or use sslmode=verify-ca."
+            )
+        }
+        rustls::Error::InvalidCertificate(
+            CertificateError::Expired
+            | CertificateError::ExpiredContext { .. }
+            | CertificateError::NotValidYet
+            | CertificateError::NotValidYetContext { .. },
+        ) => format!(
+            "TLS certificate verification failed for {target}: the server's certificate has expired or is not yet valid."
+        ),
+        rustls::Error::InvalidCertificate(CertificateError::Other(other))
+            if format!("{other:?}").contains("CaUsedAsEndEntity") =>
+        {
+            format!(
+                "TLS certificate verification failed for {target}: the server presented a CA certificate (CA:TRUE) instead of a server leaf certificate."
+            )
+        }
+        _ => format!("TLS handshake with {target} failed: {error}"),
+    }
+}
+
+/// The bare and DER-wrapped forms of the SHA-1 signature OIDs webpki can
+/// report: sha1WithRSA, ecdsa-with-SHA1, dsa-with-SHA1 and the obsolete
+/// 1.3.14.3.2.29.
+fn is_sha1_oid(oid: &[u8]) -> bool {
+    let oid = oid
+        .strip_prefix(&[0x06])
+        .and_then(|rest| {
+            let (length, body) = rest.split_first()?;
+            let (oid_body, trailing) = body.split_at_checked(usize::from(*length))?;
+            (trailing.is_empty() || trailing == [0x05, 0x00]).then_some(oid_body)
+        })
+        .unwrap_or(oid);
+
+    matches!(
+        oid,
+        [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x05]
+            | [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x01]
+            | [0x2a, 0x86, 0x48, 0xce, 0x38, 0x04, 0x03]
+            | [0x2b, 0x0e, 0x03, 0x02, 0x1d]
+    )
 }
 
 static POSTGRES_ERROR_FORMATTER: PostgresErrorFormatter = PostgresErrorFormatter;
@@ -6699,6 +6898,7 @@ fn get_schema_routines(
 #[cfg(test)]
 mod tests {
     mod sslmode;
+    mod tls_errors;
     mod tls_metadata;
     mod uri_error_redaction;
 

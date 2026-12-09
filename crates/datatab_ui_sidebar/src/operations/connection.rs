@@ -907,6 +907,34 @@ impl Sidebar {
         self.disconnect_profile(profile_id, cx);
     }
 
+    /// Disconnects the connection of the selected tree row. A connection row,
+    /// or any row under that connection, names it; no selection, a folder that
+    /// belongs to no connection, and a connection that is not live do nothing.
+    /// A running query still goes through [`Self::request_disconnect`], so the
+    /// host asks before the connection drops, as the menu entry does.
+    pub fn disconnect_selected_connection(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(entry) = self.active_tree_state().read(cx).selected_entry().cloned() else {
+            return false;
+        };
+
+        let item_id = entry.item().id.to_string();
+        let Some(profile_id) = Self::extract_profile_id_from_item(&item_id) else {
+            return false;
+        };
+
+        if !self
+            .app_state
+            .read(cx)
+            .connections()
+            .contains_key(&profile_id)
+        {
+            return false;
+        }
+
+        self.request_disconnect(profile_id, cx);
+        true
+    }
+
     pub fn disconnect_profile(&mut self, profile_id: Uuid, cx: &mut Context<Self>) {
         let Some(profile) = self
             .app_state

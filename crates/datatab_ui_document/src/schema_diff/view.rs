@@ -1768,13 +1768,14 @@ impl SchemaDiffDocument {
         });
         let connection_id = self.profile_id.to_string();
 
-        let enqueue = self.app_state.update(cx, |app, _| {
-            app.request_mcp_execution(
+        let enqueue = self.app_state.update(cx, |app, cx| {
+            app.request_mcp_execution_and_emit(
                 "user".to_string(),
                 connection_id,
                 "schema_diff.apply".to_string(),
                 classification,
                 payload,
+                cx,
             )
         });
 

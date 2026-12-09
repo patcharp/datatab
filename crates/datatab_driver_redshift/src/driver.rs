@@ -1,4 +1,5 @@
 mod keyword;
+mod uri_tunnel;
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
@@ -6,13 +7,14 @@ use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::Duration;
 
 use datatab_core::secrecy::{ExposeSecret, SecretString};
+use datatab_core::ssh_refusal::TUNNEL_NOT_OPENED;
 use datatab_core::{
     Connection, ConnectionProfile, DatabaseCategory, DbConfig, DbDriver, DbError, DbKind,
     DeploymentClass, DriverCapabilities, DriverFormDef, DriverKey, DriverMetadata, FormFieldKind,
     FormSection, FormTab, FormValues, Icon, OrderByMode, PaginationStyle, PlaceholderStyle,
     QueryCapabilities, QueryLanguage, SshTunnelConfig, SyntaxInfo, TransactionCapabilities,
     TransferFamily, WhereOperator, field_password, field_required, field_use_uri, ssh_tab,
-    when_checked, when_unchecked, with_default, with_help,
+    when_checked, when_unchecked, with_default,
 };
 use datatab_ssh::OpenedSshTunnel;
 use postgres::Config;
@@ -224,10 +226,7 @@ pub static REDSHIFT_FORM: LazyLock<DriverFormDef> = LazyLock::new(|| DriverFormD
                             ),
                             "use_uri",
                         ),
-                        with_help(
-                            field_password(),
-                            "via Auth Profile · resolved at runtime, never persisted on disk",
-                        ),
+                        field_password(),
                     ],
                 },
             ],
@@ -387,7 +386,11 @@ impl DbDriver for RedshiftDriver {
     fn validate_profile(&self, profile: &ConnectionProfile) -> Result<(), DbError> {
         let config = extract_redshift_config(&profile.config)?;
         if config.use_uri {
-            redshift_uri_sslmode(config.uri.as_deref().unwrap_or_default())?;
+            let uri = config.uri.as_deref().unwrap_or_default();
+            redshift_uri_sslmode(uri)?;
+            if config.ssh_tunnel.is_some() || uri_tunnel::has_saved_ssh(profile) {
+                uri_tunnel::validate(uri)?;
+            }
         } else {
             RedshiftSslMode::parse(&config.ssl_mode)?;
         }
@@ -407,11 +410,20 @@ impl DbDriver for RedshiftDriver {
         let ssh_secret = ssh_secret.map(|value| value.expose_secret());
 
         if config.use_uri {
-            return self.connect_with_uri(
-                config.uri.as_deref().unwrap_or(""),
-                password,
-                &config.tls_certs,
-            );
+            let uri = config.uri.as_deref().unwrap_or_default();
+            if let Some(tunnel_config) = &config.ssh_tunnel {
+                return self.connect_uri_via_ssh(
+                    uri,
+                    password,
+                    &config.tls_certs,
+                    tunnel_config,
+                    ssh_secret,
+                );
+            }
+            if uri_tunnel::has_saved_ssh(profile) {
+                return Err(DbError::InvalidProfile(TUNNEL_NOT_OPENED.into()));
+            }
+            return self.connect_with_uri(uri, password, &config.tls_certs);
         }
 
         if let Some(tunnel_config) = &config.ssh_tunnel {
@@ -622,13 +634,23 @@ fn strip_sslmode_query_param(uri: &str) -> String {
     }
 }
 
+fn build_uri_config(
+    base_uri: &str,
+    password: Option<&str>,
+) -> Result<(Config, RedshiftSslMode), DbError> {
+    parse_uri_config(base_uri, password, |error| {
+        format_redshift_uri_error(&error, base_uri)
+    })
+}
+
 /// Builds the `postgres::Config` for a URI connection: resolves the ssl mode,
 /// strips it from the URI so the wire parser accepts every libpq value, applies
 /// the default connect timeout when the URI omits one, and reports the resolved
 /// ssl mode so the connector policy can be applied uniformly.
-fn build_uri_config(
+fn parse_uri_config(
     base_uri: &str,
     password: Option<&str>,
+    map_parse_error: impl FnOnce(postgres::Error) -> DbError,
 ) -> Result<(Config, RedshiftSslMode), DbError> {
     let normalized = normalize_redshift_uri_scheme(base_uri);
     let uri = inject_password_into_uri(&normalized, password);
@@ -645,9 +667,7 @@ fn build_uri_config(
             .join(" ")
     };
 
-    let mut config = stripped
-        .parse::<Config>()
-        .map_err(|e| format_redshift_uri_error(&e, base_uri))?;
+    let mut config = stripped.parse::<Config>().map_err(map_parse_error)?;
 
     config.ssl_mode(ssl_mode.config_ssl_mode());
 
@@ -726,6 +746,33 @@ impl RedshiftDriver {
             cancel_tls,
             active_query: Arc::new(RwLock::new(None)),
             cancelled: Arc::new(AtomicBool::new(false)),
+            search_path: Mutex::default(),
+        }))
+    }
+
+    fn connect_uri_via_ssh(
+        &self,
+        uri: &str,
+        password: Option<&str>,
+        tls_certs: &RedshiftTlsCerts,
+        tunnel_config: &SshTunnelConfig,
+        ssh_secret: Option<&str>,
+    ) -> Result<Box<dyn Connection>, DbError> {
+        let (client, cancel_tls, tunnel) =
+            uri_tunnel::connect(uri, password, tls_certs, |host, port| {
+                let opened = datatab_ssh::open_tunnel(tunnel_config, ssh_secret, host, port)?;
+                Ok((opened.tunnel.local_port(), opened.tunnel))
+            })?;
+        let cancel_token = client.cancel_token();
+
+        Ok(Box::new(RedshiftConnection {
+            client: Arc::new(Mutex::new(client)),
+            ssh_tunnel: Some(tunnel),
+            cancel_token,
+            cancel_tls,
+            active_query: Arc::new(RwLock::new(None)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            search_path: Mutex::default(),
         }))
     }
 
@@ -759,6 +806,7 @@ impl RedshiftDriver {
             cancel_tls,
             active_query: Arc::new(RwLock::new(None)),
             cancelled: Arc::new(AtomicBool::new(false)),
+            search_path: Mutex::default(),
         }))
     }
 
@@ -798,6 +846,7 @@ impl RedshiftDriver {
             cancel_tls,
             active_query: Arc::new(RwLock::new(None)),
             cancelled: Arc::new(AtomicBool::new(false)),
+            search_path: Mutex::default(),
         }))
     }
 }

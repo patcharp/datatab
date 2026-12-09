@@ -1,5 +1,7 @@
 use super::*;
 
+use crate::query_builder::keyboard::row_id;
+
 impl QueryBuilderPanel {
     /// Replaces the root filter node.
     pub fn set_filter(&mut self, filter: Option<FilterNode>, cx: &mut Context<Self>) {
@@ -170,6 +172,7 @@ impl QueryBuilderPanel {
             &state,
             window,
             move |this, entity, event: &InputEvent, window, cx| {
+                this.track_input_event(entity, event, cx);
                 if matches!(event, InputEvent::Change) {
                     let text = entity.read(cx).value().to_string();
                     this.set_predicate_value(path.clone(), text, cx);
@@ -251,6 +254,7 @@ impl QueryBuilderPanel {
             &state,
             window,
             move |this, entity, event: &InputEvent, window, cx| {
+                this.track_input_event(entity, event, cx);
                 if matches!(event, InputEvent::Change) {
                     let text = entity.read(cx).value().to_string();
                     this.set_predicate_column_ref(path.clone(), text, cx);
@@ -351,12 +355,13 @@ impl QueryBuilderPanel {
         cx: &mut Context<Self>,
     ) {
         self.next_node_id += 1;
+        let new_node_id = self.next_node_id;
         let new_pred = FilterNode::Predicate(Predicate {
             source_alias: source_alias.to_string(),
             column: column.to_string(),
             comparator: Comparator::Eq,
             value: PredicateValue::Single(LiteralValue::Text(String::new())),
-            node_id: self.next_node_id,
+            node_id: new_node_id,
         });
 
         let tree = match target {
@@ -381,6 +386,9 @@ impl QueryBuilderPanel {
             FilterTarget::Having => self.pending_having_input_sweep = true,
         }
         self.refresh_preview_and_notify(cx);
+        self.place_rail_cursor(&row_id::filter_predicate(target, new_node_id), None, cx);
+        self.pending_builder_focus =
+            Some(PendingBuilderFocus::FilterPredicate(target, new_node_id));
     }
 
     /// Adds a new empty sub-group to the filter tree identified by `target`.
@@ -400,16 +408,33 @@ impl QueryBuilderPanel {
             FilterTarget::Having => &mut self.current_spec.having,
         };
 
-        match tree {
+        // An empty group draws no predicate row of its own, so the keyboard
+        // goes to the rail on the group's row. Its index is where the insert
+        // appends it: the last child of the group at `parent_path`.
+        let row = match tree {
             None => {
                 *tree = Some(new_group);
+                Some(row_id::filter_group(target, &[]))
             }
             Some(root) => {
+                let index =
+                    filter_node_at_path_mut(root, &parent_path).and_then(|node| match node {
+                        FilterNode::Group { children, .. } => Some(children.len()),
+                        _ => None,
+                    });
                 insert_filter_at_path(root, &parent_path, new_group);
+                index.map(|index| {
+                    let mut path = parent_path;
+                    path.push(index);
+                    row_id::filter_group(target, &path)
+                })
             }
-        }
+        };
 
         self.refresh_preview_and_notify(cx);
+        if let Some(row) = row {
+            self.pending_builder_focus = Some(PendingBuilderFocus::RailRow(row));
+        }
     }
 
     /// Removes the node at `path` from the filter tree identified by `target`.
@@ -589,6 +614,7 @@ impl QueryBuilderPanel {
             &state,
             window,
             move |this, entity, event: &InputEvent, window, cx| {
+                this.track_input_event(entity, event, cx);
                 if matches!(event, InputEvent::Change) {
                     let text = entity.read(cx).value().to_string();
                     this.set_predicate_value_for(FilterTarget::Having, path.clone(), text, cx);
@@ -633,6 +659,7 @@ impl QueryBuilderPanel {
             &state,
             window,
             move |this, entity, event: &InputEvent, window, cx| {
+                this.track_input_event(entity, event, cx);
                 if matches!(event, InputEvent::Change) {
                     let text = entity.read(cx).value().to_string();
                     this.set_predicate_column_ref_for(FilterTarget::Having, path.clone(), text, cx);

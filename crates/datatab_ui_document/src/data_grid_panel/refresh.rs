@@ -36,13 +36,14 @@ impl DataGridPanel {
                     };
 
                     entity.update(cx, |panel, cx| {
-                        // A tick with unsaved edits is skipped rather than
-                        // reported: the reload would drop them, and a warning
-                        // on every interval would be noise.
+                        // A tick with unsaved edits, in the grid or the JSON
+                        // view, is skipped rather than reported: the reload
+                        // would drop them, and a warning on every interval
+                        // would be noise.
                         if !panel.refresh.refresh_policy.is_auto()
                             || !panel.supports_auto_refresh()
                             || panel.runner.is_primary_active()
-                            || panel.has_pending_edits(cx)
+                            || panel.has_edits_a_reload_would_drop(cx)
                         {
                             return;
                         }

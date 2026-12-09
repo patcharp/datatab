@@ -1,7 +1,8 @@
 use super::SettingsEvent;
 use super::SettingsSection;
 use super::SettingsSectionId;
-use super::form_section::FormSection;
+use super::confirmation::{ConfirmAction, Confirmation};
+use super::form_section::{FormLoad, FormSection, form_discard_confirmation};
 use super::section_trait::SectionFocusEvent;
 use crate::labels::{hooks_delete_message, hooks_delete_unreadable_message};
 use datatab_app::config_loader::EditableGlobalHook;
@@ -11,7 +12,6 @@ use datatab_core::{HookExecutionMode, ScriptLanguage};
 use datatab_ui_base::{AppStateChanged, AppStateEntity};
 use gpui::prelude::*;
 use gpui::*;
-use gpui_component::dialog::{Dialog, DialogButtonProps};
 use gpui_component::input::EditorState;
 use std::collections::HashMap;
 
@@ -211,6 +211,7 @@ pub(super) struct HooksSection {
     pub(super) editing_hook_id: Option<String>,
     pub(super) pending_delete_hook_id: Option<String>,
     pub(super) pending_delete_protected_row_id: Option<String>,
+    pub(super) pending_form_load: Option<FormLoad<String>>,
     pub(super) input_hook_id: Entity<InputState>,
     pub(super) hook_kind_dropdown: Entity<Dropdown>,
     pub(super) hook_kind_selection: HookKindSelection,
@@ -434,6 +435,7 @@ impl HooksSection {
             editing_hook_id: None,
             pending_delete_hook_id: None,
             pending_delete_protected_row_id: None,
+            pending_form_load: None,
             input_hook_id,
             hook_kind_dropdown,
             hook_kind_selection: HookKindSelection::Command,
@@ -544,6 +546,7 @@ impl HooksSection {
 impl FormSection for HooksSection {
     type Focus = HookFocus;
     type FormField = HookFormField;
+    type Entry = String;
 
     fn focus_area(&self) -> Self::Focus {
         self.hook_focus
@@ -611,6 +614,47 @@ impl FormSection for HooksSection {
                 | HookFormField::EnvDenylist
                 | HookFormField::Timeout
         )
+    }
+
+    fn loaded_entry(&self) -> Option<Self::Entry> {
+        self.editing_hook_id.clone()
+    }
+
+    fn has_unsaved_form_changes(&self, cx: &App) -> bool {
+        self.has_unsaved_hook_changes(cx)
+    }
+
+    fn load_form_entry(
+        &mut self,
+        entry: Option<Self::Entry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match entry {
+            Some(hook_id) => {
+                let ids = self.hook_sorted_ids();
+                if let Some(index) = ids.iter().position(|id| *id == hook_id) {
+                    self.hook_select_index(index, window, cx);
+                }
+            }
+            None => self.clear_hook_form(window, cx),
+        }
+    }
+
+    fn discard_dialog_title(&self) -> &'static str {
+        "settings.hooks.discard_dialog_title"
+    }
+
+    fn discard_dialog_body(&self) -> &'static str {
+        "settings.hooks.discard_dialog.body"
+    }
+
+    fn pending_form_load(&self) -> Option<&FormLoad<Self::Entry>> {
+        self.pending_form_load.as_ref()
+    }
+
+    fn set_pending_form_load(&mut self, load: Option<FormLoad<Self::Entry>>) {
+        self.pending_form_load = load;
     }
 
     fn focus_current_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -691,22 +735,6 @@ impl EventEmitter<SettingsEvent> for HooksSection {}
 
 impl Render for HooksSection {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let show_hook_delete = self.pending_delete_hook_id.is_some();
-        let hook_delete_name = self.pending_delete_hook_id.clone().unwrap_or_default();
-        let show_protected_delete = self.pending_delete_protected_row_id.is_some();
-        let protected_delete_label = self
-            .pending_delete_protected_row_id
-            .as_ref()
-            .and_then(|row_id| {
-                self.app_state
-                    .read(cx)
-                    .protected_hook_rows()
-                    .iter()
-                    .find(|row| &row.row_id == row_id)
-                    .map(|row| row.row_name.clone().unwrap_or_else(|| row.row_id.clone()))
-            })
-            .unwrap_or_default();
-
         div()
             .size_full()
             .min_h_0()
@@ -714,64 +742,43 @@ impl Render for HooksSection {
             .flex_col()
             .overflow_hidden()
             .child(self.render_hooks_section(cx))
-            .when(show_hook_delete, |element| {
-                let entity = cx.entity().clone();
-                let entity_cancel = entity.clone();
+    }
+}
 
-                element.child(
-                    Dialog::new(cx)
-                        .title(datatab_i18n::t!("hooks.delete.title"))
-                        .button_props(DialogButtonProps::default().show_cancel(true))
-                        .overlay_closable(false)
-                        .close_button(false)
-                        .on_ok(move |_, window, cx| {
-                            entity.update(cx, |section, cx| {
-                                section.confirm_delete_hook(window, cx);
-                            });
-                            true
-                        })
-                        .on_cancel(move |_, _, cx| {
-                            entity_cancel.update(cx, |section, cx| {
-                                section.cancel_delete_hook(cx);
-                            });
-                            true
-                        })
-                        .child(
-                            div()
-                                .text_sm()
-                                .child(hooks_delete_message(&hook_delete_name)),
-                        ),
-                )
-            })
-            .when(show_protected_delete, |element| {
-                let entity = cx.entity().clone();
-                let entity_cancel = entity.clone();
+impl HooksSection {
+    pub(super) fn confirmation(&self, entity: &Entity<Self>, cx: &App) -> Option<Confirmation> {
+        if let Some(hook_id) = &self.pending_delete_hook_id {
+            return Some(Confirmation::new(
+                entity,
+                datatab_i18n::t!("hooks.delete.title"),
+                hooks_delete_message(hook_id),
+                ConfirmAction::Delete,
+                Self::confirm_delete_hook,
+                Self::cancel_delete_hook,
+            ));
+        }
 
-                element.child(
-                    Dialog::new(cx)
-                        .title(datatab_i18n::t!("hooks.delete_unreadable.title"))
-                        .button_props(DialogButtonProps::default().show_cancel(true))
-                        .overlay_closable(false)
-                        .close_button(false)
-                        .on_ok(move |_, _, cx| {
-                            entity.update(cx, |section, cx| {
-                                section.confirm_delete_protected_row(cx);
-                            });
-                            true
-                        })
-                        .on_cancel(move |_, _, cx| {
-                            entity_cancel.update(cx, |section, cx| {
-                                section.cancel_delete_protected_row(cx);
-                            });
-                            true
-                        })
-                        .child(
-                            div()
-                                .text_sm()
-                                .child(hooks_delete_unreadable_message(&protected_delete_label)),
-                        ),
-                )
-            })
+        if let Some(row_id) = self.pending_delete_protected_row_id.as_ref() {
+            let label = self
+                .app_state
+                .read(cx)
+                .protected_hook_rows()
+                .iter()
+                .find(|row| &row.row_id == row_id)
+                .map(|row| row.row_name.as_deref().unwrap_or(&row.row_id))
+                .unwrap_or_default();
+            return Some(Confirmation::new(
+                entity,
+                datatab_i18n::t!("hooks.delete_unreadable.title"),
+                hooks_delete_unreadable_message(label),
+                ConfirmAction::Delete,
+                |section, _, cx| section.confirm_delete_protected_row(cx),
+                Self::cancel_delete_protected_row,
+            ));
+        }
+
+        self.pending_form_load.as_ref()?;
+        form_discard_confirmation(entity, self)
     }
 }
 
@@ -895,6 +902,8 @@ mod tests {
         "hooks.delete.message",
         "hooks.delete_unreadable.title",
         "hooks.delete_unreadable.message",
+        "settings.hooks.discard_dialog_title",
+        "settings.hooks.discard_dialog.body",
         "hooks.action.delete",
         "hooks.action.update",
         "hooks.action.create",

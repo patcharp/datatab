@@ -387,10 +387,6 @@ fn render_fields(
                 .when(!is_editing, |d| {
                     d.cursor_pointer()
                         .on_click(move |event: &ClickEvent, window, cx| {
-                            state_for_click.update(cx, |state, cx| {
-                                state.focus(window, cx);
-                            });
-
                             // Whether the field can actually be edited is
                             // `start_editing`'s call — read-only columns,
                             // non-editable results, and unsupported cell kinds
@@ -401,6 +397,10 @@ fn render_fields(
                                 });
                                 return;
                             }
+
+                            state_for_click.update(cx, |state, cx| {
+                                state.focus(window, cx);
+                            });
 
                             let modifiers = event.modifiers();
                             state_for_click.update(cx, |state, cx| {

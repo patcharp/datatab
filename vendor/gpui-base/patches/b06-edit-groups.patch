@@ -1,0 +1,779 @@
+diff --git a/src/input/base/state.rs b/src/input/base/state.rs
+index 49a9bfd..783bd9f 100644
+--- a/src/input/base/state.rs
++++ b/src/input/base/state.rs
+@@ -415,6 +415,13 @@ pub enum EditAnchorAffinity {
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+ pub struct EditAnchor(u64);
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum EditGroupClosure {
++    Closed,
++    Pending,
++    NotOwner,
++}
++
+ pub struct InputBaseState<M: InputModeKind> {
+     /// State only this mode needs. See [`InputModeKind::Extras`].
+     pub(crate) extras: M::Extras,
+@@ -465,6 +472,7 @@ pub struct InputBaseState<M: InputModeKind> {
+     pub(super) selected_word_range: Option<CursorSelection>,
+     /// The marked range is the temporary insert text on IME typing.
+     pub(super) ime_marked_range: Option<CursorSelection>,
++    pending_edit_group_end: Option<u64>,
+     /// Presentation-only caret offset, bound to the selection that installed it.
+     pub(super) visual_caret: Option<(usize, CursorSelection)>,
+     pub(super) last_layout: Option<LastLayout>,
+@@ -850,6 +858,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+             selections: Selections::default(),
+             selected_word_range: None,
+             ime_marked_range: None,
++            pending_edit_group_end: None,
+             visual_caret: None,
+             input_bounds: Bounds::default(),
+             selecting: false,
+@@ -1049,6 +1058,76 @@ impl<M: InputModeKind> InputBaseState<M> {
+         (0, 0, None)
+     }
+ 
++    /// Start an editor-owned undo group. Returns false if another group or a
++    /// native composition is still active. The caller owns ending it on blur.
++    pub fn begin_edit_group(&mut self, id: u64) -> bool {
++        if self.pending_edit_group_end.is_some()
++            || self.ime_marked_range.is_some()
++            || self.undo_manager.has_open_transaction()
++        {
++            return false;
++        }
++        if !self.undo_manager.begin_edit_group(id) {
++            return false;
++        }
++        self.undo_manager
++            .snapshot_group_selections(self.selections.iter().copied().collect());
++        true
++    }
++
++    /// End exactly this group. Returns false if the ID is not active or a
++    /// native composition remains outstanding; retry after its commit/unmark.
++    pub fn end_edit_group(&mut self, id: u64) -> bool {
++        if self.ime_marked_range.is_some() || self.undo_manager.has_open_transaction() {
++            return false;
++        }
++        if self.undo_manager.owns_edit_group(id) {
++            self.undo_manager
++                .snapshot_group_selections_after(id, self.selections.iter().copied().collect());
++        }
++        let closed = self.undo_manager.end_edit_group(id);
++        if closed {
++            self.pending_edit_group_end = None;
++        }
++        closed
++    }
++
++    /// End exactly this group and drop the undo entry it recorded, for a
++    /// group whose edits cancelled out. Returns false, leaving the group
++    /// active, if the ID is not active or a composition or transaction is open.
++    pub(crate) fn discard_edit_group(&mut self, id: u64) -> bool {
++        if self.ime_marked_range.is_some() || self.undo_manager.has_open_transaction() {
++            return false;
++        }
++        let discarded = self.undo_manager.discard_edit_group(id);
++        if discarded {
++            self.pending_edit_group_end = None;
++        }
++        discarded
++    }
++
++    /// Request closure of exactly this editor-owned group after native composition ends.
++    pub fn request_end_edit_group(&mut self, id: u64) -> EditGroupClosure {
++        if !self.undo_manager.owns_edit_group(id) {
++            return EditGroupClosure::NotOwner;
++        }
++        if self.ime_marked_range.is_some() || self.undo_manager.has_open_transaction() {
++            self.pending_edit_group_end = Some(id);
++            EditGroupClosure::Pending
++        } else {
++            self.end_edit_group(id);
++            EditGroupClosure::Closed
++        }
++    }
++
++    fn finish_pending_edit_group(&mut self) {
++        if self.ime_marked_range.is_none() && !self.undo_manager.has_open_transaction() {
++            if let Some(id) = self.pending_edit_group_end.take() {
++                self.undo_manager.end_edit_group(id);
++            }
++        }
++    }
++
+     /// Set the value of the input field: plain text, or [`InputContent`] to
+     /// restore text together with its inline tokens. Editing history is
+     /// cleared and no [`InputEvent::Change`] is emitted.
+@@ -1064,6 +1143,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+         cx: &mut Context<Self>,
+     ) {
+         let content = value.into();
++        self.pending_edit_group_end = None;
+         self.inline_tokens = None;
+         self.undo_manager.set_ignoring(true);
+         self.emit_events = false;
+@@ -1253,6 +1333,14 @@ impl<M: InputModeKind> InputBaseState<M> {
+             return;
+         }
+ 
++        if readonly {
++            // The displayed preedit is already in the buffer. Commit it before
++            // locking out platform callbacks so the pending group can close.
++            if self.ime_marked_range.take().is_some() {
++                self.undo_manager.commit_transaction();
++                self.finish_pending_edit_group();
++            }
++        }
+         self.readonly = readonly;
+         if readonly {
+             M::hide_context_menu(self, cx);
+@@ -3040,10 +3128,14 @@ impl<M: InputModeKind> InputBaseState<M> {
+ 
+     pub(super) fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
+         self.replay_history(true, window, cx);
++        self.ime_marked_range = None;
++        self.finish_pending_edit_group();
+     }
+ 
+     pub(super) fn redo(&mut self, _: &Redo, window: &mut Window, cx: &mut Context<Self>) {
+         self.replay_history(false, window, cx);
++        self.ime_marked_range = None;
++        self.finish_pending_edit_group();
+     }
+ 
+     fn replay_history(&mut self, undo: bool, window: &mut Window, cx: &mut Context<Self>) {
+@@ -4317,6 +4409,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
+     fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+         self.ime_marked_range = None;
+         self.undo_manager.commit_transaction();
++        self.finish_pending_edit_group();
+     }
+ 
+     /// Replace text in range.
+@@ -4438,6 +4531,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
+             }
+             if ends_composition {
+                 self.undo_manager.commit_transaction();
++                self.finish_pending_edit_group();
+             }
+ 
+             if !self.silent_replace_text {
+@@ -4552,6 +4646,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
+             self.undo_manager
+                 .record_selections(vec![selection_before], vec![*self.active_selection()]);
+             self.undo_manager.commit_transaction();
++            self.finish_pending_edit_group();
+         }
+         self.update_preferred_column();
+         self.update_search(cx);
+@@ -4696,6 +4791,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
+         }
+         if new_text.is_empty() {
+             self.undo_manager.commit_transaction();
++            self.finish_pending_edit_group();
+         }
+         cx.notify();
+     }
+@@ -8402,6 +8498,281 @@ mod tests {
+         });
+     }
+ 
++    #[gpui::test]
++    #[gpui::test]
++    fn edit_group_readonly_finalizes_displayed_preedit(cx: &mut TestAppContext) {
++        let input_view = InputView::build_textarea(cx, |state| state.default_value("abc"));
++        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
++        cx.update(|window, cx| {
++            input_view.input.update(cx, |state, cx| {
++                assert!(state.begin_edit_group(1));
++                state.replace_text_in_range(None, "x", window, cx);
++                state.replace_and_mark_text_in_range(None, "あ", None, window, cx);
++                let displayed = state.value().to_string();
++                assert_eq!(state.request_end_edit_group(1), EditGroupClosure::Pending);
++                state.set_readonly(true, cx);
++                assert_eq!(state.value(), displayed);
++                assert!(state.ime_marked_range.is_none());
++                assert!(!state.undo_manager.has_open_transaction());
++                assert!(!state.end_edit_group(1));
++                state.set_readonly(true, cx);
++                state.replace_text_in_range(None, "late", window, cx);
++                state.replace_and_mark_text_in_range(None, "late", None, window, cx);
++                state.unmark_text(window, cx);
++                assert_eq!(state.value(), displayed);
++                assert!(state.ime_marked_range.is_none());
++                state.set_readonly(false, cx);
++                state.undo(&Undo, window, cx);
++                assert_eq!(state.value(), "abc");
++                assert!(state.begin_edit_group(2));
++                assert!(state.end_edit_group(2));
++            });
++        });
++    }
++
++    #[gpui::test]
++    fn edit_group_deferred_native_commit(cx: &mut TestAppContext) {
++        let input_view = InputView::build_textarea(cx, |state| state.default_value("abc"));
++        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
++        cx.update(|window, cx| {
++            input_view.input.update(cx, |state, cx| {
++                assert!(state.begin_edit_group(1));
++                state.replace_text_in_range(None, "a", window, cx);
++                state.replace_and_mark_text_in_range(None, "n", None, window, cx);
++                assert_eq!(state.request_end_edit_group(2), EditGroupClosure::NotOwner);
++                assert_eq!(state.request_end_edit_group(1), EditGroupClosure::Pending);
++                assert!(!state.begin_edit_group(2));
++                state.replace_text_in_range(None, "你", window, cx);
++                state.unmark_text(window, cx);
++                assert!(!state.end_edit_group(1));
++                assert!(state.begin_edit_group(2));
++                state.replace_text_in_range(None, "!", window, cx);
++                state.unmark_text(window, cx);
++                assert_eq!(state.request_end_edit_group(1), EditGroupClosure::NotOwner);
++                assert!(state.end_edit_group(2));
++                state.undo(&Undo, window, cx);
++                assert_eq!(state.value(), "a你abc");
++                state.undo(&Undo, window, cx);
++                assert_eq!(state.value(), "abc");
++            });
++        });
++    }
++
++    #[gpui::test]
++    fn edit_group_pending_closure_paths(cx: &mut TestAppContext) {
++        let input_view = InputView::build_textarea(cx, |state| state.default_value("abc"));
++        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
++        cx.update(|window, cx| {
++            input_view.input.update(cx, |state, cx| {
++                assert!(state.begin_edit_group(1));
++                state.replace_and_mark_text_in_range(None, "n", None, window, cx);
++                assert_eq!(state.request_end_edit_group(1), EditGroupClosure::Pending);
++                state.replace_text_in_range(None, "你", window, cx);
++                assert!(state.begin_edit_group(2));
++                state.unmark_text(window, cx);
++                assert!(state.end_edit_group(2));
++
++                assert!(state.begin_edit_group(3));
++                state.replace_and_mark_text_in_range(None, "m", None, window, cx);
++                assert_eq!(state.request_end_edit_group(3), EditGroupClosure::Pending);
++                state.undo(&Undo, window, cx);
++                assert!(state.begin_edit_group(4));
++                assert!(state.end_edit_group(4));
++
++                assert!(state.begin_edit_group(5));
++                state.replace_and_mark_text_in_range(None, "x", None, window, cx);
++                assert_eq!(state.request_end_edit_group(5), EditGroupClosure::Pending);
++                state.redo(&Redo, window, cx);
++                assert!(state.begin_edit_group(6));
++                assert!(state.end_edit_group(6));
++
++                assert!(state.begin_edit_group(7));
++                state.replace_and_mark_text_in_range(None, "y", None, window, cx);
++                assert_eq!(state.request_end_edit_group(7), EditGroupClosure::Pending);
++                state.replace_and_mark_text_in_range(None, "", None, window, cx);
++                assert!(state.begin_edit_group(8));
++                assert!(state.end_edit_group(8));
++
++                assert!(state.begin_edit_group(9));
++                state.replace_and_mark_text_in_range(None, "z", None, window, cx);
++                assert_eq!(state.request_end_edit_group(9), EditGroupClosure::Pending);
++                state.set_value("reset".to_string(), window, cx);
++                assert!(state.begin_edit_group(10));
++                assert!(state.end_edit_group(10));
++            });
++        });
++    }
++
++    #[gpui::test]
++    fn edit_group_restores_selection_before_programmatic_replacement(cx: &mut TestAppContext) {
++        let input_view = InputView::build_textarea(cx, |state| state.default_value("abcdef"));
++        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
++        cx.update(|window, cx| {
++            input_view.input.update(cx, |state, cx| {
++                state.set_cursor_to(2);
++                assert!(state.begin_edit_group(1));
++                state.set_selection(2, 5);
++                state.replace_text_in_range(None, "x", window, cx);
++                assert!(state.end_edit_group(1));
++                assert_eq!(state.value(), "abxf");
++                state.undo(&Undo, window, cx);
++                assert_eq!(state.value(), "abcdef");
++                assert_eq!(state.selected_range(), 2..2);
++                state.redo(&Redo, window, cx);
++                assert_eq!(state.value(), "abxf");
++                assert_eq!(state.selected_range(), 3..3);
++            });
++        });
++    }
++
++    #[gpui::test]
++    fn edit_group_merges_edits_across_selection_moves(cx: &mut TestAppContext) {
++        let input_view = InputView::build_textarea(cx, |state| state.default_value("abcdef"));
++        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
++        cx.update(|window, cx| {
++            input_view.input.update(cx, |state, cx| {
++                state.set_cursor_to(1);
++                assert!(state.begin_edit_group(1));
++                state.set_selected_range(1..2, cx);
++                state.replace_text_in_range(None, "X", window, cx);
++                state.set_selected_range(2..3, cx);
++                state.replace_text_in_range(None, "Y", window, cx);
++                assert!(state.end_edit_group(1));
++                assert_eq!(state.value(), "aXYdef");
++
++                state.set_selected_range(0..1, cx);
++                state.replace_text_in_range(None, "Z", window, cx);
++                assert_eq!(state.value(), "ZXYdef");
++
++                state.undo(&Undo, window, cx);
++                assert_eq!(state.value(), "aXYdef");
++                state.undo(&Undo, window, cx);
++                assert_eq!(state.value(), "abcdef");
++                assert_eq!(state.selected_range(), 1..1);
++            });
++        });
++    }
++
++    #[gpui::test]
++    fn edit_group_redo_restores_selection_set_before_closure(cx: &mut TestAppContext) {
++        let input_view = InputView::build_textarea(cx, |state| state.default_value("abcdef"));
++        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
++        cx.update(|window, cx| {
++            input_view.input.update(cx, |state, cx| {
++                state.set_cursor_to(1);
++                assert!(state.begin_edit_group(1));
++                state.replace_text_in_range(None, "x", window, cx);
++                state.set_cursor_to(1);
++                assert!(state.end_edit_group(1));
++                assert_eq!(state.value(), "axbcdef");
++
++                state.set_cursor_to(4);
++                assert!(state.begin_edit_group(2));
++                assert!(state.end_edit_group(2));
++
++                state.undo(&Undo, window, cx);
++                assert_eq!(state.value(), "abcdef");
++                assert_eq!(state.selected_range(), 1..1);
++                state.redo(&Redo, window, cx);
++                assert_eq!(state.value(), "axbcdef");
++                assert_eq!(state.selected_range(), 1..1);
++            });
++        });
++    }
++
++    #[gpui::test]
++    fn edit_group_owns_deletion_typing_and_composition(cx: &mut TestAppContext) {
++        for composition in [false, true] {
++            let input_view = InputView::build_textarea(cx, |state| state.default_value("abc"));
++            let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
++            cx.update(|window, cx| {
++                input_view.input.update(cx, |state, cx| {
++                    assert!(state.begin_edit_group(1));
++                    state.replace_text_in_range(Some(2..3), "", window, cx);
++                    if composition {
++                        state.replace_and_mark_text_in_range(None, "n", None, window, cx);
++                        assert!(!state.end_edit_group(1));
++                        state.replace_text_in_range(None, "你", window, cx);
++                    } else {
++                        state.replace_text_in_range(None, "x", window, cx);
++                    }
++                    assert!(state.end_edit_group(1));
++                    let result = if composition { "ab你" } else { "abx" };
++                    assert_eq!(state.value(), result);
++                    assert!(state.begin_edit_group(2));
++                    assert!(!state.end_edit_group(1));
++                    state.replace_text_in_range(None, "!", window, cx);
++                    assert!(state.end_edit_group(2));
++                    state.unmark_text(window, cx);
++                    state.undo(&Undo, window, cx);
++                    assert_eq!(state.value(), result);
++                    state.undo(&Undo, window, cx);
++                    assert_eq!(state.value(), "abc");
++                    state.redo(&Redo, window, cx);
++                    assert_eq!(state.value(), result);
++                    state.redo(&Redo, window, cx);
++                    assert_eq!(state.value(), format!("{result}!"));
++                });
++            });
++        }
++    }
++
++    #[gpui::test]
++    fn test_undo_manager_outer_delete_bracket_with_native_typing_and_composition(
++        cx: &mut TestAppContext,
++    ) {
++        for composition in [false, true] {
++            let input_view = InputView::build_textarea(cx, |state| state.default_value("abc"));
++            let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
++            let input = input_view.input;
++            cx.update(|window, cx| {
++                input.update(cx, |state, cx| {
++                    state.undo_manager.begin_transaction();
++                    state.replace_text_in_range(Some(2..3), "", window, cx);
++                    if composition {
++                        state.replace_and_mark_text_in_range(None, "n", None, window, cx);
++                        state.replace_text_in_range(None, "你", window, cx);
++                    } else {
++                        state.replace_text_in_range(None, "x", window, cx);
++                    }
++                    state.undo_manager.commit_transaction();
++                    let result = if composition { "ab你" } else { "abx" };
++                    assert_eq!(state.value(), result);
++                    state.replace_text_in_range(None, "!", window, cx);
++                    state.undo(&Undo, window, cx);
++                    assert_eq!(state.value(), result);
++                    state.undo(&Undo, window, cx);
++                    assert_eq!(state.value(), "abc");
++                });
++            });
++        }
++    }
++
++    #[gpui::test]
++    fn test_undo_manager_outer_bracket_blur_and_late_unmark(cx: &mut TestAppContext) {
++        let input_view = InputView::build_textarea(cx, |state| state.default_value("abc"));
++        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
++        let input = input_view.input;
++        cx.update(|window, cx| {
++            input.update(cx, |state, cx| {
++                state.undo_manager.begin_transaction();
++                state.replace_text_in_range(Some(2..3), "", window, cx);
++                state.replace_and_mark_text_in_range(None, "n", None, window, cx);
++                state.on_blur(window, cx);
++                state.undo_manager.commit_transaction();
++                state.unmark_text(window, cx);
++                assert!(!state.undo_manager.has_open_transaction());
++                state.replace_and_mark_text_in_range(None, "x", None, window, cx);
++                state.replace_text_in_range(None, "X", window, cx);
++                assert!(!state.undo_manager.has_open_transaction());
++                state.undo(&Undo, window, cx);
++                assert_eq!(state.value(), "abn");
++                state.undo(&Undo, window, cx);
++                assert_eq!(state.value(), "abc");
++            });
++        });
++    }
++
+     #[gpui::test]
+     fn test_undo_manager_consecutive_compositions_are_separate_groups(cx: &mut TestAppContext) {
+         let input_view = InputView::build(cx, |state| state);
+diff --git a/src/input/base/undo_manager.rs b/src/input/base/undo_manager.rs
+index 5a22788..6520bc3 100644
+--- a/src/input/base/undo_manager.rs
++++ b/src/input/base/undo_manager.rs
+@@ -17,6 +17,7 @@ pub(crate) enum EditIntent {
+ #[derive(Debug)]
+ struct UndoTransaction {
+     intent: EditIntent,
++    group_id: Option<u64>,
+     changes: Vec<Change>,
+     /// How many changes the most recently appended batch contributed. A batch
+     /// is one logical edit with one change per cursor. Only a following batch
+@@ -39,6 +40,7 @@ struct UndoTransaction {
+ #[derive(Debug)]
+ struct PendingTransaction {
+     intent: EditIntent,
++    group_id: Option<u64>,
+     changes: Vec<Change>,
+     selections_before: Option<Vec<CursorSelection>>,
+     selections_after: Option<Vec<CursorSelection>>,
+@@ -70,6 +72,11 @@ pub(crate) struct UndoManager {
+     transaction_depth: usize,
+     pending: Option<PendingTransaction>,
+     pending_intent: Option<EditIntent>,
++    active_group: Option<u64>,
++    group_selections_before: Option<Vec<CursorSelection>>,
++    /// The active group already owns the last undo entry, so later batches of
++    /// the group join it even across a coalescing boundary.
++    group_has_entry: bool,
+     coalescing_boundary: bool,
+ }
+ 
+@@ -82,10 +89,80 @@ impl UndoManager {
+             transaction_depth: 0,
+             pending: None,
+             pending_intent: None,
++            active_group: None,
++            group_selections_before: None,
++            group_has_entry: false,
+             coalescing_boundary: false,
+         }
+     }
+ 
++    pub(super) fn begin_edit_group(&mut self, id: u64) -> bool {
++        if self.active_group.is_some() {
++            return false;
++        }
++        self.active_group = Some(id);
++        self.group_has_entry = false;
++        self.break_transaction_coalescing();
++        true
++    }
++
++    pub(super) fn snapshot_group_selections(&mut self, selections: Vec<CursorSelection>) {
++        if self.active_group.is_some() {
++            self.group_selections_before = Some(selections);
++        }
++    }
++
++    pub(super) fn owns_edit_group(&self, id: u64) -> bool {
++        self.active_group == Some(id)
++    }
++
++    pub(super) fn snapshot_group_selections_after(
++        &mut self,
++        id: u64,
++        selections: Vec<CursorSelection>,
++    ) {
++        if self.active_group == Some(id) {
++            if let Some(last) = self.undo_transactions.last_mut() {
++                if last.group_id == Some(id) {
++                    last.selections_after = Some(selections);
++                }
++            }
++        }
++    }
++
++    pub(super) fn end_edit_group(&mut self, id: u64) -> bool {
++        if self.active_group != Some(id) {
++            return false;
++        }
++        self.active_group = None;
++        self.group_selections_before = None;
++        if let Some(last) = self.undo_transactions.last_mut() {
++            if last.group_id == Some(id) {
++                last.group_id = None;
++            }
++        }
++        self.break_transaction_coalescing();
++        true
++    }
++
++    pub(super) fn discard_edit_group(&mut self, id: u64) -> bool {
++        if self.active_group != Some(id) {
++            return false;
++        }
++        if self
++            .undo_transactions
++            .last()
++            .is_some_and(|last| last.group_id == Some(id))
++        {
++            self.undo_transactions.pop();
++        }
++        self.active_group = None;
++        self.group_selections_before = None;
++        self.group_has_entry = false;
++        self.break_transaction_coalescing();
++        true
++    }
++
+     /// The intent requested for the next recorded change, taken by the edit
+     /// that records it.
+     pub(super) fn take_pending_intent(&mut self) -> Option<EditIntent> {
+@@ -111,7 +188,7 @@ impl UndoManager {
+ 
+         match self.pending.as_mut() {
+             Some(pending) => pending.changes.push(change),
+-            None => self.push_batch(vec![change], intent),
++            None => self.push_batch(vec![change], intent, self.active_group),
+         }
+         true
+     }
+@@ -132,6 +209,7 @@ impl UndoManager {
+         if self.transaction_depth == 1 {
+             self.pending = Some(PendingTransaction {
+                 intent,
++                group_id: self.active_group,
+                 changes: Vec::new(),
+                 selections_before: None,
+                 selections_after: None,
+@@ -159,7 +237,7 @@ impl UndoManager {
+         if pending.changes.is_empty() || is_noop_batch(&pending.changes) {
+             return;
+         }
+-        self.push_batch(pending.changes, pending.intent);
++        self.push_batch(pending.changes, pending.intent, pending.group_id);
+         if let Some(before) = pending.selections_before {
+             self.record_selections_before(before);
+         }
+@@ -180,20 +258,37 @@ impl UndoManager {
+ 
+     /// Push one logical edit, which is one or more changes in application
+     /// order, onto the undo stack.
+-    fn push_batch(&mut self, changes: Vec<Change>, intent: EditIntent) {
++    fn push_batch(&mut self, changes: Vec<Change>, intent: EditIntent, group_id: Option<u64>) {
+         if changes.is_empty() {
+             return;
+         }
+ 
+         self.redo_transactions.clear();
+-        let can_coalesce = !self.coalescing_boundary
+-            && intent != EditIntent::Atomic
+-            && self.undo_transactions.last().is_some_and(|previous| {
+-                previous.intent == intent
+-                    && previous.last_batch_len == changes.len()
+-                    && previous.recorded_changes + changes.len() <= MAX_CHANGES_PER_TRANSACTION
+-                    && is_adjacent_batch(intent, previous.trailing_batch(), &changes)
+-            });
++        let group_selections_before = if group_id.is_some() && group_id == self.active_group {
++            self.group_selections_before.take()
++        } else {
++            None
++        };
++        // An editor-owned group ends only through its owner, so once it has an
++        // entry a selection move inside it does not split its undo step.
++        let in_active_group = group_id.is_some() && group_id == self.active_group;
++        let joins_group_entry = in_active_group && self.group_has_entry;
++        if in_active_group {
++            self.group_has_entry = true;
++        }
++        let can_coalesce = self.undo_transactions.last().is_some_and(|previous| {
++            previous.group_id == group_id
++                && previous.recorded_changes + changes.len() <= MAX_CHANGES_PER_TRANSACTION
++                && if group_id.is_some() {
++                    joins_group_entry || !self.coalescing_boundary
++                } else {
++                    !self.coalescing_boundary
++                        && intent != EditIntent::Atomic
++                        && previous.intent == intent
++                        && previous.last_batch_len == changes.len()
++                        && is_adjacent_batch(intent, previous.trailing_batch(), &changes)
++                }
++        });
+ 
+         if can_coalesce {
+             let previous = self
+@@ -202,10 +297,15 @@ impl UndoManager {
+                 .expect("coalescing requires a previous transaction");
+             previous.last_batch_len = changes.len();
+             previous.recorded_changes += changes.len();
++            if let Some(before) = group_selections_before {
++                previous.selections_before.get_or_insert(before);
++            }
+             // Adjacent single-cursor keystrokes form one contiguous insertion.
+             // Keep it as one change so undo and redo replay it as a single
+-            // edit rather than once per keystroke.
+-            if intent == EditIntent::Typing
++            // edit rather than once per keystroke. A grouped edit is not
++            // checked for adjacency, so it keeps its changes separate.
++            if group_id.is_none()
++                && intent == EditIntent::Typing
+                 && let [change] = changes.as_slice()
+                 && let Some(last) = previous.changes.last_mut()
+             {
+@@ -224,15 +324,16 @@ impl UndoManager {
+         }
+         self.undo_transactions.push(UndoTransaction {
+             intent,
++            group_id,
+             last_batch_len: changes.len(),
+             recorded_changes: changes.len(),
+             changes,
+-            selections_before: None,
++            selections_before: group_selections_before,
+             selections_after: None,
+             auto_closed_pairs_before: None,
+             auto_closed_pairs_after: None,
+         });
+-        self.coalescing_boundary = intent == EditIntent::Atomic;
++        self.coalescing_boundary = group_id.is_none() && intent == EditIntent::Atomic;
+     }
+ 
+     /// Record the cursors around the transaction being built, or around the
+@@ -335,11 +436,17 @@ impl UndoManager {
+         self.transaction_depth = 0;
+         self.pending = None;
+         self.pending_intent = None;
++        self.active_group = None;
++        self.group_selections_before = None;
++        self.group_has_entry = false;
+         self.coalescing_boundary = false;
+     }
+ 
+     pub(super) fn undo(&mut self) -> Option<Replay> {
+         self.commit_all_transactions();
++        if let Some(id) = self.active_group {
++            self.end_edit_group(id);
++        }
+         let transaction = self.undo_transactions.pop()?;
+         let replay = Replay {
+             changes: transaction.changes.iter().rev().cloned().collect(),
+@@ -353,6 +460,9 @@ impl UndoManager {
+ 
+     pub(super) fn redo(&mut self) -> Option<Replay> {
+         self.commit_all_transactions();
++        if let Some(id) = self.active_group {
++            self.end_edit_group(id);
++        }
+         let transaction = self.redo_transactions.pop()?;
+         let replay = Replay {
+             changes: transaction.changes.clone(),
+@@ -471,6 +581,64 @@ mod tests {
+         Change::new(offset..offset, "", offset..end, text)
+     }
+ 
++    #[test]
++    fn edit_group_merges_mixed_intents_but_not_different_or_closed_groups() {
++        let mut manager = UndoManager::new();
++        assert!(manager.begin_edit_group(1));
++        manager.record_transaction(typing_change(0, "a"), EditIntent::Atomic);
++        manager.record_transaction(typing_change(1, "b"), EditIntent::Typing);
++        assert!(manager.end_edit_group(1));
++        assert!(manager.begin_edit_group(2));
++        manager.record_transaction(typing_change(2, "c"), EditIntent::Typing);
++        assert!(!manager.end_edit_group(1));
++        assert!(manager.end_edit_group(2));
++        assert_eq!(manager.undo().unwrap().changes.len(), 1);
++        assert_eq!(manager.undo().unwrap().changes.len(), 2);
++    }
++
++    #[test]
++    fn edit_group_reused_id_and_history_limit_remain_separate() {
++        let mut manager = UndoManager::new();
++        assert!(manager.begin_edit_group(7));
++        for offset in 0..MAX_CHANGES_PER_TRANSACTION + 1 {
++            manager.record_transaction(typing_change(offset, "x"), EditIntent::Atomic);
++        }
++        assert!(manager.end_edit_group(7));
++        assert!(manager.begin_edit_group(7));
++        manager.record_transaction(
++            typing_change(MAX_CHANGES_PER_TRANSACTION + 1, "y"),
++            EditIntent::Atomic,
++        );
++        assert!(manager.end_edit_group(7));
++        assert_eq!(manager.undo().unwrap().changes.len(), 1);
++        assert_eq!(manager.undo().unwrap().changes.len(), 1);
++        assert_eq!(
++            manager.undo().unwrap().changes.len(),
++            MAX_CHANGES_PER_TRANSACTION
++        );
++    }
++
++    #[test]
++    fn edit_group_reused_id_after_undoing_split_chunk_stays_separate() {
++        let mut manager = UndoManager::new();
++        assert!(manager.begin_edit_group(7));
++        for batch in 0..2 {
++            manager.begin_transaction();
++            for offset in batch * 600..(batch + 1) * 600 {
++                manager.record_transaction(typing_change(offset, "x"), EditIntent::Atomic);
++            }
++            manager.commit_transaction();
++        }
++        assert!(manager.end_edit_group(7));
++        assert_eq!(manager.undo().unwrap().changes.len(), 600);
++
++        assert!(manager.begin_edit_group(7));
++        manager.record_transaction(typing_change(600, "y"), EditIntent::Atomic);
++        assert!(manager.end_edit_group(7));
++        assert_eq!(manager.undo().unwrap().changes.len(), 1);
++        assert_eq!(manager.undo().unwrap().changes.len(), 600);
++    }
++
+     #[test]
+     fn adjacent_typing_transactions_coalesce() {
+         let mut manager = UndoManager::new();

@@ -1004,6 +1004,19 @@ impl ConnectionManagerWindow {
             )
         }
 
+        // Typing a name clears only the name-required message; the generic
+        // input subscription above still handles Enter, Blur and the edit
+        // bookkeeping.
+        let connection_name_change_sub = cx.subscribe_in(
+            &input_name,
+            window,
+            |this, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.handle_connection_name_change(cx);
+                }
+            },
+        );
+
         let password_change_sub = cx.subscribe_in(
             &input_password,
             window,
@@ -1071,6 +1084,7 @@ impl ConnectionManagerWindow {
             mcp_policy_multi_select_sub,
             app_state_changed_sub,
             subscribe_input(cx, window, &input_name),
+            connection_name_change_sub,
             password_change_sub,
             subscribe_input(cx, window, &input_ssh_host),
             subscribe_input(cx, window, &input_ssh_port),

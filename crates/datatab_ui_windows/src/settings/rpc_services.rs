@@ -11,6 +11,7 @@ use gpui::*;
 use gpui_component::ActiveTheme;
 use std::collections::HashMap;
 
+use super::form_section::{FormLoad, FormLoadFocus, FormSection};
 use super::layout;
 use super::services_section::{ServiceFocus, ServiceFormRow, ServicesSection};
 use crate::labels::rpc_services_duplicate_socket_id;
@@ -140,6 +141,25 @@ fn service_row_max_col(row: ServiceFormRow) -> usize {
     }
 }
 
+/// Why the services list was not written to storage.
+pub(super) enum ServicesSaveError {
+    /// The initial read failed, so the in-memory list is not the stored one.
+    LoadFailed,
+    Storage(datatab_storage::error::StorageError),
+}
+
+/// The single gateway to `save_services` for this section.
+pub(super) fn save_services_unless_load_failed(
+    runtime: &StorageRuntime,
+    services: &[ServiceConfig],
+    load_failed: bool,
+) -> Result<(), ServicesSaveError> {
+    if load_failed {
+        return Err(ServicesSaveError::LoadFailed);
+    }
+    datatab_app::config_loader::save_services(runtime, services).map_err(ServicesSaveError::Storage)
+}
+
 impl ServicesSection {
     pub(super) fn has_unsaved_svc_changes(&self, cx: &App) -> bool {
         if let Some(idx) = self.editing_svc_idx {
@@ -211,15 +231,62 @@ impl ServicesSection {
             || !self.svc_enabled
     }
 
-    pub(super) fn load_services(&mut self, runtime: &StorageRuntime) {
-        let config = match datatab_app::config_loader::load_config(runtime) {
-            Ok(config) => config,
-            Err(error) => {
-                log::warn!("Failed to load RPC services: {error}");
-                return;
+    /// Loads the stored services. A failed read marks the section so no save
+    /// path writes the empty in-memory list over the stored services; the
+    /// caller reports the returned error once.
+    pub(super) fn load_services(
+        &mut self,
+        runtime: &StorageRuntime,
+    ) -> Result<(), datatab_storage::error::StorageError> {
+        match datatab_app::config_loader::load_config(runtime) {
+            Ok(config) => {
+                self.svc_services = config.services;
+                self.svc_load_failed = false;
+                Ok(())
             }
-        };
-        self.svc_services = config.services;
+            Err(error) => {
+                self.svc_load_failed = true;
+                Err(error)
+            }
+        }
+    }
+
+    /// Reports a refused save and returns `false` while the load has failed.
+    /// Checked before the in-memory list is edited so the form and the list
+    /// never drift from storage.
+    fn ensure_services_saveable(&self, cx: &mut Context<Self>) -> bool {
+        if !self.svc_load_failed {
+            return true;
+        }
+        report_error(
+            UserFacingError::new(
+                ErrorKind::Storage,
+                datatab_i18n::t!("settings.rpc_services.error.save_blocked"),
+            ),
+            cx,
+        );
+        false
+    }
+
+    fn persist_services(&self, cx: &mut Context<Self>) -> bool {
+        let runtime = self.app_state.read(cx).storage_runtime();
+        match save_services_unless_load_failed(runtime, &self.svc_services, self.svc_load_failed) {
+            Ok(()) => true,
+            Err(ServicesSaveError::LoadFailed) => {
+                self.ensure_services_saveable(cx);
+                false
+            }
+            Err(ServicesSaveError::Storage(error)) => {
+                report_error(
+                    UserFacingError::new(
+                        ErrorKind::Storage,
+                        datatab_i18n::t!("settings.rpc_services.error.save_failed", error = error),
+                    ),
+                    cx,
+                );
+                false
+            }
+        }
     }
 
     // --- Form lifecycle ---
@@ -308,6 +375,10 @@ impl ServicesSection {
     }
 
     pub(super) fn save_service(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.ensure_services_saveable(cx) {
+            return;
+        }
+
         let socket_id = self.input_socket_id.read(cx).value().trim().to_string();
         if socket_id.is_empty() {
             let msg = datatab_i18n::t!("settings.rpc_services.error.socket_id_required");
@@ -408,15 +479,7 @@ impl ServicesSection {
             self.svc_services.len() - 1
         };
 
-        let runtime = self.app_state.read(cx).storage_runtime();
-        if let Err(e) = datatab_app::config_loader::save_services(runtime, &self.svc_services) {
-            report_error(
-                UserFacingError::new(
-                    ErrorKind::Storage,
-                    datatab_i18n::t!("settings.rpc_services.error.save_failed", error = e),
-                ),
-                cx,
-            );
+        if !self.persist_services(cx) {
             return;
         }
         Toast::info(datatab_i18n::t!("settings.rpc_services.toast.saved"))
@@ -438,6 +501,10 @@ impl ServicesSection {
         let Some(idx) = self.pending_delete_svc_idx.take() else {
             return;
         };
+
+        if !self.ensure_services_saveable(cx) {
+            return;
+        }
 
         if idx >= self.svc_services.len() {
             return;
@@ -464,15 +531,7 @@ impl ServicesSection {
             }
         }
 
-        let runtime = self.app_state.read(cx).storage_runtime();
-        if let Err(e) = datatab_app::config_loader::save_services(runtime, &self.svc_services) {
-            report_error(
-                UserFacingError::new(
-                    ErrorKind::Storage,
-                    datatab_i18n::t!("settings.rpc_services.error.save_failed", error = e),
-                ),
-                cx,
-            );
+        if !self.persist_services(cx) {
             return;
         }
         Toast::info(datatab_i18n::t!("settings.rpc_services.toast.deleted"))
@@ -551,63 +610,54 @@ impl ServicesSection {
 
     // --- List navigation ---
 
-    pub(super) fn svc_move_next_profile(&mut self) {
-        let count = self.svc_services.len();
-        if count == 0 {
-            self.svc_selected_idx = None;
-            return;
-        }
-
-        match self.svc_selected_idx {
-            None => self.svc_selected_idx = Some(0),
-            Some(idx) if idx + 1 < count => self.svc_selected_idx = Some(idx + 1),
-            _ => {}
-        }
-    }
-
-    pub(super) fn svc_move_prev_profile(&mut self) {
-        let count = self.svc_services.len();
-        if count == 0 {
-            self.svc_selected_idx = None;
-            return;
-        }
-
-        match self.svc_selected_idx {
-            Some(idx) if idx > 0 => self.svc_selected_idx = Some(idx - 1),
-            Some(0) => self.svc_selected_idx = None,
-            _ => {}
-        }
-    }
-
-    pub(super) fn svc_load_selected_profile(
+    pub(super) fn svc_request_list_move(
         &mut self,
+        step: isize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(idx) = self.svc_selected_idx
-            && idx >= self.svc_services.len()
-        {
-            self.svc_selected_idx = if self.svc_services.is_empty() {
-                None
-            } else {
-                Some(self.svc_services.len() - 1)
-            };
+        let load = match self.svc_target_after_move(step) {
+            Some(idx) => FormLoad::entry(idx, FormLoadFocus::Keep),
+            None => FormLoad::new_form(FormLoadFocus::List),
+        };
+
+        self.request_form_load(load, window, cx);
+    }
+
+    pub(super) fn svc_request_last(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(last) = self.svc_services.len().checked_sub(1) {
+            self.request_form_load(FormLoad::entry(last, FormLoadFocus::Keep), window, cx);
+        }
+    }
+
+    /// The list index `step` moves the cursor to, or `None` for the empty
+    /// selection the cursor rests on before the first service and after it
+    /// leaves the last one.
+    fn svc_target_after_move(&self, step: isize) -> Option<usize> {
+        let count = self.svc_services.len();
+        if count == 0 {
+            return None;
         }
 
-        if let Some(idx) = self.svc_selected_idx {
-            self.edit_service(idx, window, cx);
-            return;
+        match (self.svc_selected_idx, step) {
+            (None, 1) => Some(0),
+            (None, _) => None,
+            (Some(idx), 1) => Some((idx + 1).min(count - 1)),
+            (Some(0), _) => None,
+            (Some(idx), _) => Some(idx - 1),
         }
-
-        self.clear_svc_form(window, cx);
     }
 
     pub(super) fn svc_enter_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(idx) = self.svc_selected_idx {
+            self.request_form_load(FormLoad::entry(idx, FormLoadFocus::Form), window, cx);
+            return;
+        }
+
         self.svc_focus = ServiceFocus::Form;
         self.svc_form_cursor = 0;
         self.svc_editing_field = false;
-
-        self.svc_load_selected_profile(window, cx);
+        cx.notify();
     }
 
     pub(super) fn svc_exit_form(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
@@ -690,6 +740,8 @@ impl ServicesSection {
         if self.svc_form_cursor + 1 < rows.len() {
             self.svc_form_cursor += 1;
             self.svc_env_col = 0;
+        } else {
+            self.svc_move_first();
         }
     }
 
@@ -705,6 +757,8 @@ impl ServicesSection {
             if let Some(row) = rows.get(self.svc_form_cursor) {
                 self.svc_env_col = service_row_max_col(*row);
             }
+        } else {
+            self.svc_move_last();
         }
     }
 
@@ -867,8 +921,7 @@ impl ServicesSection {
                 .icon(AppIcon::Plus)
                 .focused(is_new_button_focused)
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.svc_selected_idx = None;
-                    this.clear_svc_form(window, cx);
+                    this.request_form_load(FormLoad::new_form(FormLoadFocus::Keep), window, cx);
                 }))
                 .into_any_element(),
         ]);
@@ -918,9 +971,9 @@ impl ServicesSection {
                     is_focused,
                     cx,
                 )
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.svc_selected_idx = Some(idx);
-                    this.edit_service(idx, window, cx);
+                    this.request_form_load(FormLoad::entry(idx, FormLoadFocus::Keep), window, cx);
                 }))
                 .into_any_element()
             })
@@ -938,6 +991,10 @@ impl ServicesSection {
             .border_color(theme.border)
             .flex()
             .flex_col()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.focus_list_on_press(window, cx)),
+            )
             .child(toolbar)
             .child(layout::scrolled_list_viewport(
                 div()
@@ -1085,7 +1142,17 @@ impl ServicesSection {
         unit: Option<String>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        // The field's element id is also its automation selector, so a test
+        // (or the UI automation) can click the field it means.
+        let field_id = match row {
+            ServiceFormRow::SocketId => "svc-socket-id",
+            ServiceFormRow::Command => "svc-command",
+            ServiceFormRow::Timeout => "svc-startup-timeout",
+            _ => "svc-field",
+        };
+
         let control = Input::new(input)
+            .id(field_id)
             .aria_label(label.clone())
             .when_some(unit, |control, unit| {
                 control.suffix(Text::code(unit).muted_foreground())
@@ -1335,13 +1402,66 @@ impl ServicesSection {
 #[cfg(test)]
 mod tests {
     use super::{
-        ServiceFormRow, build_service_config, editable_service_kind,
-        preserved_api_contract_for_edit, service_form_rows, service_kind_column,
-        service_kind_for_column, service_kind_from_item_id, service_kind_item_id,
-        service_row_max_col,
+        ServiceFormRow, ServicesSaveError, build_service_config, editable_service_kind,
+        preserved_api_contract_for_edit, save_services_unless_load_failed, service_form_rows,
+        service_kind_column, service_kind_for_column, service_kind_from_item_id,
+        service_kind_item_id, service_row_max_col,
     };
     use datatab_core::{RpcServiceKind, ServiceConfig, ServiceRpcApiContract};
+    use datatab_storage::bootstrap::StorageRuntime;
     use std::collections::HashMap;
+
+    fn service(socket_id: &str) -> ServiceConfig {
+        ServiceConfig {
+            socket_id: socket_id.to_string(),
+            enabled: true,
+            command: None,
+            args: Vec::new(),
+            env: HashMap::new(),
+            startup_timeout_ms: None,
+            kind: RpcServiceKind::Driver,
+            api_contract: None,
+        }
+    }
+
+    fn stored_socket_ids(runtime: &StorageRuntime) -> Vec<String> {
+        let mut ids: Vec<String> = datatab_storage::try_load_service_configs(runtime)
+            .expect("load stored services")
+            .into_iter()
+            .map(|stored| stored.socket_id)
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    #[test]
+    fn a_save_after_a_failed_load_leaves_the_stored_services_alone() {
+        let runtime = StorageRuntime::in_memory().expect("in-memory storage");
+        datatab_app::config_loader::save_services(
+            &runtime,
+            &[service("a.sock"), service("b.sock")],
+        )
+        .expect("seed services");
+
+        // After a failed load the in-memory list is empty; a save of it would
+        // delete every stored service.
+        let outcome = save_services_unless_load_failed(&runtime, &[service("c.sock")], true);
+
+        assert!(matches!(outcome, Err(ServicesSaveError::LoadFailed)));
+        assert_eq!(stored_socket_ids(&runtime), ["a.sock", "b.sock"]);
+    }
+
+    #[test]
+    fn a_save_after_a_successful_load_still_writes() {
+        let runtime = StorageRuntime::in_memory().expect("in-memory storage");
+        datatab_app::config_loader::save_services(&runtime, &[service("a.sock")])
+            .expect("seed services");
+
+        let outcome = save_services_unless_load_failed(&runtime, &[service("c.sock")], false);
+
+        assert!(outcome.is_ok());
+        assert_eq!(stored_socket_ids(&runtime), ["c.sock"]);
+    }
 
     #[test]
     fn service_form_rows_include_kind_selector_before_enabled_toggle() {
@@ -1488,6 +1608,8 @@ mod tests {
         "settings.rpc_services.error.socket_id_required",
         "settings.rpc_services.error.timeout_invalid",
         "settings.rpc_services.error.duplicate_socket_id",
+        "settings.rpc_services.error.load_failed",
+        "settings.rpc_services.error.save_blocked",
         "settings.rpc_services.toast.saved",
         "settings.rpc_services.toast.deleted",
         "settings.rpc_services.field.disabled",
